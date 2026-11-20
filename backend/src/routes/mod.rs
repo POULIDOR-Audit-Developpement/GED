@@ -7,7 +7,7 @@
 //!
 //! Task 3 : `ged_router` vide ; enrichi par les Tasks 5-9 :
 //! - Task 5 : [`persons`] (fiches, garde homonymes) ;
-//! - Tasks 6-9 : document_types, documents, deadlines, ft_shares.
+//! - Tasks 6-9 : [`document_types`], [`documents`], [`deadlines`], [`ft_shares`].
 
 use std::sync::Arc;
 
@@ -18,6 +18,7 @@ use axum::Router;
 use hub_client::state::AppState;
 use serde_json::json;
 
+pub mod deadlines;
 pub mod document_types;
 pub mod documents;
 pub mod persons;
@@ -30,10 +31,11 @@ pub fn detail_response(status: StatusCode, detail: String) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
-/// Routeur métier GED — fusion des modules métier (Tasks 5-7 : persons,
-/// document_types, documents ; Tasks 8-9 à venir : deadlines, ft_shares).
+/// Routeur métier GED — fusion des modules métier (Tasks 5-8 : persons,
+/// document_types, documents, deadlines ; Task 9 à venir : ft_shares).
 pub fn ged_router(state: Arc<AppState>) -> Router {
     persons::persons_router(state.clone())
         .merge(document_types::document_types_router(state.clone()))
-        .merge(documents::documents_router(state))
+        .merge(documents::documents_router(state.clone()))
+        .merge(deadlines::deadlines_router(state))
 }

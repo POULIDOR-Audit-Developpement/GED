@@ -113,8 +113,9 @@ pub struct DocumentRow {
 
 /// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
 /// PATCH, deadlines Task 8) — LEFT JOIN persons (document général) +
-/// JOIN document_types.
-const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
+/// JOIN document_types. `pub` : partagée avec `routes::deadlines` (une
+/// seule définition, shape DocumentItem unique).
+pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      p.nom AS person_nom, p.prenom AS person_prenom, \
