@@ -9,3 +9,4 @@
 //! tokenisée du squelette, tests recopiés au fil des tâches).
 
 pub mod routes;
+pub mod storage;
