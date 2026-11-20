@@ -18,6 +18,12 @@
 //!   Focus 4 : pas de ft_share orpheline, document intact).
 //! - `GET /api/ft-shares?document_id=` (user) : historique des envois
 //!   (sans filtre : tous, récents d'abord).
+//! - `GET /api/ft-shares/{share_id}/refresh` (manager, FIX I-2 spec §7) :
+//!   suivi du transfert — GET `{api_url}/api/dispatch/m2m/transfers/
+//!   {transfer_id}` (mêmes headers que le push), `status` ∈
+//!   {queued, sending, sent, dead} → UPDATE de la ligne → 200
+//!   `{share_id, status}` ; FT 4xx/5xx/réseau/contrat inattendu → 503
+//!   « FileTransfert injoignable », ligne intacte.
 //! - `GET /api/ft/flux` (manager) : proxy JSON `GET {api_url}/api/dispatch/
 //!   m2m/flux` (mêmes headers), réponse FT passée telle quelle.
 //! - Document absent OU soft-deleted → 404 « Document introuvable » décidé
@@ -67,13 +73,14 @@ fn ft_client() -> &'static reqwest::Client {
 }
 
 /// Routeur ft_shares — fusionné dans [`super::ged_router`] : lecture
-/// (user) = historique ; push + proxy flux (manager).
+/// (user) = historique ; push + proxy flux + refresh suivi (manager).
 pub fn ft_shares_router(state: Arc<AppState>) -> Router {
     let read = Router::new()
         .route("/api/ft-shares", get(list_ft_shares))
         .route_layer(Extension(require_role(RoleLevel::USER)));
     let write = Router::new()
         .route("/api/documents/{id}/share-ft", post(share_document))
+        .route("/api/ft-shares/{share_id}/refresh", get(refresh_ft_share))
         .route("/api/ft/flux", get(list_flux))
         .route_layer(Extension(require_role(RoleLevel::MANAGER)));
     read.merge(write).with_state(state)
@@ -287,9 +294,143 @@ fn value_to_optional_string(value: &Value) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// GET /api/ft-shares/{share_id}/refresh — suivi M2M du transfert (manager,
+// FIX I-2 spec §7 : le statut n'est plus « queued » à vie)
+// ---------------------------------------------------------------------------
+
+/// Statuts de transfert exposés par le contrat FileTransfert (dispatch M2M).
+const FT_TRANSFER_STATUSES: [&str; 4] = ["queued", "sending", "sent", "dead"];
+
+/// Lit la ligne `ft_shares` par id — 404 « Partage introuvable » sinon.
+async fn load_ft_share(
+    pool: &sqlx::PgPool,
+    share_id: &str,
+) -> Result<FtShareRow, Response> {
+    match sqlx::query_as::<_, FtShareRow>(
+        "SELECT id, document_id, destination_label, transfer_id, status, shared_by, \
+         created_at FROM ft_shares WHERE id = $1",
+    )
+    .bind(share_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(row)) => Ok(row),
+        Ok(None) => Err(detail_response(
+            StatusCode::NOT_FOUND,
+            "Partage introuvable".to_string(),
+        )),
+        Err(err) => Err(db_error("Lecture ft_share (refresh)", err)),
+    }
+}
+
+/// GET /api/ft-shares/{share_id}/refresh (manager) — lit la ligne, résout
+/// file-transfert (503 si injoignable), interroge
+/// `{api_url}/api/dispatch/m2m/transfers/{transfer_id}` (mêmes headers que
+/// le push, timeout 30 s) : 2xx + `status` ∈ {queued, sending, sent, dead}
+/// → UPDATE de la ligne → 200 `{share_id, status}`. FT 4xx/5xx/réseau ou
+/// contrat inattendu (status absent/inconnu) → 503 « FileTransfert
+/// injoignable » SANS modifier la ligne.
+async fn refresh_ft_share(
+    State(state): State<Arc<AppState>>,
+    Path(share_id): Path<String>,
+    _guard: RoleGuard,
+) -> Response {
+    // ---- 1. Ligne ft_shares (404 « Partage introuvable »).
+    let row = match load_ft_share(&state.pool, &share_id).await {
+        Ok(row) => row,
+        Err(response) => return response,
+    };
+
+    // ---- 2. transfer_id requis pour interroger FileTransfert (push sans
+    //         réponse JSON exploitable → colonne NULL, rien à suivre).
+    let Some(transfer_id) = row.transfer_id.filter(|id| !id.is_empty()) else {
+        return detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Transfer inconnu : ce partage n'a pas d'identifiant FileTransfert".to_string(),
+        );
+    };
+
+    // ---- 3. file-transfert joignable (découverte + token M2M) — 503 sinon.
+    let (api_url, token) = match resolve_ft(&state).await {
+        Ok(resolved) => resolved,
+        Err(response) => return response,
+    };
+
+    // ---- 4. GET du statut M2M (mêmes headers que le push, contrat §7).
+    let url = format!(
+        "{}/api/dispatch/m2m/transfers/{transfer_id}",
+        api_url.trim_end_matches('/')
+    );
+    let response = match ft_client()
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-Slug", FT_SLUG)
+        .header("X-App-Slug", state.cfg.app_slug.clone())
+        .timeout(FT_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(err) => {
+            error!("❌ Refresh transfert FT ({transfer_id}) : erreur réseau : {err}");
+            return ft_unavailable();
+        }
+    };
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body_text = response.text().await.unwrap_or_default();
+        error!(
+            "❌ Refresh transfert FT ({transfer_id}) : HTTP {status} - {}",
+            body_text.chars().take(200).collect::<String>()
+        );
+        return ft_unavailable();
+    }
+    let payload: Value = match response.json().await {
+        Ok(payload) => payload,
+        Err(err) => {
+            error!("❌ Refresh transfert FT ({transfer_id}) : corps illisible : {err}");
+            return ft_unavailable();
+        }
+    };
+
+    // ---- 5. Contrat : champ « status » string ∈ enum — absent, non string
+    //         ou hors enum = contrat inattendu → 503 SANS toucher la ligne.
+    let Some(new_status) = payload.get("status").and_then(Value::as_str) else {
+        error!(
+            "❌ Refresh transfert FT ({transfer_id}) : champ status absent : {payload}"
+        );
+        return ft_unavailable();
+    };
+    if !FT_TRANSFER_STATUSES.contains(&new_status) {
+        error!(
+            "❌ Refresh transfert FT ({transfer_id}) : status inconnu '{new_status}'"
+        );
+        return ft_unavailable();
+    }
+
+    // ---- 6. UPDATE + 200 {share_id, status}.
+    let updated = sqlx::query("UPDATE ft_shares SET status = $2 WHERE id = $1")
+        .bind(&share_id)
+        .bind(new_status)
+        .execute(&state.pool)
+        .await;
+    if let Err(err) = updated {
+        return db_error("Update statut ft_share", err);
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({"share_id": share_id, "status": new_status})),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // GET /api/ft-shares?document_id= — historique des envois (user)
 // ---------------------------------------------------------------------------
 
+/// Ligne ft_shares — shape du plan (miroir SELECT de [`load_ft_share`] et
+/// [`list_ft_shares`]).
 #[derive(Debug, sqlx::FromRow)]
 struct FtShareRow {
     id: String,

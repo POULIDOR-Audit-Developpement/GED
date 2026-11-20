@@ -164,6 +164,45 @@ async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: &str) -
     .await
 }
 
+/// GET refresh du suivi d'un partage → (status, body).
+async fn refresh_ft(ctx: &Ctx, share_id: &str, token: Option<&str>) -> (axum::http::StatusCode, Value) {
+    serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/ft-shares/{share_id}/refresh"),
+            token,
+            None,
+        ),
+    )
+    .await
+}
+
+/// Chemin du transfert dispatch côté FileTransfert (contrat M2M, spec §7 —
+/// même famille que le push).
+fn transfer_path(transfer_id: &str) -> String {
+    format!("/api/dispatch/m2m/transfers/{transfer_id}")
+}
+
+/// Montage du GET statut d'un transfert sur le faux FT.
+async fn mock_ft_transfer(ctx: &Ctx, transfer_id: &str, status: u16, body: Value) {
+    Mock::given(method("GET"))
+        .and(path(transfer_path(transfer_id)))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(&ctx.ft)
+        .await;
+}
+
+/// Lecture directe du statut d'une ligne ft_shares (contrôle DB).
+async fn share_status(ctx: &Ctx, share_id: &str) -> String {
+    let (status,): (String,) = sqlx::query_as("SELECT status FROM ft_shares WHERE id = $1")
+        .bind(share_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("ligne ft_shares");
+    status
+}
+
 /// Requêtes capturées par le faux FT sur un chemin donné.
 async fn ft_requests_at(ctx: &Ctx, route: &str) -> Vec<wiremock::Request> {
     ctx.ft
@@ -501,6 +540,113 @@ async fn share_ft_document_deleted_404() {
     let reqs = ft_requests_at(&ctx, &push_path(FLUX_ID)).await;
     assert!(reqs.is_empty(), "aucun push sur 404 : {}", reqs.len());
     assert_eq!(count_ft_shares(&ctx).await, 0);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Refresh du suivi (spec §7, FIX I-2) — GET /api/ft-shares/{id}/refresh :
+// interroge le statut M2M du transfert côté FileTransfert et met à jour la
+// ligne ft_shares. FT down/4xx/5xx/contrat inattendu → 503 SANS modifier
+// la ligne (statut « queued » conservé à vie sinon).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn refresh_updates_status() {
+    let Some(ctx) = mount().await else { return };
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
+    // Le faux FT expose le suivi du transfert t-123 → « sent ».
+    mock_ft_transfer(&ctx, "t-123", 200, json!({"status": "sent"})).await;
+
+    let person_id = create_person(&ctx, "Dupont").await;
+    let doc_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
+    assert_eq!(status, 201, "{body}");
+    let share_id = body["share_id"].as_str().unwrap().to_string();
+
+    // Gates byte-exact (écriture = manager) : 401 sans token, 403 user.
+    let (status, body) = refresh_ft(&ctx, &share_id, None).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
+    let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.user)).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
+        "{body}"
+    );
+
+    // Partage inconnu → 404 « Partage introuvable ».
+    let (status, body) =
+        refresh_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager)).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body, json!({"detail": "Partage introuvable"}), "{body}");
+
+    // Manager : refresh → 200 {share_id, status: "sent"} (shape à 2 clés).
+    let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.manager)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({"share_id": share_id, "status": "sent"}),
+        "{body}"
+    );
+
+    // La ligne DB porte le nouveau statut.
+    assert_eq!(share_status(&ctx, &share_id).await, "sent");
+
+    // L'appel FT respecte le contrat M2M du push (headers).
+    let reqs = ft_requests_at(&ctx, &transfer_path("t-123")).await;
+    assert_eq!(reqs.len(), 1, "UN seul GET transfert : {}", reqs.len());
+    let req = &reqs[0];
+    let auth = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization présent");
+    assert!(
+        auth.starts_with("Bearer ") && auth.len() > "Bearer ".len(),
+        "Bearer non vide : {auth:?}"
+    );
+    assert_eq!(
+        req.headers.get("x-slug").and_then(|v| v.to_str().ok()),
+        Some("file-transfert"),
+        "X-Slug cible"
+    );
+    let app_slug = req
+        .headers
+        .get("x-app-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-App-Slug présent");
+    assert!(!app_slug.is_empty(), "X-App-Slug non vide");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn refresh_ft_down_503_status_kept() {
+    let Some(ctx) = mount().await else { return };
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
+    // Le suivi FT répond 500 (FT en erreur).
+    mock_ft_transfer(&ctx, "t-123", 500, json!({"error": "boom"})).await;
+
+    let person_id = create_person(&ctx, "Martin").await;
+    let doc_id = upload_document(&ctx, &person_id, "contrat-martin.pdf").await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
+    assert_eq!(status, 201, "{body}");
+    let share_id = body["share_id"].as_str().unwrap().to_string();
+
+    // FT down → 503 « FileTransfert injoignable », ligne INCHANGÉE (queued).
+    let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.manager)).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
+    assert_eq!(share_status(&ctx, &share_id).await, "queued", "statut conservé");
+
+    // Contrat inattendu (status hors enum) → 503 aussi, ligne inchangée.
+    mock_ft_transfer(&ctx, "t-123", 200, json!({"status": "mystery"})).await;
+    let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.manager)).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
+    assert_eq!(share_status(&ctx, &share_id).await, "queued", "statut conservé");
 
     ctx.teardown().await;
 }

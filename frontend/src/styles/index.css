@@ -66,3 +66,11 @@
   background: var(--hub-color-surface-muted);
   color: var(--hub-color-muted);
 }
+
+/* Suivi des envois FileTransfert (spec §7) : badge neutre du statut
+   « queued » — variante locale des classes hub-badge (tokens HUBCSS) ;
+   sending = hub-badge (info), sent = hub-badge-success, dead = hub-badge-danger. */
+.ged-badge-muted {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}

@@ -10,9 +10,21 @@ import { formatDateTime } from '../lib/format.js'
 //    passée telle quelle — flux shape {id, name, enabled, ...}).
 // 2. Envoi : POST /api/documents/{id}/share-ft {flux_id, destination_label}
 //    → 201 {share_id, transfer_id, status: "queued"}.
-// 3. Suivi : status + historique ft_shares du document — bouton
-//    « Rafraîchir » UNIQUEMENT (AUCUN polling permanent, spec §7/§8).
-// 4. 503 « FileTransfert injoignable » : message clair, document intact.
+// 3. Suivi (FIX I-2, spec §7) : le bouton « Rafraîchir » appelle D'ABORD le
+//    refresh du statut M2M (GET /api/ft-shares/{share_id}/refresh — queued,
+//    sending, sent, dead) pour CHAQUE envoi à transfer_id, PUIS relit
+//    l'historique (invalidation de la query). AUCUN polling permanent.
+// 4. 503 « FileTransfert injoignable » : message clair, ligne intacte.
+//
+// Badge de statut (classes hub-badge existantes + variante locale neutre) :
+// queued = neutre, sending = info, sent = succès, dead = erreur.
+const STATUS_BADGE_CLASS = {
+  queued: 'hub-badge hub-badge--pill ged-badge-muted',
+  sending: 'hub-badge hub-badge--pill',
+  sent: 'hub-badge hub-badge--pill hub-badge-success',
+  dead: 'hub-badge hub-badge--pill hub-badge-danger',
+}
+
 export default function ShareFtDialog({ doc, onClose }) {
   const queryClient = useQueryClient()
   const [fluxId, setFluxId] = useState('')
@@ -28,7 +40,7 @@ export default function ShareFtDialog({ doc, onClose }) {
     (flux) => flux.enabled !== false,
   )
 
-  // Historique des envois du document (rafraîchi à la demande).
+  // Historique des envois du document (re-lecture après refresh).
   const sharesQuery = useApiQuery({
     queryKey: ['ft-shares', doc.id],
     endpoint: '/api/ft-shares',
@@ -44,8 +56,27 @@ export default function ShareFtDialog({ doc, onClose }) {
     mutationOptions: { onSuccess: (result) => setShareResult(result) },
   })
 
+  // Refresh du statut M2M d'un envoi (manager) — le helper fetch socle
+  // (useApiMutation) gère le retry-401 ; à la fin de chaque appel
+  // l'historique est re-lu (invalidateKeys).
+  const refresh = useApiMutation({
+    endpoint: ({ id }) => `/api/ft-shares/${id}/refresh`,
+    method: 'GET',
+    invalidateKeys: [['ft-shares', doc.id]],
+  })
+
   const refreshHistory = () => {
-    queryClient.invalidateQueries({ queryKey: ['ft-shares', doc.id] })
+    // D'ABORD le refresh M2M des envois traçables (transfer_id), la re-lecture
+    // suit à la settle de chaque appel. Sans transfer_id (réponse FT non
+    // JSON au push), rien à interroger : simple re-lecture de la liste.
+    const followed = shares.filter((row) => row.transfer_id)
+    if (followed.length === 0 || refresh.isPending) {
+      queryClient.invalidateQueries({ queryKey: ['ft-shares', doc.id] })
+      return
+    }
+    for (const row of followed) {
+      refresh.mutate({ id: row.id })
+    }
   }
 
   const submit = (event) => {
@@ -74,7 +105,9 @@ export default function ShareFtDialog({ doc, onClose }) {
           <h2 className="hub-modal-title">Envoyer « {doc.titre} » via FileTransfert</h2>
         </div>
         <div className="hub-modal-body">
-          {(isUnavailable(fluxQuery.error) || isUnavailable(share.error)) && (
+          {(isUnavailable(fluxQuery.error) ||
+            isUnavailable(share.error) ||
+            isUnavailable(refresh.error)) && (
             <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
               FileTransfert est injoignable. Vérifiez que le service tourne, que le flux
               (ex. « ged-share ») existe côté FileTransfert, puis réessayez — le document
@@ -89,6 +122,11 @@ export default function ShareFtDialog({ doc, onClose }) {
           {share.error && !isUnavailable(share.error) && (
             <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
               Envoi impossible : {share.error.message}
+            </div>
+          )}
+          {refresh.error && !isUnavailable(refresh.error) && (
+            <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
+              Suivi indisponible : {refresh.error.message}
             </div>
           )}
           {shareResult && (
@@ -144,10 +182,11 @@ export default function ShareFtDialog({ doc, onClose }) {
                 type="button"
                 className="hub-button hub-button-secondary hub-button--sm"
                 onClick={refreshHistory}
-                title="Recharger l'historique (pas de suivi automatique)"
+                disabled={refresh.isPending}
+                title="Interroger le statut FileTransfert puis recharger l'historique (pas de suivi automatique)"
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
-                  <RefreshCw size={14} /> Rafraîchir
+                  <RefreshCw size={14} /> {refresh.isPending ? 'Actualisation…' : 'Rafraîchir'}
                 </span>
               </button>
             </div>
@@ -172,7 +211,9 @@ export default function ShareFtDialog({ doc, onClose }) {
                       <tr key={row.id}>
                         <td>{row.destination_label || '—'}</td>
                         <td>
-                          <span className="hub-badge hub-badge--pill">{row.status}</span>
+                          <span className={STATUS_BADGE_CLASS[row.status] ?? 'hub-badge hub-badge--pill'}>
+                            {row.status}
+                          </span>
                         </td>
                         <td style={{ fontFamily: 'var(--hub-font-mono)', fontSize: 'var(--hub-font-size-xs)' }}>
                           {row.transfer_id || '—'}
