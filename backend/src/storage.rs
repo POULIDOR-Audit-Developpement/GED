@@ -152,8 +152,10 @@ fn canonical_ancestor(path: &Path) -> PathBuf {
 /// Construit le chemin serveur complet d'un document :
 /// `base/{kind}/{person_id}/{type_code}/{doc_id}_{sanitize(original)}`.
 ///
-/// Défensif (spec §8) : `kind` doit valoir `client` ou `salarie`
-/// ([`StorageError::InvalidFilename`]) ; `person_id`/`type_code`/`doc_id`
+/// Défensif (spec §8) : `kind` doit valoir `client`, `salarie` — ou
+/// `general`, arbo des documents sans fiche (Task 7 : `person_id="none"`,
+/// cohérence fixée et pinée par test) — sinon
+/// [`StorageError::InvalidFilename`] ; `person_id`/`type_code`/`doc_id`
 /// doivent être alnum+dash non vides, sinon [`StorageError::PathEscape`]
 /// (tout composant malformé est traité comme une tentative d'évasion) ;
 /// enfin le résultat canonique doit rester sous la base canonique — sinon
@@ -167,7 +169,7 @@ pub fn build_stored_path(
     original: &str,
     doc_id: &str,
 ) -> Result<PathBuf, StorageError> {
-    if kind != "client" && kind != "salarie" {
+    if kind != "client" && kind != "salarie" && kind != "general" {
         return Err(StorageError::InvalidFilename);
     }
     for (label, value) in [
@@ -256,5 +258,22 @@ mod tests {
             .expect("chemin valide");
         assert!(path.starts_with(&base));
         assert!(build_stored_path(&base, "client", "../p", "contrat", "x.pdf", "d1").is_err());
+    }
+
+    /// Documents généraux (Task 7) : kind `general` + person_id `none` —
+    /// arbo `{base}/general/none/{type_code}/{doc_id}_{filename}`, toujours
+    /// confinée (cohérence fixée une fois, pinée ici).
+    #[test]
+    fn stored_path_accepts_general_kind() {
+        let base = std::env::temp_dir().join("ged-storage-unit-general");
+        let path = build_stored_path(&base, "general", "none", "contrat", "info.pdf", "d9")
+            .expect("kind general accepté");
+        assert_eq!(
+            path,
+            base.join("general").join("none").join("contrat").join("d9_info.pdf")
+        );
+        assert!(path.starts_with(&base));
+        // kind inconnu (hors client/salarie/general) toujours refusé.
+        assert!(build_stored_path(&base, "admin", "none", "contrat", "x.pdf", "d1").is_err());
     }
 }

@@ -44,6 +44,7 @@ use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
+use crate::routes::documents::{document_item_json, documents_for_person};
 
 // ---------------------------------------------------------------------------
 // Routeur — GET gated USER, écritures gated MANAGER (par route)
@@ -302,10 +303,15 @@ async fn get_person(
     .await;
     match found {
         Ok(Some(person)) => {
-            // documents : branché en Task 7 (DocumentItem actifs de la
-            // fiche) — vide pour l'instant (contrat du plan Task 5).
+            // Documents ACTIFS de la fiche (branché Task 7) — tri
+            // date_fin ASC NULLS LAST puis created_at DESC, DocumentItem
+            // (shape unique, deleted_at IS NULL).
+            let documents = match documents_for_person(&state.pool, &person.id).await {
+                Ok(docs) => docs.iter().map(document_item_json).collect::<Vec<_>>(),
+                Err(err) => return db_error("Documents fiche", err),
+            };
             let mut body = person_json(&person);
-            body["documents"] = json!([]);
+            body["documents"] = json!(documents);
             Json(body).into_response()
         }
         Ok(None) => detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string()),

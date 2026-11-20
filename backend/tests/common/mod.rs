@@ -137,6 +137,120 @@ pub fn request(method: &str, uri: &str, token: Option<&str>, body: Option<Value>
     }
 }
 
+// ---------------------------------------------------------------------------
+// Multipart (Task 7) — construction minimale, boundary fixe en test
+// ---------------------------------------------------------------------------
+
+/// Boundary fixe (les tests n'ont aucun risque de collision de contenu).
+pub const MULTIPART_BOUNDARY: &str = "gedamtestboundary42";
+
+/// Partie d'un corps multipart/FormData : fichier (`filename` + content-type)
+/// ou champ texte.
+pub struct MpPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+/// Partie fichier du champ `files` (1 par fichier — convention Task 7).
+pub fn file_part(
+    name: &str,
+    filename: &str,
+    content_type: &str,
+    bytes: impl Into<Vec<u8>>,
+) -> MpPart {
+    MpPart {
+        name: name.to_string(),
+        filename: Some(filename.to_string()),
+        content_type: Some(content_type.to_string()),
+        bytes: bytes.into(),
+    }
+}
+
+/// Champ texte du formulaire (person_id, type_id, dates, notes, titre…).
+pub fn text_part(name: &str, value: &str) -> MpPart {
+    MpPart {
+        name: name.to_string(),
+        filename: None,
+        content_type: None,
+        bytes: value.as_bytes().to_vec(),
+    }
+}
+
+/// Requête POST multipart/FormData, corps construit à la main (style multer) —
+/// même shape que ce que produirait un navigateur (`FormData` JS).
+/// `token: None` → aucune entête Authorization (401 sans token).
+pub fn multipart_request(uri: &str, token: Option<&str>, parts: &[MpPart]) -> Request<Body> {
+    let mut body: Vec<u8> = Vec::new();
+    for part in parts {
+        body.extend_from_slice(format!("--{}\r\n", MULTIPART_BOUNDARY).as_bytes());
+        match (&part.filename, &part.content_type) {
+            (Some(filename), Some(ct)) => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                        part.name, filename
+                    )
+                    .as_bytes(),
+                );
+                body.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+            }
+            (Some(filename), None) => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n",
+                        part.name, filename
+                    )
+                    .as_bytes(),
+                );
+            }
+            _ => {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{}\"\r\n",
+                        part.name
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+        body.extend_from_slice(b"\r\n");
+        body.extend_from_slice(&part.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{}--\r\n", MULTIPART_BOUNDARY).as_bytes());
+
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
+        );
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    builder
+        .body(Body::from(body))
+        .expect("requête multipart")
+}
+
+/// Variante de [`serve`] pour les réponses binaires (download Task 7) :
+/// statut + headers + octets bruts (pas de parse JSON).
+pub async fn serve_raw(
+    router: Router,
+    req: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+    let response = router.oneshot(req).await.expect("réponse in-process");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = axum::body::to_bytes(response.into_body(), 8_388_608)
+        .await
+        .expect("corps lisible");
+    (status, headers, body)
+}
+
 /// State de test : JWKS servis par le serveur simulé, cache JWKS en tmpdir
 /// (convention G3 : initialize peut écrire son cache — jamais dans le repo).
 pub async fn state_with_jwks(
