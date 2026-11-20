@@ -138,6 +138,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               onEdit={actions.openEdit}
               onToggleStatus={actions.toggleStatus}
               onDelete={actions.askDelete}
+              onShare={actions.share}
             />
             <Pagination page={page} pageSize={20} total={total} onPage={setPage} />
           </>

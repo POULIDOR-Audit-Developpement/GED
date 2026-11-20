@@ -1,18 +1,20 @@
-import { Archive, Download, FileText, Pencil, Send, Trash2 } from 'lucide-react'
+import { Archive, Download, Eye, FileText, Pencil, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue } from '../lib/format.js'
 
 // Tableau des documents — shape DocumentItem unique du backend (16 champs,
 // person_*/type_* déjà résolus par le JOIN serveur ; stored_path jamais
 // exposé). Réutilisée par PersonDetail (tri date_fin ASC NULLS LAST imposé
-// par l'API) et DocumentsView (tri created_at DESC).
+// par l'API), DocumentsView et DeadlinesView.
 //
 // Task 10 : colonne actions en PLACEHOLDER (handlers absents → boutons
-// désactivés « Bientôt disponible », branchés Task 11 : téléchargement,
-// édition métadonnées, archivage, suppression ; Task 12 : partage FT).
+// désactivés « Bientôt disponible ») ; branchée Task 11 : téléchargement,
+// édition métadonnées, archivage, suppression ; Task 12 : partage FT et
+// ouverture depuis les échéances (onOpen → Documents pré-filtré).
 export default function DocumentsTable({
   documents,
   canWrite = false,
   emptyLabel = 'Aucun document',
+  onOpen,
   onDownload,
   onEdit,
   onToggleStatus,
@@ -103,6 +105,17 @@ export default function DocumentsTable({
                 </td>
                 <td>
                   <div style={{ display: 'flex', gap: 'var(--hub-space-1)' }}>
+                    {onOpen && (
+                      <button
+                        type="button"
+                        className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Voir ${doc.titre} dans les documents`}
+                        title="Voir dans les documents"
+                        onClick={() => onOpen(doc)}
+                      >
+                        <Eye size={14} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="hub-button hub-button-secondary hub-button--sm"

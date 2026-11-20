@@ -66,6 +66,14 @@ function App() {
     setOpenPersonId(null)
     setActiveTab('documents')
   }
+  // Lien échéance → document : bascule sur Documents pré-filtré (q = titre
+  // du document + fiche liée le cas échéant).
+  const openDocumentFromDeadline = (doc) => {
+    openDocuments({
+      q: doc.titre || undefined,
+      person_id: doc.person_id || undefined,
+    })
+  }
 
   const visibleTabs = TABS.filter((tab) => !tab.adminOnly || isAdmin)
 
@@ -152,7 +160,7 @@ function App() {
             ) : activeTab === 'documents' ? (
               <DocumentsView canWrite={canWrite} searchSeed={documentsSeed} />
             ) : activeTab === 'deadlines' ? (
-              <DeadlinesView />
+              <DeadlinesView onOpenDocument={openDocumentFromDeadline} />
             ) : (
               <AdminView />
             )}

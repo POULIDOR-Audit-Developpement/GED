@@ -40,8 +40,14 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
+/// ids de flux FileTransfert des tests — le contrat RÉEL expose des id UUID
+/// EN CHAÎNE (dispatch_flux.id VARCHAR(36) côté hubfiletransfert) : le fix
+/// flux_id i64 → String (Task 12) aligne le handler GED sur ce contrat.
+const FLUX_ID: &str = "3f6c1a2e-1c11-4f0e-9d1a-5f2e0000abcd";
+const FLUX_ID_2: &str = "5b9d2f41-77aa-4c02-8e55-9a1b0000ef12";
+
 /// Chemin du push dispatch côté FileTransfert (contrat M2M, spec §7).
-fn push_path(flux_id: i64) -> String {
+fn push_path(flux_id: &str) -> String {
     format!("/api/dispatch/m2m/flux/{flux_id}/push")
 }
 
@@ -99,7 +105,7 @@ impl Ctx {
 
 /// Monte le faux FT : push du flux → 201 {transfer_id} (ou {id} si
 /// `id_field`).
-async fn mock_ft_push(ctx: &Ctx, flux_id: i64, body: Value) {
+async fn mock_ft_push(ctx: &Ctx, flux_id: &str, body: Value) {
     Mock::given(method("POST"))
         .and(path(push_path(flux_id)))
         .respond_with(ResponseTemplate::new(201).set_body_json(body))
@@ -145,7 +151,7 @@ async fn upload_document(ctx: &Ctx, person_id: &str, filename: &str) -> String {
 }
 
 /// POST share-ft → (status, body).
-async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: i64) -> (axum::http::StatusCode, Value) {
+async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: &str) -> (axum::http::StatusCode, Value) {
     serve(
         ctx.router.clone(),
         request(
@@ -185,17 +191,17 @@ async fn count_ft_shares(ctx: &Ctx) -> i64 {
 #[tokio::test]
 async fn share_document_pushes_multipart() {
     let Some(ctx) = mount().await else { return };
-    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
 
     // 401 sans token (byte-exact hub-client), 403 user (écriture = manager).
-    let (status, body) = share_ft(&ctx, "00000000-0000-0000-0000-000000000000", None, 7).await;
+    let (status, body) = share_ft(&ctx, "00000000-0000-0000-0000-000000000000", None, FLUX_ID).await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
     let person_id = create_person(&ctx, "Dupont").await;
     let doc_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
 
-    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.user), 7).await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.user), FLUX_ID).await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(
         body,
@@ -204,7 +210,7 @@ async fn share_document_pushes_multipart() {
     );
 
     // Partage manager → 201 {share_id, transfer_id, status}.
-    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["transfer_id"], "t-123", "{body}");
     assert_eq!(body["status"], "queued", "{body}");
@@ -215,7 +221,7 @@ async fn share_document_pushes_multipart() {
 
     // Requête capturée par le faux FT : UN push, multipart champ `file`
     // (octets + filename), headers du contrat M2M.
-    let reqs = ft_requests_at(&ctx, &push_path(7)).await;
+    let reqs = ft_requests_at(&ctx, &push_path(FLUX_ID)).await;
     assert_eq!(reqs.len(), 1, "UN seul push : {}", reqs.len());
     let req = &reqs[0];
     let auth = req
@@ -286,7 +292,7 @@ async fn share_ft_down_503_no_row() {
     let Some(ctx) = mount().await else { return };
     // FT répond 500 sur le push.
     Mock::given(method("POST"))
-        .and(path(push_path(7)))
+        .and(path(push_path(FLUX_ID)))
         .respond_with(ResponseTemplate::new(500))
         .mount(&ctx.ft)
         .await;
@@ -294,7 +300,7 @@ async fn share_ft_down_503_no_row() {
     let person_id = create_person(&ctx, "Martin").await;
     let doc_id = upload_document(&ctx, &person_id, "contrat-martin.pdf").await;
 
-    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 503, "{body}");
     assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
 
@@ -319,8 +325,8 @@ async fn share_ft_down_503_no_row() {
 async fn ft_shares_listed_by_document() {
     let Some(ctx) = mount().await else { return };
     // Deux flux : le push du doc2 répond « id » (fallback contrat plan).
-    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
-    mock_ft_push(&ctx, 8, json!({"id": "t-999"})).await;
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
+    mock_ft_push(&ctx, FLUX_ID_2, json!({"id": "t-999"})).await;
 
     let person_id = create_person(&ctx, "Rossi").await;
     let doc1 = upload_document(&ctx, &person_id, "contrat-1.pdf").await;
@@ -335,9 +341,9 @@ async fn ft_shares_listed_by_document() {
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
-    let (status, _) = share_ft(&ctx, &doc1, Some(&ctx.manager), 7).await;
+    let (status, _) = share_ft(&ctx, &doc1, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201);
-    let (status, _) = share_ft(&ctx, &doc2, Some(&ctx.manager), 8).await;
+    let (status, _) = share_ft(&ctx, &doc2, Some(&ctx.manager), FLUX_ID_2).await;
     assert_eq!(status, 201);
 
     // Historique du doc1 (user) : UNE ligne, shape exacte à 7 clés.
@@ -469,14 +475,14 @@ async fn ft_flux_proxied() {
 #[tokio::test]
 async fn share_ft_document_deleted_404() {
     let Some(ctx) = mount().await else { return };
-    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
 
     let person_id = create_person(&ctx, "Bernard").await;
     let doc_id = upload_document(&ctx, &person_id, "contrat-bernard.pdf").await;
 
     // Document inconnu → 404.
     let (status, body) =
-        share_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager), 7).await;
+        share_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, json!({"detail": "Document introuvable"}), "{body}");
 
@@ -487,12 +493,12 @@ async fn share_ft_document_deleted_404() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, json!({"detail": "Document introuvable"}), "{body}");
 
     // AUCUN push parti (404 décidé AVANT l'appel FT) ni ligne écrite.
-    let reqs = ft_requests_at(&ctx, &push_path(7)).await;
+    let reqs = ft_requests_at(&ctx, &push_path(FLUX_ID)).await;
     assert!(reqs.is_empty(), "aucun push sur 404 : {}", reqs.len());
     assert_eq!(count_ft_shares(&ctx).await, 0);
 

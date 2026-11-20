@@ -132,9 +132,14 @@ fn db_error(context: &str, err: sqlx::Error) -> Response {
 // POST /api/documents/{id}/share-ft — push multipart (manager)
 // ---------------------------------------------------------------------------
 
+// FIX cross-layer (Task 12, frontend) : le plan Task 9 typait `flux_id: i64`
+// mais FileTransfert identifie ses flux par des id UUID EN CHAÎNE (colonnes
+// VARCHAR(36) dispatch_flux.id, cf. hubfiletransfert models.rs / FluxResponse)
+// — un i64 rejetait tout partage réel (422 serde). Le champ est donc une
+// String, réinjectée telle quelle dans l'URL du push.
 #[derive(Debug, Deserialize)]
 struct ShareFtInput {
-    flux_id: i64,
+    flux_id: String,
     destination_label: String,
 }
 

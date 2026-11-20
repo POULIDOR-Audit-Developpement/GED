@@ -135,6 +135,7 @@ export default function PersonDetail({ personId, onBack, canWrite }) {
           onEdit={actions.openEdit}
           onToggleStatus={actions.toggleStatus}
           onDelete={actions.askDelete}
+          onShare={actions.share}
         />
       </section>
 
