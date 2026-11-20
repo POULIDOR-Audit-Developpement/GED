@@ -5,15 +5,31 @@
 //! [`hub_client::app::create_router`] (routes socle d'abord, métier EN
 //! DERNIER, miroir de l'assemblage items du squelette).
 //!
-//! Task 3 : `ged_router` vide — enrichi par les Tasks 5-9 (persons,
-//! document_types, documents, deadlines, ft_shares).
+//! Task 3 : `ged_router` vide ; enrichi par les Tasks 5-9 :
+//! - Task 5 : [`persons`] (fiches, garde homonymes) ;
+//! - Tasks 6-9 : document_types, documents, deadlines, ft_shares.
 
 use std::sync::Arc;
 
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
 use axum::Router;
 use hub_client::state::AppState;
+use serde_json::json;
 
-/// Routeur métier GED — vide provisoirement (Router::new()).
-pub fn ged_router(_state: Arc<AppState>) -> Router {
-    Router::new()
+pub mod persons;
+
+/// Shape d'erreur `{"detail": "..."}` (convention socle) — définie UNE fois
+/// ici et réutilisée par tous les modules routes via `use super::` (les
+/// helpers `db_error`, qui loggent le contexte, restent copiés par module :
+/// pas de refactor transversal, contrat du plan).
+pub fn detail_response(status: StatusCode, detail: String) -> Response {
+    (status, Json(json!({ "detail": detail }))).into_response()
+}
+
+/// Routeur métier GED — fusion des modules métier (Task 5 : persons ;
+/// Tasks 6-9 à venir : document_types, documents, deadlines, ft_shares).
+pub fn ged_router(state: Arc<AppState>) -> Router {
+    persons::persons_router(state)
 }
