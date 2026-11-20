@@ -259,6 +259,20 @@ pub async fn state_with_jwks(
     key: &RsaPrivateKey,
     cfg_map: BTreeMap<String, String>,
 ) -> Arc<AppState> {
+    let registry_storage = tempfile::tempdir().expect("tmpdir registry").keep();
+    state_with_jwks_isolated(server, pool, key, cfg_map, registry_storage).await
+}
+
+/// State de test avec storage du registry redirigé (Task 9 : le register
+/// M2M écrit `.hub_credentials` + lock — en tempdir, aucun état résiduel
+/// partagé entre runs, parité `AppState::with_pool_isolated`).
+pub async fn state_with_jwks_isolated(
+    server: &MockServer,
+    pool: PgPool,
+    key: &RsaPrivateKey,
+    cfg_map: BTreeMap<String, String>,
+    registry_storage: PathBuf,
+) -> Arc<AppState> {
     let public = RsaPublicKey::from(key);
     let jwks = json!({
         "keys": [{
@@ -277,9 +291,46 @@ pub async fn state_with_jwks(
         .await;
     let cfg = Arc::new(Config::from_map(&cfg_map));
     let cache = tempfile::tempdir().expect("tmpdir").keep();
-    let state = AppState::with_pool_and_jwks_cache(cfg, pool, cache.join("jwks.json"));
+    let state = AppState::with_pool_isolated(cfg, pool, registry_storage, cache.join("jwks.json"));
     state.auth.initialize().await.ok();
     state
+}
+
+/// Routes HUB simulées pour le M2M sortant (Task 9) : register (200 +
+/// credentials), mint `client_credentials` (200 + access_token — sans
+/// `expires_at` le fallback socle 28 min s'applique) et discovery
+/// listant `file-transfert` vers `ft_uri` (2e wiremock = faux FT).
+/// Clé `services` acceptée par le discover hub-client (parité :
+/// shared_services | services | apps).
+pub async fn mount_hub_m2m(server: &MockServer, ft_uri: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "is_new": true,
+            "credentials": {"client_id": "cid-test", "client_secret": "secret-test"},
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "m2m-test-token",
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/apps/discover"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "services": [{
+                "slug": "file-transfert",
+                "name": "FileTransfert",
+                "api_url": ft_uri,
+                "is_shared": true,
+                "is_healthy": true,
+            }],
+        })))
+        .mount(server)
+        .await;
 }
 
 /// Router complet de l'app (socle core/backup + métier GED) — même

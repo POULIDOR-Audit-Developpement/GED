@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests du partage externe FileTransfert (Task 9, plan 2026-11-20-ged-am)
+//! — spec GED §7 (M2M sortant, X-App-Slug, flux `ged-share`).
+//!
+//! Pinés (Review Focus 4 du plan) :
+//! - `POST /api/documents/{id}/share-ft` (manager) : push multipart
+//!   **champ `file`** vers `{api_url}/api/dispatch/m2m/flux/{flux_id}/push`
+//!   avec headers `Authorization: Bearer <m2m>`, `X-Slug: file-transfert`,
+//!   `X-App-Slug` (slug de la config) → 201 + ligne `ft_shares`
+//!   (status queued, transfer_id de la réponse FT) ;
+//! - **FT down/500 → 503 « FileTransfert injoignable » et AUCUNE ligne
+//!   écrite** (document + fichier intacts) ;
+//! - `GET /api/ft-shares?document_id=` (user) : historique par document ;
+//! - `GET /api/ft/flux` (manager) : proxy JSON, réponse FT passée telle
+//!   quelle ;
+//! - document absent/soft-deleted → 404 « Document introuvable », aucun
+//!   appel FT.
+//!
+//! Harness : wiremock HUB exposant `/api/apps/register`, `/api/auth/token`
+//! et `/api/apps/discover` (file-transfert listé, api_url = SECOND wiremock
+//! = faux FT qui capture la requête). Storage du registry en tempdir
+//! (`.hub_credentials` jamais dans le repo). Skip gracieux sans DB.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{
+    app_router, apply_app_migrations, file_part, fresh_pool, multipart_request, request, serve,
+    serve_raw, setup_test_db, state_with_jwks_isolated, teardown_db, test_config, text_part,
+    MpPart,
+};
+use hub_client::state::AppState;
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+
+/// Chemin du push dispatch côté FileTransfert (contrat M2M, spec §7).
+fn push_path(flux_id: i64) -> String {
+    format!("/api/dispatch/m2m/flux/{flux_id}/push")
+}
+
+/// Contexte de test : router + state + tokens + DB jetable + hub/FT wiremock.
+struct Ctx {
+    router: axum::Router,
+    state: Arc<AppState>,
+    manager: String,
+    user: String,
+    uploads: tempfile::TempDir,
+    db_name: String,
+    hub: MockServer,
+    ft: MockServer,
+}
+
+/// Montage complet : DB jetable + HUB simulé (JWKS + register + token +
+/// discover → file-transfert pointe sur le faux FT) + router de l'app.
+/// `None` → DB absente (skip gracieux).
+async fn mount() -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let hub = MockServer::start().await;
+    let ft = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
+    let registry_storage = tempfile::tempdir().expect("tempdir registry").keep();
+    let mut cfg = test_config(&hub);
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
+    common::mount_hub_m2m(&hub, &ft.uri()).await;
+    let state = state_with_jwks_isolated(&hub, pool, &key, cfg, registry_storage).await;
+    let manager = common::token_for(&key, "chef", "manager");
+    let user = common::token_for(&key, "alice", "user");
+    Some(Ctx {
+        router: app_router(state.clone()),
+        state,
+        manager,
+        user,
+        uploads,
+        db_name: db.name,
+        hub,
+        ft,
+    })
+}
+
+impl Ctx {
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
+}
+
+/// Monte le faux FT : push du flux → 201 {transfer_id} (ou {id} si
+/// `id_field`).
+async fn mock_ft_push(ctx: &Ctx, flux_id: i64, body: Value) {
+    Mock::given(method("POST"))
+        .and(path(push_path(flux_id)))
+        .respond_with(ResponseTemplate::new(201).set_body_json(body))
+        .mount(&ctx.ft)
+        .await;
+}
+
+/// Crée une fiche via l'API (manager) et retourne son id.
+async fn create_person(ctx: &Ctx, nom: &str) -> String {
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            "/api/persons",
+            Some(&ctx.manager),
+            Some(json!({"kind": "client", "nom": nom, "prenom": "Bernard"})),
+        ),
+    )
+    .await;
+    body["id"].as_str().unwrap().to_string()
+}
+
+/// Upload un document (contrat sur une fiche) et retourne son id.
+async fn upload_document(ctx: &Ctx, person_id: &str, filename: &str) -> String {
+    let parts: Vec<MpPart> = vec![
+        file_part(
+            "files",
+            filename,
+            "application/pdf",
+            b"%PDF-1.4 contrat de test".to_vec(),
+        ),
+        text_part("person_id", person_id),
+        text_part("type_id", SEED_CONTRAT),
+        text_part("date_fin", "2027-06-30"),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "prérequis upload : {body}");
+    body[0]["id"].as_str().unwrap().to_string()
+}
+
+/// POST share-ft → (status, body).
+async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: i64) -> (axum::http::StatusCode, Value) {
+    serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            &format!("/api/documents/{doc_id}/share-ft"),
+            token,
+            Some(json!({"flux_id": flux_id, "destination_label": "NAS partenaire"})),
+        ),
+    )
+    .await
+}
+
+/// Requêtes capturées par le faux FT sur un chemin donné.
+async fn ft_requests_at(ctx: &Ctx, route: &str) -> Vec<wiremock::Request> {
+    ctx.ft
+        .received_requests()
+        .await
+        .expect("requêtes FT enregistrées")
+        .into_iter()
+        .filter(|r| r.url.path() == route)
+        .collect()
+}
+
+/// count(*) de ft_shares (lecture directe DB — Review Focus 4).
+async fn count_ft_shares(ctx: &Ctx) -> i64 {
+    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM ft_shares")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count ft_shares");
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Push multipart — 201 + traçabilité ft_shares (Review Focus 4 côté succès)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_document_pushes_multipart() {
+    let Some(ctx) = mount().await else { return };
+    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
+
+    // 401 sans token (byte-exact hub-client), 403 user (écriture = manager).
+    let (status, body) = share_ft(&ctx, "00000000-0000-0000-0000-000000000000", None, 7).await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
+
+    let person_id = create_person(&ctx, "Dupont").await;
+    let doc_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.user), 7).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
+        "{body}"
+    );
+
+    // Partage manager → 201 {share_id, transfer_id, status}.
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["transfer_id"], "t-123", "{body}");
+    assert_eq!(body["status"], "queued", "{body}");
+    assert!(
+        body["share_id"].is_string(),
+        "share_id attendu : {body}"
+    );
+
+    // Requête capturée par le faux FT : UN push, multipart champ `file`
+    // (octets + filename), headers du contrat M2M.
+    let reqs = ft_requests_at(&ctx, &push_path(7)).await;
+    assert_eq!(reqs.len(), 1, "UN seul push : {}", reqs.len());
+    let req = &reqs[0];
+    let auth = req
+        .headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .expect("Authorization présent");
+    assert!(
+        auth.starts_with("Bearer ") && auth.len() > "Bearer ".len(),
+        "Bearer non vide : {auth:?}"
+    );
+    assert_eq!(
+        req.headers.get("x-slug").and_then(|v| v.to_str().ok()),
+        Some("file-transfert"),
+        "X-Slug cible"
+    );
+    let app_slug = req
+        .headers
+        .get("x-app-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-App-Slug présent");
+    assert!(!app_slug.is_empty(), "X-App-Slug non vide");
+    let body_text = String::from_utf8_lossy(&req.body);
+    assert!(
+        body_text.contains("name=\"file\""),
+        "champ multipart `file` requis : {body_text}"
+    );
+    assert!(
+        body_text.contains("filename=\"contrat-dupont.pdf\""),
+        "filename transporté : {body_text}"
+    );
+    assert!(body_text.contains("%PDF-1.4"), "octets du fichier : {body_text}");
+
+    // Traçabilité : UNE ligne ft_shares (queued, t-123, partagé par « chef »).
+    assert_eq!(count_ft_shares(&ctx).await, 1);
+    let row: (String, Option<String>, String, String, Option<String>) = sqlx::query_as(
+        "SELECT destination_label, transfer_id, status, shared_by, document_id \
+         FROM ft_shares WHERE document_id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("ligne ft_shares");
+    assert_eq!(row.0, "NAS partenaire");
+    assert_eq!(row.1.as_deref(), Some("t-123"));
+    assert_eq!(row.2, "queued");
+    assert_eq!(row.3, "chef");
+    assert_eq!(row.4.as_deref(), Some(doc_id.as_str()));
+
+    // Le document reste intact (téléchargeable, octets identiques).
+    let (status, _, bytes) = serve_raw(
+        ctx.router.clone(),
+        request("GET", &format!("/api/documents/{doc_id}/download"), Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(bytes.as_ref(), b"%PDF-1.4 contrat de test");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// FT down → 503, AUCUNE ligne écrite (Review Focus 4)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_ft_down_503_no_row() {
+    let Some(ctx) = mount().await else { return };
+    // FT répond 500 sur le push.
+    Mock::given(method("POST"))
+        .and(path(push_path(7)))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&ctx.ft)
+        .await;
+
+    let person_id = create_person(&ctx, "Martin").await;
+    let doc_id = upload_document(&ctx, &person_id, "contrat-martin.pdf").await;
+
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
+
+    // AUCUNE ligne orpheline (Review Focus 4) — document intact.
+    assert_eq!(count_ft_shares(&ctx).await, 0, "aucune ligne ft_shares");
+    let (status, _, bytes) = serve_raw(
+        ctx.router.clone(),
+        request("GET", &format!("/api/documents/{doc_id}/download"), Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "document intact");
+    assert_eq!(bytes.as_ref(), b"%PDF-1.4 contrat de test");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Historique par document — shape exacte, fallback transfer_id via « id »
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ft_shares_listed_by_document() {
+    let Some(ctx) = mount().await else { return };
+    // Deux flux : le push du doc2 répond « id » (fallback contrat plan).
+    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
+    mock_ft_push(&ctx, 8, json!({"id": "t-999"})).await;
+
+    let person_id = create_person(&ctx, "Rossi").await;
+    let doc1 = upload_document(&ctx, &person_id, "contrat-1.pdf").await;
+    let doc2 = upload_document(&ctx, &person_id, "contrat-2.pdf").await;
+
+    // 401 sans token sur la lecture aussi.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", &format!("/api/ft-shares?document_id={doc1}"), None, None),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
+
+    let (status, _) = share_ft(&ctx, &doc1, Some(&ctx.manager), 7).await;
+    assert_eq!(status, 201);
+    let (status, _) = share_ft(&ctx, &doc2, Some(&ctx.manager), 8).await;
+    assert_eq!(status, 201);
+
+    // Historique du doc1 (user) : UNE ligne, shape exacte à 7 clés.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", &format!("/api/ft-shares?document_id={doc1}"), Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body.as_array().expect("tableau nu : {body}");
+    assert_eq!(items.len(), 1, "{body}");
+    let share = &items[0];
+    let mut keys: Vec<&str> = share.as_object().expect("objet").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "created_at",
+            "destination_label",
+            "document_id",
+            "id",
+            "shared_by",
+            "status",
+            "transfer_id",
+        ],
+        "shape ft_share exacte : {share}"
+    );
+    assert_eq!(share["document_id"], doc1);
+    assert_eq!(share["transfer_id"], "t-123");
+    assert_eq!(share["status"], "queued");
+    assert_eq!(share["destination_label"], "NAS partenaire");
+    assert_eq!(share["shared_by"], "chef");
+
+    // Filtre par document : doc2 porte le fallback « id » → t-999.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", &format!("/api/ft-shares?document_id={doc2}"), Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body.as_array().expect("tableau nu : {body}");
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["transfer_id"], "t-999", "fallback champ « id » : {body}");
+
+    // Sans filtre : les 2 lignes.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft-shares", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body.as_array().expect("tableau nu").len(), 2, "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Proxy flux — GET /api/ft/flux (manager), réponse FT passée telle quelle
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ft_flux_proxied() {
+    let Some(ctx) = mount().await else { return };
+    let flux_body = json!({"flux": [{"id": 7, "label": "ged-share", "destinations": ["NAS"]}]});
+    Mock::given(method("GET"))
+        .and(path("/api/dispatch/m2m/flux"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(flux_body.clone()))
+        .mount(&ctx.ft)
+        .await;
+
+    // 401 sans token, 403 user (réservé manager).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft/flux", None, None),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft/flux", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
+        "{body}"
+    );
+
+    // Manager : le JSON FT est passé TEL QUEL.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft/flux", Some(&ctx.manager), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, flux_body, "réponse FT intacte : {body}");
+
+    // Headers du contrat M2M sur le proxy.
+    let reqs: Vec<wiremock::Request> = ctx
+        .ft
+        .received_requests()
+        .await
+        .expect("requêtes FT")
+        .into_iter()
+        .filter(|r| r.url.path() == "/api/dispatch/m2m/flux")
+        .collect();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    assert_eq!(
+        req.headers.get("x-slug").and_then(|v| v.to_str().ok()),
+        Some("file-transfert")
+    );
+    let app_slug = req
+        .headers
+        .get("x-app-slug")
+        .and_then(|v| v.to_str().ok())
+        .expect("X-App-Slug présent");
+    assert!(!app_slug.is_empty());
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Document absent ou soft-deleted → 404, AUCUN appel FT
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn share_ft_document_deleted_404() {
+    let Some(ctx) = mount().await else { return };
+    mock_ft_push(&ctx, 7, json!({"transfer_id": "t-123"})).await;
+
+    let person_id = create_person(&ctx, "Bernard").await;
+    let doc_id = upload_document(&ctx, &person_id, "contrat-bernard.pdf").await;
+
+    // Document inconnu → 404.
+    let (status, body) =
+        share_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager), 7).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body, json!({"detail": "Document introuvable"}), "{body}");
+
+    // Document soft-deleted → 404.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("DELETE", &format!("/api/documents/{doc_id}"), Some(&ctx.manager), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), 7).await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body, json!({"detail": "Document introuvable"}), "{body}");
+
+    // AUCUN push parti (404 décidé AVANT l'appel FT) ni ligne écrite.
+    let reqs = ft_requests_at(&ctx, &push_path(7)).await;
+    assert!(reqs.is_empty(), "aucun push sur 404 : {}", reqs.len());
+    assert_eq!(count_ft_shares(&ctx).await, 0);
+
+    ctx.teardown().await;
+}
