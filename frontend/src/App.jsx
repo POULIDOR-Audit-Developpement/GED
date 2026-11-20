@@ -150,7 +150,7 @@ function App() {
                 onOpenPerson={setOpenPersonId}
               />
             ) : activeTab === 'documents' ? (
-              <DocumentsView />
+              <DocumentsView canWrite={canWrite} searchSeed={documentsSeed} />
             ) : activeTab === 'deadlines' ? (
               <DeadlinesView />
             ) : (

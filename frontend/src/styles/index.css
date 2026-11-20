@@ -24,3 +24,45 @@
   gap: var(--hub-space-4);
   margin-top: var(--hub-space-3);
 }
+
+/* Dépôt : zone de drag & drop native (état, pas d'animation) */
+.ged-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--hub-space-2);
+  padding: var(--hub-space-6) var(--hub-space-4);
+  border: 1px dashed var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+  cursor: pointer;
+  text-align: center;
+}
+
+.ged-dropzone--active {
+  border-color: var(--hub-color-primary);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+/* Barre de progression d'upload : état CSS (largeur), aucune animation */
+.ged-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hub-color-surface-muted);
+  border: 1px solid var(--hub-color-border);
+  overflow: hidden;
+  margin-top: var(--hub-space-2);
+}
+
+.ged-progress > div {
+  height: 100%;
+  background: var(--hub-color-primary);
+}
+
+/* Filtres badges : badge inactif en tons neutres (actif = teinte primaire) */
+.ged-filter-badge[aria-pressed='false'] {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}

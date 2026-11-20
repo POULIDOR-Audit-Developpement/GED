@@ -1,7 +1,10 @@
 import { useState } from 'react'
 import { ArrowLeft, UploadCloud } from 'lucide-react'
 import { useApiQuery } from '@poulidor/hub-socle'
+import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import { formatDate } from '../lib/format.js'
+import DocumentActionDialogs from './DocumentActionDialogs.jsx'
+import DocumentUpload from './DocumentUpload.jsx'
 import DocumentsTable from './DocumentsTable.jsx'
 import PersonForm from './PersonForm.jsx'
 
@@ -10,17 +13,25 @@ import PersonForm from './PersonForm.jsx'
 // date_fin ASC NULLS LAST puis created_at DESC est IMPOSÉ par l'API, la table
 // affiche l'ordre reçu (état immuable, jamais de sort en place).
 //
-// Task 10 : actions documents en placeholder (branchées Task 11) ; le bouton
-// « Déposer un document » affiche un avertissement « bientôt disponible ».
+// Task 11 : bouton dépôt → DocumentUpload prérempli (person_id + kind,
+// sélecteur de types filtré), actions documents branchées (téléchargement,
+// édition, archivage, suppression ; partage FT branché Task 12).
 export default function PersonDetail({ personId, onBack, canWrite }) {
-  const [infoMessage, setInfoMessage] = useState('')
+  const [uploadOpen, setUploadOpen] = useState(false)
   const [editOpen, setEditOpen] = useState(false)
+  const actions = useDocumentActions()
 
   const personQuery = useApiQuery({
     queryKey: ['person', personId],
     endpoint: `/api/persons/${personId}`,
     auth: true,
   })
+  const typesQuery = useApiQuery({
+    queryKey: ['document-types'],
+    endpoint: '/api/document-types',
+    auth: true,
+  })
+  const types = Array.isArray(typesQuery.data) ? typesQuery.data : []
 
   if (personQuery.isLoading) {
     return <p style={{ color: 'var(--hub-color-muted)' }}>Chargement de la fiche…</p>
@@ -71,7 +82,7 @@ export default function PersonDetail({ personId, onBack, canWrite }) {
         <div className="hub-page-header-actions">
           {canWrite && (
             <>
-              <button type="button" className="hub-button" onClick={() => setInfoMessage('upload')}>
+              <button type="button" className="hub-button" onClick={() => setUploadOpen(true)}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
                   <UploadCloud size={16} /> Déposer un document
                 </span>
@@ -88,9 +99,9 @@ export default function PersonDetail({ personId, onBack, canWrite }) {
         </div>
       </div>
 
-      {infoMessage === 'upload' && (
-        <div className="hub-alert" role="status">
-          Le dépôt de documents depuis la fiche arrive avec la prochaine itération (Task 11).
+      {actions.error && (
+        <div className="hub-alert hub-alert-danger" role="alert">
+          {actions.error.message}
         </div>
       )}
 
@@ -120,8 +131,22 @@ export default function PersonDetail({ personId, onBack, canWrite }) {
           documents={person.documents}
           canWrite={canWrite}
           emptyLabel="Aucun document pour cette fiche"
+          onDownload={actions.download}
+          onEdit={actions.openEdit}
+          onToggleStatus={actions.toggleStatus}
+          onDelete={actions.askDelete}
         />
       </section>
+
+      {uploadOpen && (
+        <DocumentUpload
+          person={person}
+          types={types}
+          onClose={() => setUploadOpen(false)}
+        />
+      )}
+
+      <DocumentActionDialogs actions={actions} types={types} />
 
       {editOpen && (
         <PersonForm
