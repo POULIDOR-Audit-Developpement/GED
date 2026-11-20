@@ -1,0 +1,71 @@
+# GED Aide à Domicile — backend Rust (crate ged-am, hub-client embarqué)
+# Pattern dataplane (proxy-metier) : build multi-stage — la couche des
+# dépendances est mise en cache Docker tant que Cargo.toml / Cargo.lock ne
+# changent pas ; runtime debian:bookworm-slim minimal + curl (healthcheck
+# compose). Contexte de build = ./backend (cf. docker-compose.yml).
+# NB : PAS d'image socle — le contrat Hub est la crate hub-client embarquée
+# (parité avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md).
+
+# ─── Stage 1 : build cargo ───
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /build
+
+# Manifestes seuls d'abord : l'astuce du src fictif (dummy main/lib) force
+# cargo à ne compiler QUE les dépendances — couche cache tant que les
+# manifestes ne changent pas.
+COPY Cargo.toml Cargo.lock ./
+COPY hub-client ./hub-client
+RUN mkdir src \
+    && echo "fn main() {}" > src/main.rs \
+    && echo "" > src/lib.rs \
+    && cargo build --release \
+    && rm -rf src
+
+# Vrai code : seul le crate ged-am est recompilé (déps déjà en cache).
+COPY src ./src
+COPY migrations ./migrations
+RUN touch src/main.rs src/lib.rs && cargo build --release
+
+# ─── Stage 2 : runtime ───
+FROM debian:bookworm-slim
+
+# cwd = /app (fix C-1/I-1) : WORKDIR crée le dossier AVANT tout RUN/COPY —
+# /app/VERSION écrit relatif, et le cache JWKS RELATIF du hub-client
+# (auth.rs : « storage/hub_jwks_cache.json ») résout en /app/storage/
+# (scriptible par appuser) au lieu de /storage (root, non scriptible).
+WORKDIR /app
+
+# curl : healthcheck compose (/api/health). ca-certificates : stock
+# d'autorités pour le TLS sortant vers le Hub (register / M2M / JWKS).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Version exposée par /api/health (hub_client.config.app_version lit
+# /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
+# build est ./backend, le VERSION de l'app vit à la racine.
+ARG APP_VERSION=0.0.0
+RUN echo "${APP_VERSION}" > VERSION
+
+# Migrations : crate hub-client (090+ outbox) localisée au runtime via
+# HUB_CLIENT_MIGRATIONS_DIR — CARGO_MANIFEST_DIR est un chemin de BUILD,
+# absent du conteneur (pointeur G4). Migrations app (001-08x) en
+# /app/migrations (dossier fusionné standard de run_lifespan).
+COPY hub-client/migrations /app/hub-client-migrations
+ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
+COPY migrations /app/migrations
+
+COPY --from=builder /build/target/release/ged-am /usr/local/bin/ged-am
+
+# Dossiers d'exécution (credentials registry, uploads) — propriété de
+# l'utilisateur applicatif (piège « PermissionError /app/storage »).
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin appuser \
+    && mkdir -p /app/storage /app/uploads \
+    && chown -R appuser /app/storage /app/uploads
+USER appuser
+
+# Port non privilégié → aucune cap nécessaire (le compose ajoute
+# cap_drop ALL + no-new-privileges — durcissement inchangé).
+EXPOSE 8000
+
+ENTRYPOINT ["/usr/local/bin/ged-am"]

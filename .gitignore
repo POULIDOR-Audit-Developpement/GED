@@ -1,0 +1,128 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+/lib/
+/lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Translations
+*.mo
+*.pot
+
+# Environments
+.env
+.env.pre-*
+# Allowlist de partage IA (copiée depuis backend/m2m_share.yaml.example, par-app)
+backend/m2m_share.yaml
+.venv
+env/
+venv/
+ENV/
+env.bak/
+
+# Stamp de fraîcheur image api (ensure-api-fresh)
+.api-image.stamp
+
+# Artefact Docker : mountpoint créé au démarrage dev (./VERSION:/app/VERSION:ro
+# imbriqué dans ./backend:/app) — backend/VERSION ne doit jamais être commité
+backend/VERSION
+venv.bak/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+
+# Node (si jamais utilisé)
+node_modules/
+
+# Logs
+*.log
+logs/
+
+# Database
+*.db
+*.sqlite
+
+# Docker
+.docker/
+
+# Secrets
+*.pem
+*.key
+secrets/
+*.crt
+
+# SSL certificats générés
+ssl/server.*
+# openssl.cnf : fichier généré par station (contient l'IP LAN locale) — jamais versionné
+ssl/openssl.cnf
+
+# Backups générés
+*.zip
+
+# Docker volumes locaux
+postgres_data/
+uploads/
+
+# Backups générés par ACTIONS/.../BACKUP_DB
+backups/
+
+# Worktrees agents (cf. .opencode/skills/agent-isolation-git)
+.worktrees/
+
+# Cache runtime JWKS (écrit par hub_auth — jamais versionné)
+backend/storage/
+socle
+
+# Symlink dev vers le socle (INITIALISE v2 — cf. docs/REFERENCE-APP-FINE.md)
+socle
+
+# Build Cargo (backend Rust — target/ jamais commité)
+backend/target/

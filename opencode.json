@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "jellycode",
+  "plugins": [
+    "superpowers@git+https://github.com/obra/superpowers.git#8ca22dba9a94f28898bbce59f2537ff4d87c747d"
+  ],
+  "skills": {
+    "paths": [".opencode/skills"]
+  },
+  "mcp": {
+    "hub": {
+      "type": "local",
+      "command": ["python3", "-m", "hub_mcp.server"],
+      "enabled": false
+    }
+  }
+}
