@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Types de documents — CRUD `/api/document-types` (Task 6, plan
+//! 2026-11-20-ged-am), spec GED §4 (paramétrable admin) et §5 (API).
+//!
+//! - Rôles (convention socle, miroir persons.rs) : GET = `require_role(USER)`
+//!   en `route_layer` ; POST/PUT/DELETE = sous-router `require_role(ADMIN)`
+//!   — messages 401/403 byte-exact hub-client, jamais réécrits ici.
+//! - GET : tableau nu trié `actif DESC, sort_order ASC` (les actifs d'abord
+//!   pour les sélecteurs d'upload ; les désactivés restent listés pour
+//!   l'admin, spec §6). Shape `{id, code, libelle, applies_to, sort_order,
+//!   actif}`.
+//! - POST/PUT : validations body → 422 shape pydantic v2 (code/libellé vides,
+//!   enum applies_to) ; unicité du `code` → 422 `{"detail":"Code déjà
+//!   utilisé"}` (violation UNIQUE mappée, race-safe).
+//! - DELETE : RESTRICT logique (spec §4) — des documents liés (actifs OU
+//!   soft-deleted) → 409 `{"detail":"Type utilisé par des documents"}` ;
+//!   sinon soft `actif=false` (`{"message":"Type désactivé"}`) ; absent ou
+//!   déjà désactivé → 404 « Type introuvable ».
+//! - [`type_applies_to`] : lookup partagé avec Task 7 (cohérence kind à
+//!   l'upload).
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::error;
+
+use hub_client::auth::{require_role, RoleGuard, RoleLevel};
+use hub_client::state::AppState;
+
+use super::detail_response;
+
+// ---------------------------------------------------------------------------
+// Routeur — GET gated USER, écritures gated ADMIN (sous-router)
+// ---------------------------------------------------------------------------
+
+/// Routeur document_types — fusionné dans [`super::ged_router`].
+pub fn document_types_router(state: Arc<AppState>) -> Router {
+    // Lecture (user) : sélecteurs d'upload et filtres badges.
+    let read = Router::new()
+        .route("/api/document-types", get(list_document_types))
+        .route_layer(Extension(require_role(RoleLevel::USER)));
+    // Écriture (admin) : paramétrage réservé — un manager obtient
+    // 403 « Rôle insuffisant. Requis: admin, Actuel: manager » byte-exact.
+    let write = Router::new()
+        .route("/api/document-types", post(create_document_type))
+        .route(
+            "/api/document-types/{id}",
+            put(update_document_type).delete(delete_document_type),
+        )
+        .route_layer(Extension(require_role(RoleLevel::ADMIN)));
+    read.merge(write).with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Représentation — table `document_types` (migration 001, spec §4)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, sqlx::FromRow)]
+struct DocumentType {
+    id: String,
+    code: String,
+    libelle: String,
+    applies_to: String,
+    sort_order: i32,
+    actif: bool,
+}
+
+const TYPE_COLUMNS: &str = "id, code, libelle, applies_to, sort_order, actif";
+
+fn type_json(t: &DocumentType) -> Value {
+    json!({
+        "id": t.id,
+        "code": t.code,
+        "libelle": t.libelle,
+        "applies_to": t.applies_to,
+        "sort_order": t.sort_order,
+        "actif": t.actif,
+    })
+}
+
+fn db_error(context: &str, err: sqlx::Error) -> Response {
+    error!("❌ {context}: {err}");
+    detail_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Opération impossible : {err}"),
+    )
+}
+
+/// 422 « Code déjà utilisé » (violation UNIQUE sur `document_types.code`).
+fn duplicate_code_response() -> Response {
+    detail_response(StatusCode::UNPROCESSABLE_ENTITY, "Code déjà utilisé".to_string())
+}
+
+/// Lookup `applies_to` d'un type (Task 7 : cohérence kind à l'upload) —
+/// `None` si le type n'existe pas (404 côté appelant).
+pub async fn type_applies_to(pool: &sqlx::PgPool, type_id: &str) -> Option<String> {
+    let row = sqlx::query_as::<_, (String,)>(
+        "SELECT applies_to FROM document_types WHERE id = $1",
+    )
+    .bind(type_id)
+    .fetch_optional(pool)
+    .await;
+    match row {
+        Ok(Some((applies_to,))) => Some(applies_to),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation body — 422 shape pydantic v2 (miroir persons.rs)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct TypeInput {
+    code: String,
+    libelle: String,
+    applies_to: String,
+    sort_order: Option<i32>,
+}
+
+/// code/libellé non vides (Field min_length=1) et applies_to ∈
+/// {client, salarie, both} (Enum) → sinon 422 shape v2.
+fn validate_input(input: &TypeInput) -> Result<(), Response> {
+    if input.code.is_empty() {
+        return Err(string_too_short("code"));
+    }
+    if input.libelle.is_empty() {
+        return Err(string_too_short("libelle"));
+    }
+    if input.applies_to != "client" && input.applies_to != "salarie" && input.applies_to != "both" {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": [{
+                "type": "enum",
+                "loc": ["body", "applies_to"],
+                "msg": "Input should be 'client', 'salarie' or 'both'",
+                "input": input.applies_to,
+                "ctx": {"expected": "'client', 'salarie' or 'both'"},
+            }]})),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
+fn string_too_short(field: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"detail": [{
+            "type": "string_too_short",
+            "loc": ["body", field],
+            "msg": "String should have at least 1 character",
+            "input": "",
+            "ctx": {"min_length": 1},
+        }]})),
+    )
+        .into_response()
+}
+
+/// Mappe l'erreur INSERT/UPDATE : violation d'unicité du code → 422
+/// « Code déjà utilisé » (race-safe), autre → 500.
+fn write_error(context: &str, err: sqlx::Error) -> Response {
+    if let Some(db) = err.as_database_error() {
+        if db.is_unique_violation() {
+            return duplicate_code_response();
+        }
+    }
+    db_error(context, err)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn list_document_types(
+    State(state): State<Arc<AppState>>,
+    _guard: RoleGuard,
+) -> Response {
+    // Actifs d'abord (sélecteurs d'upload), puis sort_order croissant ;
+    // les désactivés restent visibles en fin de liste (admin, spec §6).
+    // `code` en tiebreaker pour un ordre déterministe à sort_order égal.
+    let rows = sqlx::query_as::<_, DocumentType>(&format!(
+        "SELECT {TYPE_COLUMNS} FROM document_types \
+         ORDER BY actif DESC, sort_order ASC, code ASC"
+    ))
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(types) => Json(json!(types.iter().map(type_json).collect::<Vec<_>>())).into_response(),
+        Err(err) => db_error("Liste types", err),
+    }
+}
+
+async fn create_document_type(
+    State(state): State<Arc<AppState>>,
+    _guard: RoleGuard,
+    Json(input): Json<TypeInput>,
+) -> Response {
+    if let Err(response) = validate_input(&input) {
+        return response;
+    }
+    let type_id = uuid::Uuid::new_v4().to_string();
+    let sort_order = input.sort_order.unwrap_or(0);
+    let created = sqlx::query_as::<_, DocumentType>(&format!(
+        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order) \
+         VALUES ($1, $2, $3, $4, $5) RETURNING {TYPE_COLUMNS}"
+    ))
+    .bind(&type_id)
+    .bind(&input.code)
+    .bind(&input.libelle)
+    .bind(&input.applies_to)
+    .bind(sort_order)
+    .fetch_one(&state.pool)
+    .await;
+    match created {
+        Ok(t) => (StatusCode::CREATED, Json(type_json(&t))).into_response(),
+        Err(err) => write_error("Création type", err),
+    }
+}
+
+async fn update_document_type(
+    State(state): State<Arc<AppState>>,
+    Path(type_id): Path<String>,
+    _guard: RoleGuard,
+    Json(input): Json<TypeInput>,
+) -> Response {
+    if let Err(response) = validate_input(&input) {
+        return response;
+    }
+    let sort_order = input.sort_order.unwrap_or(0);
+    let updated = sqlx::query_as::<_, DocumentType>(&format!(
+        "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
+         sort_order = $5 WHERE id = $1 AND actif = true RETURNING {TYPE_COLUMNS}"
+    ))
+    .bind(&type_id)
+    .bind(&input.code)
+    .bind(&input.libelle)
+    .bind(&input.applies_to)
+    .bind(sort_order)
+    .fetch_optional(&state.pool)
+    .await;
+    match updated {
+        Ok(Some(t)) => Json(type_json(&t)).into_response(),
+        Ok(None) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => write_error("Mise à jour type", err),
+    }
+}
+
+async fn delete_document_type(
+    State(state): State<Arc<AppState>>,
+    Path(type_id): Path<String>,
+    _guard: RoleGuard,
+) -> Response {
+    // RESTRICT logique (spec §4) : tout document lié — actif OU soft-deleted
+    // (l'historique doit rester lisible) — interdit la désactivation.
+    let has_documents = match sqlx::query_as::<_, (bool,)>(
+        "SELECT EXISTS (SELECT 1 FROM documents WHERE type_id = $1)",
+    )
+    .bind(&type_id)
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok((exists,)) => exists,
+        Err(err) => return db_error("Suppression type", err),
+    };
+    if has_documents {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Type utilisé par des documents"})),
+        )
+            .into_response();
+    }
+
+    let done = sqlx::query(
+        "UPDATE document_types SET actif = false WHERE id = $1 AND actif = true",
+    )
+    .bind(&type_id)
+    .execute(&state.pool)
+    .await;
+    match done {
+        Ok(result) if result.rows_affected() == 1 => {
+            Json(json!({ "message": "Type désactivé" })).into_response()
+        }
+        // Absent OU déjà désactivé → plus référencable.
+        Ok(_) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => db_error("Suppression type", err),
+    }
+}

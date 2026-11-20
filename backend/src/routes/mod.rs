@@ -18,6 +18,7 @@ use axum::Router;
 use hub_client::state::AppState;
 use serde_json::json;
 
+pub mod document_types;
 pub mod persons;
 
 /// Shape d'erreur `{"detail": "..."}` (convention socle) — définie UNE fois
@@ -28,8 +29,9 @@ pub fn detail_response(status: StatusCode, detail: String) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
-/// Routeur métier GED — fusion des modules métier (Task 5 : persons ;
-/// Tasks 6-9 à venir : document_types, documents, deadlines, ft_shares).
+/// Routeur métier GED — fusion des modules métier (Tasks 5-6 : persons,
+/// document_types ; Tasks 7-9 à venir : documents, deadlines, ft_shares).
 pub fn ged_router(state: Arc<AppState>) -> Router {
-    persons::persons_router(state)
+    persons::persons_router(state.clone())
+        .merge(document_types::document_types_router(state))
 }
