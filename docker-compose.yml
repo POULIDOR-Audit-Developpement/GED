@@ -95,7 +95,8 @@ services:
       # Métier ged-am — lu au boot via hub_client.config (Config extra).
       - ITEMS_MAX_NAME_LENGTH=${ITEMS_MAX_NAME_LENGTH:-120}
     volumes:
-      - uploads_data:/app/uploads
+      # Stockage externe — bind mount hôte (spec GED §3) : uid 1000 requis
+      - ${GED_STORAGE_DIR:?GED_STORAGE_DIR requis (ex. /mnt/data2/ged/uploads)}:/app/uploads
       # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
       - ./ssl:/app/ssl
     ports:
@@ -198,8 +199,6 @@ services:
 volumes:
   postgres_data:
     name: ${APP_SLUG:-ged-am}-postgres-data
-  uploads_data:
-    name: ${APP_SLUG:-ged-am}-uploads-data
 
 # === RÉSEAUX ===
 networks:
