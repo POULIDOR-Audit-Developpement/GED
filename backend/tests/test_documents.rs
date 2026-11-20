@@ -374,6 +374,116 @@ async fn upload_too_many_files_422() {
 }
 
 // ---------------------------------------------------------------------------
+// Upload streaming — abort early au fil des parts (FIX I-1, mémoire) :
+// la part excédentaire est détectée PENDANT la lecture (le compteur s'arrête
+// à maximum+1, le handler ne lit PAS la suite) et aucun fichier temporaire
+// ne subsiste sur le volume.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn upload_too_many_files_aborts_early() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let person_id = create_person(&ctx, "client", "Abort", "Early").await;
+
+    // 12 parties `files` → l'abort part au 11e (la part excédentaire) : le
+    // compteur rapporte 11 (maximum 10), pas le total déclaré (12) — preuve
+    // que la lecture s'arrête dès la détection (streaming, pas de collecte).
+    let mut parts: Vec<MpPart> = (0..12)
+        .map(|i| file_part("files", &format!("a{i}.txt"), "text/plain", b"x".to_vec()))
+        .collect();
+    parts.push(text_part("person_id", &person_id));
+    parts.push(text_part("type_id", SEED_CONTRAT));
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Trop de fichiers : 11 (maximum 10)"}),
+        "abort à la part excédentaire : {body}"
+    );
+
+    // Rien écrit : ni document, ni fichier temporaire résiduel sur le volume.
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
+    assert_eq!(entries.count(), 0, "aucun fichier temporaire résiduel");
+}
+
+/// Roundtrip streaming : upload multi-fichiers puis comparaison octets du
+/// fichier stocké (contenu > un chunk multer) — le refactor streaming doit
+/// produire EXACTEMENT les mêmes octets, sha256 et size_bytes que la
+/// collecte en RAM qu'il remplace.
+#[tokio::test]
+async fn streamed_upload_roundtrip() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let person_id = create_person(&ctx, "client", "Stream", "Round").await;
+
+    // Contenus > 64 Ko (plusieurs chunks multer) : séquences déterministes,
+    // sha256 attendus recalculés localement (indépendance au handler).
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let small: Vec<u8> = (0..70_000u32).map(|i| (i % 249) as u8).collect();
+    let parts = [
+        file_part("files", "gros.bin", "application/octet-stream", big.clone()),
+        file_part("files", "moyen.bin", "application/octet-stream", small.clone()),
+        text_part("person_id", &person_id),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let items = body.as_array().expect("tableau nu : {body}");
+    assert_eq!(items.len(), 2, "{body}");
+
+    for (item, filename, content) in [
+        (&items[0], "gros.bin", &big),
+        (&items[1], "moyen.bin", &small),
+    ] {
+        assert_eq!(item["filename"], filename, "{item}");
+        assert_eq!(item["size_bytes"], content.len() as i64, "{item}");
+        assert_eq!(item["sha256"], expected_sha256(content), "{item}");
+
+        // Octets du fichier stocké IDENTIQUES (roundtrip disque, streaming).
+        let doc_id = item["id"].as_str().unwrap();
+        let stored_path = ctx
+            .uploads
+            .path()
+            .join("client")
+            .join(&person_id)
+            .join("contrat")
+            .join(format!("{doc_id}_{filename}"));
+        let stored = std::fs::read(&stored_path)
+            .unwrap_or_else(|err| panic!("fichier stocké {} : {err}", stored_path.display()));
+        assert_eq!(stored.as_slice(), content.as_slice(), "roundtrip {filename}");
+
+        // Et le download renvoie les mêmes octets (roundtrip complet).
+        let (status, _, bytes) = serve_raw(
+            ctx.router.clone(),
+            request(
+                "GET",
+                &format!("/api/documents/{doc_id}/download"),
+                Some(&ctx.user),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(bytes.as_ref(), content.as_slice(), "download {filename}");
+    }
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Liste — filtres combinables, q ILIKE sur le nom de PERSONNE
 // ---------------------------------------------------------------------------
 

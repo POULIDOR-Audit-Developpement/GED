@@ -11,15 +11,21 @@
 //! - `DocumentItem` : shape unique du plan (15 colonnes documents + person_*
 //!   et type_* du JOIN), centralisée dans [`document_item_json`] et
 //!   réutilisée par Tasks 8/10/11/12 ; `stored_path` JAMAIS exposé.
-//! - Upload (ordre de validations FIXÉ par le plan) : comptage multipart →
-//!   dates → type existe (404) → fiche existe (404) → cohérence
-//!   applies_to/kind (422) → taille par fichier (422). Puis
+//! - Upload (ordre de validations FIXÉ par le plan, FIX I-1 streaming) :
+//!   lecture multipart STREAMÉE (chunks → fichier temporaire sous
+//!   UPLOADS_DIR, taille + SHA-256 incrémentaux — jamais d'octets complets
+//!   en RAM) avec abort early au fil des parts : nb fichiers > limite (422
+//!   « Trop de fichiers ») ou taille > limite (422 « Fichier trop
+//!   volumineux ») arrêtent la lecture dès détection. Puis dates → type
+//!   existe (404) → fiche existe (404) → cohérence applies_to/kind (422),
+//!   toutes AVANT tout déplacement de temporaire. Enfin
 //!   [`crate::storage::build_stored_path`] (chemin serveur confiné),
-//!   `write_document`, INSERT — si la DB échoue, le fichier est supprimé
-//!   (rollback best-effort) et la réponse est 500. Arborescence :
-//!   `{kind}/{person_id}/{type_code}/{doc_id}_{filename}` ; documents
-//!   généraux (person_id NULL) → `kind="general"`, `person_id="none"`
-//!   (cohérence fixée une fois pour toutes, pinée par test).
+//!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
+//!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
+//!   Arborescence : `{kind}/{person_id}/{type_code}/{doc_id}_{filename}` ;
+//!   documents généraux (person_id NULL) → `kind="general"`,
+//!   `person_id="none"` (cohérence fixée une fois pour toutes, pinée par
+//!   test).
 //! - Download : stream (ReaderStream, pas de lecture complète en mémoire,
 //!   spec §8) ; fichier absent du volume → 404 « Document introuvable »,
 //!   jamais 500.
@@ -28,11 +34,12 @@
 //!   (listes, détail fiche, download, mutations).
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::multipart::Multipart;
+use axum::extract::multipart::{Field, Multipart};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::CONTENT_DISPOSITION;
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
@@ -42,6 +49,7 @@ use axum::{Extension, Json, Router};
 use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
 use tracing::error;
 
@@ -215,14 +223,111 @@ fn check_coherence(applies_to: &str, code: &str, kind: Option<&str>) -> Result<(
 }
 
 // ---------------------------------------------------------------------------
-// POST /api/documents — upload multipart (manager)
+// POST /api/documents — upload multipart STREAMÉ (manager)
 // ---------------------------------------------------------------------------
 
-/// Fichier lu du multipart (avant validations).
+/// Fichier streamé du multipart (FIX I-1 — mémoire) : le contenu est écrit
+/// au fil des chunks dans un fichier temporaire posé SOUS UPLOADS_DIR (même
+/// volume que la destination finale → persistance par rename, jamais de
+/// copie cross-device), la taille et le SHA-256 sont comptés de façon
+/// incrémentale. Les octets complets ne passent JAMAIS par la RAM (le
+/// conteneur est limité à 512 Mo, un dépôt peut porter ~500 Mo).
 struct UploadFile {
     filename: String,
     mime_type: Option<String>,
-    bytes: Vec<u8>,
+    temp: tempfile::NamedTempFile,
+    size_bytes: u64,
+    sha256: String,
+}
+
+/// Digest SHA-256 → hexadécimal minuscule (64 caractères — `CHAR(64)` en
+/// base, même format que [`crate::storage::sha256_hex`]).
+fn finalize_sha256(hasher: Sha256) -> String {
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Stream UNE part `files` vers un fichier temporaire : chunk par chunk
+/// (`field.chunk()` — jamais `field.bytes()`), compteur d'octets + SHA-256
+/// incrémentaux. Dépassement de `max_size` → `Err(422 « Fichier trop
+/// volumineux »)` SANS lire la suite du flux (abort early ; le temporaire
+/// est supprimé par son drop). Erreur de lecture multipart → 422 « Requête
+/// multipart invalide » ; erreur d'écriture disque → 500 « Écriture du
+/// document impossible ».
+async fn stream_field_to_temp(
+    uploads_dir: &str,
+    field: &mut Field<'_>,
+    max_size: u64,
+) -> Result<UploadFile, Response> {
+    let filename = field.file_name().unwrap_or_default().to_string();
+    let mime_type = field.content_type().map(str::to_string);
+
+    // Temporaire sous UPLOADS_DIR (idempotent, base créée au début du
+    // handler) — supprimé automatiquement en cas d'abandon.
+    let temp = match tempfile::Builder::new()
+        .prefix(".ged-upload-")
+        .tempfile_in(uploads_dir)
+    {
+        Ok(temp) => temp,
+        Err(err) => {
+            error!("❌ Fichier temporaire impossible : {err}");
+            return Err(detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Écriture du document impossible".to_string(),
+            ));
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    let mut size_bytes: u64 = 0;
+    let mut oversize: Option<u64> = None;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                size_bytes = size_bytes.saturating_add(chunk.len() as u64);
+                if size_bytes > max_size {
+                    // Abort early : la suite du flux n'est PAS lue — le
+                    // champ est droppé avec la requête, le temporaire avec lui.
+                    oversize = Some(size_bytes);
+                    break;
+                }
+                hasher.update(&chunk);
+                if let Err(err) = temp.as_file().write_all(&chunk) {
+                    error!("❌ Écriture chunk temporaire : {err}");
+                    return Err(detail_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Écriture du document impossible".to_string(),
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                error!("❌ Lecture fichier multipart : {err}");
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Requête multipart invalide".to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Some(size) = oversize {
+        let mo = size as f64 / 1_048_576.0;
+        let max_mo = max_size as f64 / 1_048_576.0;
+        return Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Fichier trop volumineux : {filename} ({mo:.1} Mo, maximum {max_mo:.0} Mo)"
+            ),
+        ));
+    }
+
+    Ok(UploadFile {
+        filename,
+        mime_type,
+        temp,
+        size_bytes,
+        sha256: finalize_sha256(hasher),
+    })
 }
 
 async fn upload_documents(
@@ -230,12 +335,28 @@ async fn upload_documents(
     guard: RoleGuard,
     mut multipart: Multipart,
 ) -> Response {
-    // ---- 1. Collecte des parties (aucun accès DB avant le comptage —
-    //         l'ordre des validations du plan fixe le comptage EN PREMIER).
+    let max_files = state.cfg.ged_max_files_per_upload;
+    let max_size = state.cfg.ged_max_file_size_bytes;
+
+    // Base uploads en place AVANT de poser les temporaires (idempotent —
+    // elle existe déjà au boot et dans les tests, ceinture + bretelles).
+    if let Err(err) = tokio::fs::create_dir_all(&state.cfg.uploads_dir).await {
+        error!("❌ Création répertoire uploads : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Écriture du document impossible".to_string(),
+        );
+    }
+
+    // ---- 1. Lecture STREAMÉE des parties (aucun accès DB avant le
+    //         comptage — l'ordre des validations du plan fixe le comptage EN
+    //         PREMIER). FIX I-1 : chaque `files` va sur disque au fil des
+    //         chunks ; les deux limites (nb fichiers, taille par fichier)
+    //         abortent DÈS la part excédentaire, sans lire la suite.
     let mut files: Vec<UploadFile> = Vec::new();
     let mut fields: HashMap<String, String> = HashMap::new();
     loop {
-        let field = match multipart.next_field().await {
+        let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(err) => {
@@ -248,37 +369,28 @@ async fn upload_documents(
         };
         let name = field.name().unwrap_or_default().to_string();
         if name == "files" {
-            let filename = field.file_name().unwrap_or_default().to_string();
-            let mime_type = field.content_type().map(str::to_string);
-            let bytes = match field.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
-                Err(err) => {
-                    error!("❌ Lecture fichier multipart : {err}");
-                    return detail_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Requête multipart invalide".to_string(),
-                    );
-                }
-            };
-            files.push(UploadFile {
-                filename,
-                mime_type,
-                bytes,
-            });
+            // Comptage au fil des parts : dès la part excédentaire (n°
+            // max_files + 1), on abandonne SANS lire la suite — n est donc
+            // le compteur à la détection, pas le total déclaré.
+            if files.len() >= max_files {
+                let n = files.len() + 1;
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Trop de fichiers : {n} (maximum {max_files})"),
+                );
+            }
+            match stream_field_to_temp(&state.cfg.uploads_dir, &mut field, max_size).await {
+                Ok(file) => files.push(file),
+                Err(response) => return response,
+            }
         } else {
             let value = field.text().await.unwrap_or_default();
             fields.insert(name, value);
         }
     }
 
-    // ---- 2. Comptage (GED_MAX_FILES_PER_UPLOAD) — AVANT tout accès DB.
-    let max_files = state.cfg.ged_max_files_per_upload;
-    if files.len() > max_files {
-        return detail_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("Trop de fichiers : {} (maximum {max_files})", files.len()),
-        );
-    }
+    // ---- 2. Fichier d'au moins une part ? (la limite de nb fichiers est
+    //         déjà appliquée au fil de l'eau).
     if files.is_empty() {
         return detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -356,25 +468,12 @@ async fn upload_documents(
         return response;
     }
 
-    // ---- 7. Taille par fichier (GED_MAX_FILE_SIZE_BYTES) — contrôlée pour
-    //         TOUS les fichiers avant d'écrire le premier (rien à moitié écrit).
-    let max_size = state.cfg.ged_max_file_size_bytes;
-    for file in &files {
-        if file.bytes.len() as u64 > max_size {
-            let mo = file.bytes.len() as f64 / 1_048_576.0;
-            let max_mo = max_size as f64 / 1_048_576.0;
-            return detail_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "Fichier trop volumineux : {} ({mo:.1} Mo, maximum {max_mo:.0} Mo)",
-                    file.filename
-                ),
-            );
-        }
-    }
-
-    // ---- 8. Écriture fichier (chemin serveur confiné, spec §8) + INSERT.
-    //         Arbo {kind}/{person_id}/{type_code}/ — document général :
+    // ---- 7. Écriture finale (chemin serveur confiné, spec §8) + INSERT.
+    //         FIX I-1 : la taille par fichier a DÉJÀ été appliquée pendant
+    //         le streaming (abort early 422) — ici les temporaires (validés,
+    //         empreinte et taille connus) rejoignent leur chemin final par
+    //         rename, PUIS l'INSERT. Arbo
+    //         {kind}/{person_id}/{type_code}/ — document général :
     //         kind="general", person_id="none" (cohérence fixée, pinée test).
     let storage_kind = person_kind.clone().unwrap_or_else(|| "general".to_string());
     let storage_person = person_id.clone().unwrap_or_else(|| "none".to_string());
@@ -407,8 +506,23 @@ async fn upload_documents(
                 );
             }
         };
-        if let Err(err) = storage::write_document(&full, &file.bytes) {
-            error!("❌ Écriture document : {err}");
+        // Validations passées → le temporaire rejoint son chemin final par
+        // rename (même volume ; la cible n'existe jamais : doc_id uuid v4).
+        // Répertoires parents créés d'abord (miroir write_document : l'arbo
+        // {kind}/{person_id}/{type_code}/ n'existe pas au premier dépôt).
+        // En cas d'échec, le temporaire est supprimé par le drop de
+        // l'erreur de persistance.
+        if let Some(parent) = full.parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                error!("❌ Création répertoires document ({parent:?}) : {err}");
+                return detail_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Écriture du document impossible".to_string(),
+                );
+            }
+        }
+        if let Err(err) = file.temp.persist(&full) {
+            error!("❌ Persistance document ({full:?}) : {err}");
             return detail_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Écriture du document impossible".to_string(),
@@ -421,8 +535,8 @@ async fn upload_documents(
             .unwrap_or(&full)
             .to_string_lossy()
             .to_string();
-        let sha256 = storage::sha256_hex(&file.bytes);
-        let size_bytes = file.bytes.len() as i64;
+        let sha256 = file.sha256;
+        let size_bytes = file.size_bytes as i64;
         let inserted = sqlx::query(
             "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
              mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by) \
