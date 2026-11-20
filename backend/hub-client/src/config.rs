@@ -157,6 +157,12 @@ pub struct Config {
     /// (titre) d'un item, 422 au-delà. Extra settings app : miroir du
     /// `register_settings_extra` canari (`ITEMS_MAX_NAME_LENGTH`: (int, 120)).
     pub items_max_name_length: usize,
+    /// Taille maximale d'un fichier à l'upload GED, octets — 422 au-delà
+    /// (défaut 52428800 = 50 Mo, spec GED §5). Extra settings app ged-am.
+    pub ged_max_file_size_bytes: u64,
+    /// Nombre maximal de fichiers par dépôt GED (multipart), 422 au-delà
+    /// (défaut 10, spec GED §5). Extra settings app ged-am.
+    pub ged_max_files_per_upload: usize,
 }
 
 impl Config {
@@ -215,6 +221,8 @@ impl Config {
             app_socle_target: get_opt(&lookup, "APP_SOCLE_TARGET"),
             app_workers: get_or_parse(&lookup, "APP_WORKERS", num_cpus::get()),
             items_max_name_length: get_or_parse(&lookup, "ITEMS_MAX_NAME_LENGTH", 120),
+            ged_max_file_size_bytes: get_or_parse(&lookup, "GED_MAX_FILE_SIZE_BYTES", 52_428_800),
+            ged_max_files_per_upload: get_or_parse(&lookup, "GED_MAX_FILES_PER_UPLOAD", 10),
         }
     }
 
