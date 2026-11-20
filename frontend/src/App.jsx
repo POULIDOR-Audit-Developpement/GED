@@ -1,74 +1,162 @@
-import { useState } from 'react'
-import { useAuth, useConfig, useApiQuery, useApiMutation } from '@poulidor/hub-socle'
-import { LoginPrompt } from '@poulidor/hub-socle'
-import { MessageBanner } from '@poulidor/hub-socle'
+import { useEffect, useState } from 'react'
+import { useAuth, useConfig } from '@poulidor/hub-socle'
+import { LoginPrompt, MessageBanner } from '@poulidor/hub-socle'
+import DashboardView from './components/DashboardView'
+import FichesView from './components/FichesView'
+import PersonDetail from './components/PersonDetail'
+import DocumentsView from './components/DocumentsView'
+import DeadlinesView from './components/DeadlinesView'
+import AdminView from './components/AdminView'
+
+// Shell GED — navigation par onglets SANS routeur (convention parc, spec §6) :
+// état local activeTab. Documents / Échéances / Admin sont des placeholders
+// jusqu'aux Tasks 11-12 du plan 2026-11-20-ged-am.
+//
+// Rôles (socle useAuth.hasMinRole, hiérarchie viewer<user<manager<admin) :
+// - Admin : onglet visible ET accessible admin uniquement ;
+// - écriture (dépôt, création/édition fiche, actions documents) : manager+ ;
+// - consultation : user+ (tout utilisateur authentifié de l'app).
+
+const TABS = [
+  { id: 'dashboard', label: 'Tableau de bord' },
+  { id: 'fiches', label: 'Fiches' },
+  { id: 'documents', label: 'Documents' },
+  { id: 'deadlines', label: 'Échéances' },
+  { id: 'admin', label: 'Admin', adminOnly: true },
+]
 
 function App() {
   const config = useConfig()
-  const { isAuthenticated } = useAuth()
-  const [name, setName] = useState('')
+  const { isAuthenticated, user, hasMinRole } = useAuth()
+  const isAdmin = isAuthenticated && Boolean(hasMinRole?.('admin'))
+  const canWrite = isAuthenticated && Boolean(hasMinRole?.('manager'))
 
-  // Lecture authentifiée : Bearer injecté automatiquement, no-op si non connecté
-  // (auth: true → requête désactivée sans token), refresh auto sur 401.
-  const itemsQuery = useApiQuery({ queryKey: ['items'], endpoint: '/api/items', auth: true })
-  const items = itemsQuery.data || []
+  const [activeTab, setActiveTab] = useState('dashboard')
+  const [openPersonId, setOpenPersonId] = useState(null)
+  // Seeds de recherche (recherche globale du dashboard → vues cibles) :
+  // un nonce force la resynchronisation même à q identique.
+  const [fichesSeed, setFichesSeed] = useState(null) // { q, nonce }
+  const [documentsSeed, setDocumentsSeed] = useState(null) // { filters, nonce }
 
-  // Mutations authentifiées (Bearer auto) + invalidation du cache ['items'].
-  const addItem = useApiMutation({ endpoint: '/api/items', method: 'POST', invalidateKeys: [['items']] })
-  const removeItem = useApiMutation({
-    endpoint: ({ id }) => `/api/items/${id}`,
-    method: 'DELETE',
-    invalidateKeys: [['items']],
-  })
-
-  // Erreurs toujours affichables : detail (string OU tableau 422) / message / String
-  // (évite le rendu « [object Object] » quand detail est un objet de validation).
-  const formatError = (err) => {
-    if (!err) return null
-    return err.detail || err.message || String(err)
-  }
-  const error = formatError(itemsQuery.error) || formatError(addItem.error) || formatError(removeItem.error)
+  // Garde : onglet Admin perdu si le rôle change en cours de session.
+  useEffect(() => {
+    if (activeTab === 'admin' && !isAdmin) setActiveTab('dashboard')
+  }, [activeTab, isAdmin])
 
   if (!config.loaded) {
     return (
       <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
-        <p>Chargement de la configuration...</p>
+        <p>Chargement de la configuration…</p>
       </div>
     )
   }
 
-  const submitAdd = (e) => {
-    e.preventDefault()
-    addItem.mutate({ name }, { onSuccess: () => setName('') })
+  const searchFiches = (q) => {
+    setFichesSeed({ q, nonce: Date.now() })
+    setOpenPersonId(null)
+    setActiveTab('fiches')
+  }
+  const searchDocuments = (q) => {
+    setDocumentsSeed({ filters: { q: q || undefined }, nonce: Date.now() })
+    setOpenPersonId(null)
+    setActiveTab('documents')
+  }
+  const openDocuments = (filters) => {
+    setDocumentsSeed({ filters, nonce: Date.now() })
+    setOpenPersonId(null)
+    setActiveTab('documents')
   }
 
+  const visibleTabs = TABS.filter((tab) => !tab.adminOnly || isAdmin)
+
   return (
-    <div style={{ maxWidth: 720, margin: '0 auto', padding: 24 }}>
+    <div className="hub-shell">
       <MessageBanner />
       {!isAuthenticated ? (
-        <LoginPrompt />
+        <main className="hub-container">
+          <LoginPrompt />
+        </main>
       ) : (
         <>
-          <h1>GED Aide à Domicile</h1>
-          <form onSubmit={submitAdd} style={{ display: 'flex', gap: 8, margin: '16px 0' }}>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Nouvel item"
-              style={{ flex: 1, padding: 8 }}
-            />
-            <button type="submit" disabled={addItem.isPending}>Ajouter</button>
-          </form>
-          {error && <p role="alert">{error}</p>}
-          {itemsQuery.isLoading && <p>Chargement...</p>}
-          <ul style={{ listStyle: 'none', padding: 0 }}>
-            {items.map((i) => (
-              <li key={i.id} style={{ display: 'flex', justifyContent: 'space-between', padding: 8, borderBottom: '1px solid #e2e8f0' }}>
-                <span>{i.name}</span>
-                <button onClick={() => removeItem.mutate({ id: i.id })}>Supprimer</button>
-              </li>
-            ))}
-          </ul>
+          <header
+            className="hub-container"
+            style={{
+              paddingTop: 'var(--hub-space-5)',
+              paddingBottom: 'var(--hub-space-2)',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'baseline',
+                justifyContent: 'space-between',
+                gap: 'var(--hub-space-4)',
+                flexWrap: 'wrap',
+              }}
+            >
+              <h1 style={{ margin: 0, fontSize: 'var(--hub-font-size-2xl)' }}>
+                GED Aide à Domicile
+              </h1>
+              <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                {user?.sub}
+                {isAdmin ? ' · admin' : canWrite ? ' · manager' : ' · consultation'}
+              </span>
+            </div>
+            <nav
+              className="hub-segmented"
+              aria-label="Navigation principale"
+              style={{
+                display: 'flex',
+                marginTop: 'var(--hub-space-4)',
+                alignSelf: 'flex-start',
+              }}
+            >
+              {visibleTabs.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  aria-pressed={activeTab === tab.id}
+                  onClick={() => {
+                    setOpenPersonId(null)
+                    setActiveTab(tab.id)
+                  }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </nav>
+          </header>
+
+          <main className="hub-container" style={{ paddingBottom: 'var(--hub-space-8)' }}>
+            {openPersonId ? (
+              <PersonDetail
+                personId={openPersonId}
+                canWrite={canWrite}
+                onBack={() => setOpenPersonId(null)}
+              />
+            ) : activeTab === 'dashboard' ? (
+              <DashboardView
+                onSearchFiches={searchFiches}
+                onSearchDocuments={searchDocuments}
+                onOpenTab={(tabId) => {
+                  setOpenPersonId(null)
+                  setActiveTab(tabId)
+                }}
+              />
+            ) : activeTab === 'fiches' ? (
+              <FichesView
+                canWrite={canWrite}
+                searchSeed={fichesSeed}
+                onOpenPerson={setOpenPersonId}
+              />
+            ) : activeTab === 'documents' ? (
+              <DocumentsView />
+            ) : activeTab === 'deadlines' ? (
+              <DeadlinesView />
+            ) : (
+              <AdminView />
+            )}
+          </main>
         </>
       )}
     </div>

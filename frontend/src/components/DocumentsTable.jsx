@@ -1,0 +1,159 @@
+import { Archive, Download, FileText, Pencil, Send, Trash2 } from 'lucide-react'
+import { formatBytes, formatDate, daysUntil, isOverdue } from '../lib/format.js'
+
+// Tableau des documents — shape DocumentItem unique du backend (16 champs,
+// person_*/type_* déjà résolus par le JOIN serveur ; stored_path jamais
+// exposé). Réutilisée par PersonDetail (tri date_fin ASC NULLS LAST imposé
+// par l'API) et DocumentsView (tri created_at DESC).
+//
+// Task 10 : colonne actions en PLACEHOLDER (handlers absents → boutons
+// désactivés « Bientôt disponible », branchés Task 11 : téléchargement,
+// édition métadonnées, archivage, suppression ; Task 12 : partage FT).
+export default function DocumentsTable({
+  documents,
+  canWrite = false,
+  emptyLabel = 'Aucun document',
+  onDownload,
+  onEdit,
+  onToggleStatus,
+  onDelete,
+  onShare,
+}) {
+  const items = Array.isArray(documents) ? documents : []
+  if (items.length === 0) {
+    return (
+      <div className="hub-empty-state">
+        <div className="hub-empty-state-icon" aria-hidden="true">
+          <FileText size={24} strokeWidth={1.5} />
+        </div>
+        <div>
+          <p className="hub-empty-state-title">{emptyLabel}</p>
+          <p className="hub-empty-state-description">
+            Les documents déposés apparaîtront ici.
+          </p>
+        </div>
+      </div>
+    )
+  }
+
+  const actionProps = (handler, label) =>
+    handler ? { onClick: handler, title: label } : { disabled: true, title: 'Bientôt disponible' }
+
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <table className="hub-table hub-table--compact">
+        <thead>
+          <tr>
+            <th>Document</th>
+            <th>Type</th>
+            <th>Échéance</th>
+            <th>Statut</th>
+            <th>Taille</th>
+            <th>Déposé</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((doc) => {
+            const overdue = isOverdue(doc.date_fin)
+            const days = daysUntil(doc.date_fin)
+            return (
+              <tr key={doc.id}>
+                <td>
+                  <div style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
+                  <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
+                    {doc.person_nom
+                      ? `${doc.person_nom} ${doc.person_prenom ?? ''}`.trim()
+                      : 'Document général'}
+                    {' · '}
+                    {doc.filename}
+                  </div>
+                </td>
+                <td>
+                  <span className="hub-badge hub-badge--pill">{doc.type_libelle}</span>
+                </td>
+                <td>
+                  {doc.date_fin ? (
+                    <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
+                      {formatDate(doc.date_fin)}
+                      {overdue && (
+                        <span className="hub-badge hub-badge-danger">En retard</span>
+                      )}
+                      {!overdue && days !== null && days <= 30 && (
+                        <span className="hub-badge hub-badge-warning">J-{days}</span>
+                      )}
+                    </span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+                <td>
+                  {doc.status === 'actif' ? (
+                    <span className="hub-badge hub-badge-success">Actif</span>
+                  ) : (
+                    <span className="hub-badge">Archivé</span>
+                  )}
+                </td>
+                <td>{formatBytes(doc.size_bytes)}</td>
+                <td>
+                  <div>{doc.uploaded_by}</div>
+                  <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
+                    {formatDate(doc.created_at)}
+                  </div>
+                </td>
+                <td>
+                  <div style={{ display: 'flex', gap: 'var(--hub-space-1)' }}>
+                    <button
+                      type="button"
+                      className="hub-button hub-button-secondary hub-button--sm"
+                      aria-label={`Télécharger ${doc.titre}`}
+                      {...actionProps(onDownload ? () => onDownload(doc) : undefined, 'Télécharger')}
+                    >
+                      <Download size={14} />
+                    </button>
+                    {canWrite && (
+                      <>
+                        <button
+                          type="button"
+                          className="hub-button hub-button-secondary hub-button--sm"
+                          aria-label={`Modifier ${doc.titre}`}
+                          {...actionProps(onEdit ? () => onEdit(doc) : undefined, 'Modifier')}
+                        >
+                          <Pencil size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-button hub-button-secondary hub-button--sm"
+                          aria-label={doc.status === 'actif' ? `Archiver ${doc.titre}` : `Désarchiver ${doc.titre}`}
+                          {...actionProps(onToggleStatus ? () => onToggleStatus(doc) : undefined, 'Archiver / Désarchiver')}
+                        >
+                          <Archive size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-button hub-button-secondary hub-button--sm"
+                          aria-label={`Envoyer ${doc.titre} via FileTransfert`}
+                          {...actionProps(onShare ? () => onShare(doc) : undefined, 'Envoyer via FileTransfert')}
+                        >
+                          <Send size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="hub-button hub-button--danger hub-button--sm"
+                          aria-label={`Supprimer ${doc.titre}`}
+                          {...actionProps(onDelete ? () => onDelete(doc) : undefined, 'Supprimer')}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
