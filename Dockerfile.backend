@@ -55,6 +55,10 @@ COPY hub-client/migrations /app/hub-client-migrations
 ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
 COPY migrations /app/migrations
 
+# Dépendances inter-apps déclarées au Hub (hub-client : cherché à la
+# racine /app au runtime — voyagerait aussi avec git, backend/depends.yaml).
+COPY depends.yaml /app/depends.yaml
+
 COPY --from=builder /build/target/release/ged-am /usr/local/bin/ged-am
 
 # Dossiers d'exécution (credentials registry, uploads) — propriété de

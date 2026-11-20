@@ -1,0 +1,13 @@
+# Dépendances inter-apps de GED Aide à Domicile (slug ged-am)
+# (voyage avec git ; poussé au Hub à chaque register par hub-client,
+# best-effort — alimente le dashboard dépendances du Hub).
+#
+# ⚠️ Slugs : TOUJOURS le slug RÉEL au registre du Hub (résolution par
+# préfixe du socle : « file-transfert » est le slug exact partagé).
+#
+# NB (variante Rust) : ce fichier vit dans backend/ car le contexte de
+# build Docker est ./backend ; le Dockerfile le COPY en /app/depends.yaml
+# (emplacement cherché par le socle au runtime).
+depends_on:
+  - slug: file-transfert
+    note: "Partage externe de documents (POST /api/dispatch/m2m/flux/{flux_id}/push en multipart, header X-App-Slug: ged-am) + listing des flux (GET /api/dispatch/m2m/flux) ; trace locale ft_shares"
