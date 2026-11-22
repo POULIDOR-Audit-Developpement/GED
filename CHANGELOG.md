@@ -7,6 +7,37 @@ et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
 ---
 
+## [0.3.0] - 22 novembre 2026
+
+### ⚡ Triage complet des mineurs GED v2 (35+ items)
+
+- **Recherche** : attribut indexé renommé `person_kind` → `kind` (conformité
+  spec §7 — la query param API reste `person_kind`) ; `attributesToRetrieve`
+  sur `/search` (le `text_content` jusqu'à 2 Mo/doc ne transite plus dans les
+  hits) ; filtres `domain=` et `person_kind=` acceptés sur `GET /api/documents`
+  ET dans le repli dégradé (intersection réelle avec les habilitations).
+- **Worker** : backfill d'extraction au boot rendu atomique
+  (`INSERT...SELECT...NOT EXISTS`) ; purge des jobs `done` > 7 jours dans le
+  sweep ; pin du DELETE Meili lors des purges.
+- **Documents** : dédoublonnage intra-batch (lot avec fichiers identiques →
+  409 avant toute écriture) ; `reindex` unitaire transactionnel ; rebuild
+  admin en pagination keyset ; message 422 parent unifié
+  (« Document parent indisponible » — fermeture de l'oracle d'existence) ;
+  message PathEscape exact ; limite metadata en caractères (pas bytes) ;
+  `root_id` de `/versions` masqué si le root est hors domaine ; 404 propre
+  sur remontée de chaîne introuvable ; `warn!` sur échecs DB de
+  `text_content`.
+- **Types de documents** : `domain` et `retention_years` acceptés au POST
+  (miroir PUT, POST minimal inchangé) ; exposition lecture complète.
+- **Hygiène** : clause types parenthésée, rustdoc `ged_router` restaurée,
+  ft_shares list filtrée `deleted_at` (cohérente avec refresh 404).
+- **Frontend** : placeholder « — » sur type de hit non résolu (payload PUT
+  n'écrase plus le type) ; formulaire habilitations séquentiel (erreur par
+  domaine, vidage après succès).
+- **Backfill script** : compteur de lignes mal formées, warning sur UPDATE
+  sans effet, exit code 1 si avertissements (documenté `--help` + README).
+- **Tests** : 118 verts (16 binaires, +9 pins).
+
 ## [0.2.0] - 22 novembre 2026
 
 ### ⚡ GED v2 — conformité checklist (cloisonnement RH/médico, OCR, Meilisearch, versioning, RGPD)
