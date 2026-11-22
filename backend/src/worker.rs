@@ -384,14 +384,26 @@ async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, at
         }
     };
 
+    // Lecture du texte (G7) : un échec DB est LOGGÉ (warn) — le push part
+    // sans text_content plutôt qu'en silence (le rebuild admin
+    // resynchronisera ; le `ok().flatten()` antérieur masquait la panne).
     let text: Option<String> =
-        sqlx::query_as::<_, (Option<String>,)>("SELECT text_content FROM documents WHERE id = $1")
-            .bind(document_id)
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|(text,)| text);
+        match sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT text_content FROM documents WHERE id = $1",
+        )
+        .bind(document_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some((text,))) => text,
+            Ok(None) => None,
+            Err(err) => {
+                warn!(
+                    "⚠️ Lecture text_content ({document_id}) impossible — push sans texte : {err}"
+                );
+                None
+            }
+        };
     let truncated =
         text.map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
     let doc = meili_doc_json(&row, truncated.as_deref());

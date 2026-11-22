@@ -503,7 +503,7 @@ Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 | **Statuts document** | 4 états : `brouillon`, `en_attente_signature`, `actif`, `archive` (contrainte CHECK en base ; hors liste → 422). |
 | **search_status** | `pending` → `indexed` \| `failed` \| `skipped` — état d'ingestion recherche du worker (extraction texte/OCR puis sync Meilisearch). |
 | **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé, clôture de fiche. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
-| **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères**, sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
+| **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères** (G14 : comptés en CARACTÈRES, pas en bytes — un multibyte ne raccourcit pas la borne), sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
 | **Versioning** | Champ `parent_document_id` (upload avenant) : chaîne insert-only. Garde anti-cycle défensive plafonnée à 100 maillons → 422 « Cycle de versions détecté », jamais de boucle infinie. |
 | **Dédoublonnage** | SHA-256 par fichier : tout le batch est refusé **409** si un hash existe déjà en base (hors soft-deleted). |
 | **Pagination** | Listes : `{"items":[…],"total":N,"page":P,"page_size":S}`, `page_size` défaut 20, cap 100 silencieux. |
@@ -575,8 +575,8 @@ POST /api/documents
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » / « Fiche introuvable » |
-| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent introuvable », « Document parent supprimé », « Cycle de versions détecté » |
+| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé · `{"detail": "Le lot contient des fichiers identiques", "existing_document_id": []}` — deux fichiers identiques DANS le même lot (G12, rien d'écrit) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**
@@ -715,6 +715,10 @@ actifs (cloisonnement appliqué), tri `created_at` ASC.
   "root_id": "uuid-du-root"
 }
 ```
+
+> **`root_id` est nullable (G11)** : l'id du root n'est renvoyé que s'il
+> figure parmi les `items` **visibles** (filtrés domaine) — sinon `null`, pour
+> ne jamais fuiter l'uuid d'un maillon hors des habilitations de l'appelant.
 
 **Erreurs possibles** : `404` introuvable · `403` hors domaine.
 

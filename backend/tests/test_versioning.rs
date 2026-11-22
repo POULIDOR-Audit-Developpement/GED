@@ -7,8 +7,8 @@
 //! Pinés (Review Focus 4 du plan + ruling contrôleur) :
 //! - avenant chaîné à un contrat → 201, `GET /api/documents/{id}/versions`
 //!   → 2 `DocumentItem` par `created_at` ASC + `root_id` = contrat ;
-//! - parent inexistant → 422 « Document parent introuvable », parent
-//!   soft-deleted → 422 « Document parent supprimé » ;
+//! - parent inexistant OU soft-deleted → 422 « Document parent
+//!   indisponible » (message unifié G15 — pas d'oracle d'existence) ;
 //! - garde anti-cycle DÉFENSIVE (spec §8, ceinture de sécurité sur base
 //!   altérée) : chaîne cyclique → 422 « Cycle de versions détecté », la
 //!   remontée récursive est plafonnée à 100 (jamais de boucle infinie) ;
@@ -256,7 +256,9 @@ async fn parent_not_found_422() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"], json!("Document parent introuvable"), "{body}");
+    // G15 : message unifié « indisponible » — pas d'oracle d'existence
+    // (le 422 ne révèle PAS si l'id existe soft-deleté ou pas du tout).
+    assert_eq!(body["detail"], json!("Document parent indisponible"), "{body}");
 
     // Rien écrit : la liste est vide.
     let (status, body) = serve(
@@ -303,7 +305,8 @@ async fn parent_deleted_422() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"], json!("Document parent supprimé"), "{body}");
+    // G15 : même message que le parent inexistant — oracle fermé.
+    assert_eq!(body["detail"], json!("Document parent indisponible"), "{body}");
 
     ctx.teardown().await;
 }
@@ -477,6 +480,68 @@ async fn versions_filtered_by_domain() {
 }
 
 // ---------------------------------------------------------------------------
+// G11 — root_id VISIBLE-ONLY (anti-fuite d'uuid hors domaine)
+// ---------------------------------------------------------------------------
+
+/// Le root d'une chaîne n'est renvoyé (`root_id`) QUE s'il figure parmi les
+/// items visibles (filtrés domaine) — sinon `null`. Sinon un user habilité
+/// rh remontant depuis un maillon visible apprendrait l'uuid du root
+/// médico-social (fuite d'identifiant hors domaine). La remontée elle-même
+/// est `fetch_optional` → 404 propre si la chaîne est introuvable.
+#[tokio::test]
+async fn versions_root_id_visible_only() {
+    let Some(ctx) = mount().await else { return };
+
+    // Chaîne : root MÉDICO-social ← enfant contrat (both). L'utilisateur
+    // rh-only vise l'ENFANT (visible) : l'ascension traverse le root
+    // invisible, filtré des items — root_id doit être null, jamais l'uuid
+    // du maillon hors domaine.
+    let medico_type = insert_type(&ctx, "dossier-med-root", "medicosocial").await;
+    let (status, body) =
+        upload_doc(&ctx, &ctx.admin, &medico_type, "root-med.pdf", b"root-med", None).await;
+    assert_eq!(status, 201, "{body}");
+    let root_med = body[0]["id"].as_str().expect("id root").to_string();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let (status, body) = upload_doc(
+        &ctx,
+        &ctx.admin,
+        SEED_CONTRAT,
+        "enfant-contrat.pdf",
+        b"enfant-contrat",
+        Some(&root_med),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let enfant = body[0]["id"].as_str().expect("id enfant").to_string();
+
+    // User rh (habilité rh uniquement) : depuis l'enfant (both, visible).
+    let rh_user = ctx.token_for("u-rh", "user");
+    grant_domains(&ctx.state.pool, "u-rh", &["rh"]).await;
+    let (status, body) = versions_of(&ctx, &rh_user, &enfant).await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "root médico filtré : {body}");
+    assert_eq!(items[0]["id"], json!(enfant), "{body}");
+    assert!(
+        body["root_id"].is_null(),
+        "root_id null : le root (médico) n'est pas un item visible — {body}"
+    );
+
+    // Admin (bypass) : la chaîne complète, root_id = le root médico.
+    let (status, body) = versions_of(&ctx, &ctx.admin, &enfant).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().expect("items").len(), 2, "{body}");
+    assert_eq!(body["root_id"], json!(root_med), "{body}");
+
+    // Doc introuvable → 404 propre (fetch_optional de la remontée).
+    let (status, body) = versions_of(&ctx, &ctx.admin, "00000000-0000-0000-0000-000000000000").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["detail"], json!("Document introuvable"), "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Garde de domaine sur le PARENT (review finale minor 8)
 // ---------------------------------------------------------------------------
 
@@ -484,9 +549,7 @@ async fn versions_filtered_by_domain() {
 /// médico-social (invisible pour lui) — 403 « Domaine non habilité » AVANT
 /// toute écriture, rien créé (miroir des autres écritures). Le nouveau
 /// document vise un type « both » (avenant) pour que le 403 ne puisse venir
-/// que de la garde PARENT, pas du cloisonnement du type cible. Les
-/// messages 422 distincts (introuvable/supprimé) restent : l'oracle
-/// d'existence est Minor, ledgeré.
+/// que de la garde PARENT, pas du cloisonnement du type cible.
 #[tokio::test]
 async fn parent_outside_domain_403() {
     let Some(ctx) = mount().await else { return };

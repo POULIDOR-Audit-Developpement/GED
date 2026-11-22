@@ -357,13 +357,16 @@ fn metadata_depth(value: &Value) -> usize {
     }
 }
 
-/// Longueur de la PLUS LONGUE clé (tous niveaux confondus).
+/// Longueur de la PLUS LONGUE clé (tous niveaux confondus) — G14 : en
+/// CARACTÈRES (`chars().count()`), pas en bytes : la limite « clés ≤ 64 »
+/// du spec s'entend lisible à l'écran ; un multibyte (emoji/accents) ne
+/// doit pas écourter la borne.
 fn metadata_longest_key(value: &Value) -> usize {
     match value {
         Value::Object(map) => map
             .iter()
             .map(|(key, child)| {
-                key.len().max(metadata_longest_key(child))
+                key.chars().count().max(metadata_longest_key(child))
             })
             .max()
             .unwrap_or(0),
@@ -699,8 +702,9 @@ async fn upload_documents(
 
     // ---- 3ter. Parent de versioning (Task 8 v2, spec §8) : champ
     //         optionnel `parent_document_id` — 422 « Document parent
-    //         introuvable » si inexistant, « Document parent supprimé » si
-    //         soft-deleted (miroir style v1, RIEN écrit). La garde
+    //         indisponible » si inexistant OU soft-deleted (G15 : message
+    //         UNIFIÉ — un 422 distinct « supprimé »/introuvable ouvrait un
+    //         oracle d'existence sur les ids ; RIEN n'est écrit). La garde
     //         anti-cycle défensive, qui exige l'id du NOUVEAU document, est
     //         posée par fichier juste avant l'INSERT (version_cycle_detected).
     let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
@@ -716,13 +720,13 @@ async fn upload_documents(
                 Ok(Some((Some(_), _))) => {
                     return detail_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "Document parent supprimé".to_string(),
+                        "Document parent indisponible".to_string(),
                     );
                 }
                 Ok(None) => {
                     return detail_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "Document parent introuvable".to_string(),
+                        "Document parent indisponible".to_string(),
                     );
                 }
                 Err(err) => return db_error("Upload lecture parent", err),
@@ -732,8 +736,7 @@ async fn upload_documents(
             // 403 « Domaine non habilité » AVANT toute écriture (miroir
             // download/PUT ; sinon un manager rh chaînerait un avenant sur
             // un doc médico invisible). La garde prend le TYPE du parent
-            // (même contrat que download/PUT). Les messages 422 distincts
-            // ci-dessus restent (oracle d'existence : Minor, ledgeré).
+            // (même contrat que download/PUT).
             if let Err(response) = ensure_document_allowed(
                 &state.pool,
                 guard.payload(),
@@ -820,6 +823,23 @@ async fn upload_documents(
     //         (409) si UN hash existe déjà en base (non soft-deleted) —
     //         vérifié AVANT toute écriture de fichier/INSERT (décision
     //         contrôleur : jamais de fichiers persistés puis annulés).
+    //         6quater (G12) : le DÉDOUBLONNAGE INTRA-batch est vérifié au
+    //         même endroit — deux fichiers identiques DANS le lot → 409
+    //         dédié avant toute écriture.
+    let mut seen_in_batch: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if files
+        .iter()
+        .any(|file| !seen_in_batch.insert(file.sha256.as_str()))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "detail": "Le lot contient des fichiers identiques",
+                "existing_document_id": [],
+            })),
+        )
+            .into_response();
+    }
     let hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
     let duplicates = sqlx::query_as::<_, (String,)>(
         "SELECT id FROM documents WHERE sha256 = ANY($1) AND deleted_at IS NULL",
@@ -897,9 +917,13 @@ async fn upload_documents(
             Ok(path) => path,
             Err(err) => {
                 error!("⛔ Chemin refusé (confinement) : {err}");
+                // G13 : message exact du confinement — le nom original
+                // n'entrant plus dans le chemin, « Nom de fichier
+                // invalide » n'avait plus de sens (composant métier hors
+                // format ou canonicalisation hors base = PathEscape).
                 return detail_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "Nom de fichier invalide".to_string(),
+                    "Chemin hors du répertoire de stockage".to_string(),
                 );
             }
         };
@@ -1999,18 +2023,26 @@ async fn document_detail(
     let mut item = document_item_json(&row);
     // Aperçu tronqué à 10 000 caractères (`chars().take` — frontière de
     // caractère sûre, jamais de panic multioctet) ; le texte COMPLET reste
-    // en base (source de vérité, spec v2 §7).
+    // en base (source de vérité, spec v2 §7). Un échec DB de la lecture
+    // d'aperçu ne dégrade PAS la réponse 200 du détail — mais il est
+    // LOGGÉ (G7) : le `ok()` silencieux masquait une panne SQL réelle.
     let preview: Option<String> =
-        sqlx::query_as::<_, (Option<String>,)>(
+        match sqlx::query_as::<_, (Option<String>,)>(
             "SELECT text_content FROM documents WHERE id = $1",
         )
         .bind(&doc_id)
         .fetch_optional(&state.pool)
         .await
-        .ok()
-        .flatten()
-        .and_then(|(text,)| text)
-        .map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect());
+        {
+            Ok(Some((text,))) => {
+                text.map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect())
+            }
+            Ok(None) => None,
+            Err(err) => {
+                warn!("⚠️ Aperçu text_content ({doc_id}) illisible : {err}");
+                None
+            }
+        };
     item["text_content"] = json!(preview);
     Json(item).into_response()
 }
@@ -2080,10 +2112,14 @@ async fn document_versions(
     )
     .bind(&doc_id)
     .bind(VERSION_CHAIN_CAP)
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await;
     let root_id = match root {
-        Ok((id,)) => id,
+        // G11 : fetch_optional → 404 propre si la remontée ne renvoie
+        // rien (branche défensive — le document visé existe déjà, la
+        // chaîne devrait toujours le contenir).
+        Ok(Some((id,))) => id,
+        Ok(None) => return document_not_found(),
         Err(err) => return db_error("Remontée versions", err),
     };
 
@@ -2110,11 +2146,20 @@ async fn document_versions(
         query = query.bind(list);
     }
     match query.fetch_all(&state.pool).await {
-        Ok(rows) => Json(json!({
-            "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
-            "root_id": root_id,
-        }))
-        .into_response(),
+        Ok(rows) => {
+            // G11 : root_id VISIBLE-ONLY — l'id du root n'est renvoyé QUE
+            // s'il figure parmi les items visibles (filtrés domaine).
+            // Sinon `null` : un user habilité rh remontant depuis un
+            // maillon visible n'apprend JAMAIS l'uuid du root hors
+            // domaine (anti-fuite ; la chaîne reste exploitable par ses
+            // seuls maillons visibles).
+            let root_visible = rows.iter().any(|row| row.id == root_id);
+            Json(json!({
+                "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
+                "root_id": if root_visible { Value::from(root_id) } else { Value::Null },
+            }))
+            .into_response()
+        }
         Err(err) => db_error("Chaîne de versions", err),
     }
 }
@@ -2153,13 +2198,21 @@ async fn reindex_document(
     }
 
     // search_status='pending' + INSERT jobs(extract) — le worker
-    // ré-extraira puis enchaînera le sync Meilisearch.
+    // ré-extraira puis enchaînera le sync Meilisearch. Les deux écritures
+    // passent dans UNE transaction sqlx (G9) : plus de fenêtre
+    // « pending sans job » si l'INSERT échouait entre-temps (le document
+    // serait resté pending, jamais rattrapé par le worker — le backfill ne
+    // prend que les documents SANS job pending/running).
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(err) => return db_error("Transaction réindexation", err),
+    };
     let updated = sqlx::query(
         "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match updated {
         Ok(result) if result.rows_affected() == 1 => {}
@@ -2172,10 +2225,13 @@ async fn reindex_document(
     )
     .bind(&job_id)
     .bind(&doc_id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     {
         return db_error("Enqueue réindexation", err);
+    }
+    if let Err(err) = tx.commit().await {
+        return db_error("Validation réindexation", err);
     }
     Json(json!({ "message": "Réindexation planifiée" })).into_response()
 }
@@ -2225,14 +2281,22 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
     }
 
     let mut reindexed: i64 = 0;
-    let mut offset: i64 = 0;
+    // Keyset pagination (G10) : curseur (created_at, id) du dernier maillon
+    // du lot précédent — ordre ASC stable sous inserts concurrents (un
+    // OFFSET sauterait ou dupliquerait des lots quand de nouvelles lignes
+    // arrivent devant la fenêtre). Le tiebreaker `id` rend l'ordre total
+    // même à created_at égal (bulk seed).
+    let mut last_created: Option<chrono::DateTime<Utc>> = None;
+    let mut last_id = String::new();
     loop {
         let rows = match sqlx::query_as::<_, DocumentRow>(&format!(
             "{SELECT_DOCUMENT} WHERE d.deleted_at IS NULL \
-             ORDER BY d.created_at DESC, d.id DESC LIMIT $1 OFFSET $2"
+             AND ($1::timestamptz IS NULL OR (d.created_at, d.id) > ($1, $2)) \
+             ORDER BY d.created_at ASC, d.id ASC LIMIT $3"
         ))
+        .bind(last_created)
+        .bind(&last_id)
         .bind(REINDEX_BATCH)
-        .bind(offset)
         .fetch_all(&state.pool)
         .await
         {
@@ -2275,7 +2339,12 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
             );
         }
         reindexed += docs.len() as i64;
-        offset += REINDEX_BATCH;
+        // Curseur keyset : dernier maillon du lot VIENT d'être traité — le
+        // lot suivant reprend STRICTEMENT après lui (G10).
+        if let Some(row) = rows.last() {
+            last_created = Some(row.created_at);
+            last_id = row.id.clone();
+        }
         if (rows.len() as i64) < REINDEX_BATCH {
             break;
         }

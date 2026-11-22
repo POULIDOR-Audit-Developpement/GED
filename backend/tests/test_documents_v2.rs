@@ -281,6 +281,93 @@ async fn metadata_validation() {
 }
 
 // ---------------------------------------------------------------------------
+// G12 — dédoublonnage INTRA-batch : deux fichiers identiques du même lot →
+// 409 avant toute écriture
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn upload_intra_batch_duplicate_409() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let content = b"%PDF-1.4 meme lot deux fois".to_vec();
+
+    // Deux parts `files` avec LES MÊMES octets → 409 message dédié,
+    // existing_document_id vide (rien n'existe en base).
+    let parts = vec![
+        file_part("files", "copie-a.pdf", "application/pdf", content.clone()),
+        file_part("files", "copie-b.pdf", "application/pdf", content.clone()),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = upload_parts(&ctx, &parts).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "detail": "Le lot contient des fichiers identiques",
+            "existing_document_id": [],
+        }),
+        "{body}"
+    );
+
+    // RIEN écrit : ni en base, ni sur le volume (aucun temporaire résiduel).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 0, "rien d'écrit : {list}");
+    let volume = std::fs::read_dir(
+        std::path::Path::new(&ctx.state.cfg.uploads_dir),
+    )
+    .expect("uploads dir lisible")
+    .filter_map(|entry| entry.ok())
+    .count();
+    assert_eq!(volume, 0, "aucun fichier écrit sur le volume");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// G14 — metadata : limite de 64 CARACTÈRES (pas bytes) — multibyte piné
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn metadata_key_limit_is_characters_not_bytes() {
+    let Some(ctx) = mount(&[]).await else { return };
+
+    // Clé de 70 emoji (70 caractères, ~280 octets) → 422 : la limite
+    // compte des CARACTÈRES, un multibyte court ne passe pas par le
+    // byte-count.
+    let emoji_key: String = "🎯".repeat(70);
+    let (status, body) = upload_one(
+        &ctx,
+        "emoji-keys.pdf",
+        b"e",
+        Some(&json!({ emoji_key: 1 }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["detail"],
+        json!("Metadata invalide : clés de 64 caractères maximum"),
+        "{body}"
+    );
+
+    // Clé de EXACTEMENT 64 caractères multibytes (256 octets) → 201 OK :
+    // la borne inclusive reste acceptée quel que soit l'encodage.
+    let multibyte_64: String = "é".repeat(64);
+    let (status, body) = upload_one(
+        &ctx,
+        "multibyte-64.pdf",
+        b"m",
+        Some(&json!({ multibyte_64: "ok" }).to_string()),
+    )
+    .await;
+    assert_eq!(status, 201, "64 caractères multibytes acceptés : {body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Filtre liste meta=<JSON> — metadata @> jsonb
 // ---------------------------------------------------------------------------
 
