@@ -1666,7 +1666,8 @@ async fn delete_document(
         Ok(result) if result.rows_affected() == 1 => {
             // Retrait de l'index Meilisearch best-effort (Task 7, ruling 7 :
             // cohérent avec la purge du sweep) — l'échec est loggé, JAMAIS
-            // bloquant (le rebuild admin réconcilie l'index au pire).
+            // bloquant (le rebuild admin — WIPE de l'index puis re-push,
+            // review finale I2 — réconcilie au pire les entrées orphelines).
             let client = MeiliClient::from_cfg(&state.cfg);
             if let Err(err) = client.delete_doc(&doc_id).await {
                 warn!("⚠️ Retrait Meili ({doc_id}) impossible : {err}");
@@ -2076,9 +2077,12 @@ pub fn documents_admin_router(state: Arc<AppState>) -> Router {
 const REINDEX_BATCH: i64 = 500;
 
 /// Rebuild complet : settings réappliqués (facettes/filtres connus de
-/// Meili), puis SELECT par lots de 500 (row + text_content) → push. Les
-/// documents soft-deleted restent HORS index (le DELETE handler les en a
-/// retirés — cohérence, spec §5).
+/// Meili), WIPE de l'index (review finale I2, spec v2 §7 : « vide l'index
+/// puis re-push » — les entrées obsolètes, p.ex. soft-deletées pendant une
+/// panne Meili dont le DELETE n'a jamais été délivré, sont éliminées ; le
+/// push seul ne ferait qu'UPSERT les actifs), puis SELECT par lots de 500
+/// (row + text_content) → push. Les documents soft-deleted restent HORS
+/// index.
 async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
     let client = MeiliClient::from_cfg(&state.cfg);
     if let Err(err) = client.ensure_settings().await {
@@ -2086,6 +2090,16 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
         return detail_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Recherche indisponible".to_string(),
+        );
+    }
+
+    // WIPE avant le push (I2) : échec → 500 sans push (réindexer sur un
+    // index jamais purgé de ses obsolètes ne réconcilierait rien).
+    if let Err(err) = client.delete_all().await {
+        error!("❌ Rebuild : purge de l'index impossible : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Réindexation impossible".to_string(),
         );
     }
 

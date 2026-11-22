@@ -83,9 +83,54 @@ async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Optio
     }
 }
 
-/// Boucle infinie du worker : boot (orphelins + sweep), puis claim /
-/// traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché toutes les
-/// 24 h. Chaque tick (claim/process ET sweep) est isolé par
+/// Backfill d'extraction au boot (review finale I3) : la migration 002 pose
+/// `search_status='pending'` sur TOUS les documents hérités v1→v2 ; sans
+/// job, aucun worker ne les extrait jamais (badge « Indexation… »
+/// perpétuel, remède manuel = POST /reindex document par document).
+/// Enqueue UN job `extract` pour chaque document pending SANS job extract
+/// pending/running (NOT EXISTS — idempotent : un redémarrage ne duplique
+/// pas ; l'index partiel `idx_documents_search_status` sert) ;
+/// soft-deletés exclus. Retourne le nombre de jobs créés (tests/logs).
+pub async fn enqueue_pending_backfill(pool: &sqlx::PgPool) -> usize {
+    let pending: Vec<(String,)> = match sqlx::query_as(
+        "SELECT d.id FROM documents d \
+         WHERE d.search_status = 'pending' AND d.deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id \
+             AND j.job_type = 'extract' AND j.state IN ('pending', 'running'))",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            error!("❌ Backfill extraction (lecture pending) : {err}");
+            return 0;
+        }
+    };
+    let mut created = 0;
+    for (doc_id,) in pending {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        match sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
+            .bind(&job_id)
+            .bind(&doc_id)
+            .execute(pool)
+            .await
+        {
+            Ok(_) => created += 1,
+            // Doublon improbable (course inter-workers sur le même boot) :
+            // loggé, le document reste rattrapable par /reindex.
+            Err(err) => error!("❌ Backfill extraction (INSERT job {doc_id}) : {err}"),
+        }
+    }
+    if created > 0 {
+        info!("📥 Backfill extraction : {created} document(s) hérité(s) en file");
+    }
+    created
+}
+
+/// Boucle infinie du worker : boot (orphelins + backfill extraction + sweep),
+/// puis claim / traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché
+/// toutes les 24 h. Chaque tick (claim/process ET sweep) est isolé par
 /// [`isolated`] : aucun incident — erreur loggée OU panic — ne sort de
 /// la boucle (le worker ne crash jamais).
 async fn worker_loop(state: Arc<AppState>) {
@@ -100,6 +145,11 @@ async fn worker_loop(state: Arc<AppState>) {
     {
         error!("❌ Reset jobs orphelins : {err}");
     }
+
+    // Backfill extraction (review finale I3) : les documents hérités v1→v2
+    // (pending sans job extract) rejoignent la file — idempotent (NOT
+    // EXISTS), un redémarrage ne duplique pas.
+    enqueue_pending_backfill(&state.pool).await;
 
     // Premier passage immédiat (ruling 2), puis toutes les 24 h.
     let mut last_sweep = Instant::now();

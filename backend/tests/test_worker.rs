@@ -34,7 +34,7 @@ use common::{
     state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
-use ged_am::worker::{claim_job, run_once, sweep_retention};
+use ged_am::worker::{claim_job, enqueue_pending_backfill, run_once, sweep_retention};
 use hub_client::state::AppState;
 use serde_json::Value;
 use wiremock::matchers::{method, path};
@@ -159,6 +159,18 @@ async fn scalar_count(ctx: &Ctx, sql: &str) -> i64 {
         .await
         .expect("count")
         .0
+}
+
+/// Nombre de jobs `extract` d'un document (tous states) — lecture EN BASE.
+async fn extract_job_count(ctx: &Ctx, document_id: &str) -> i64 {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'extract'",
+    )
+    .bind(document_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs extract");
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -498,4 +510,56 @@ async fn extraction_skips_unsupported_mime() {
         matches!(outcome, ExtractOutcome::Skipped),
         "mime non PDF/image → Skipped"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Backfill extraction au boot (review finale I3) — documents hérités v1→v2
+// ---------------------------------------------------------------------------
+
+/// La migration 002 pose `search_status='pending'` sur TOUS les documents
+/// existants et le worker ne traite que les jobs : sans backfill au boot,
+/// un déploiement sur données v1 reste « pending » à jamais (remède
+/// manuel : POST /reindex par document par un manager). Piné : 2 docs
+/// pending — l'un avec un job extract pending EXISTANT, l'autre sans job —
+/// l'appel de la fonction d'enqueue extraite crée EXACTEMENT 1 job (le doc
+/// sans job), n'en duplique pas le doc déjà en file, ignore un doc
+/// soft-deleté, et un second appel est idempotent (redémarrage sans
+/// doublon).
+#[tokio::test]
+async fn boot_backfill_enqueues_pending_without_job() {
+    let Some(ctx) = mount().await else { return };
+    let with_job = insert_document(&ctx, "legacy/with-job.pdf").await;
+    let without = insert_document(&ctx, "legacy/without.pdf").await;
+    let deleted = insert_document(&ctx, "legacy/deleted.pdf").await;
+    insert_job(&ctx, &with_job, "extract", 0).await;
+    sqlx::query("UPDATE documents SET deleted_at = NOW() WHERE id = $1")
+        .bind(&deleted)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("soft delete direct");
+
+    let created = enqueue_pending_backfill(&ctx.state.pool).await;
+    assert_eq!(created, 1, "exactement le doc sans job : {created}");
+
+    assert_eq!(
+        extract_job_count(&ctx, &with_job).await,
+        1,
+        "doc déjà en file : pas de doublon"
+    );
+    assert_eq!(
+        extract_job_count(&ctx, &without).await,
+        1,
+        "doc sans job : enqueue"
+    );
+    assert_eq!(
+        extract_job_count(&ctx, &deleted).await,
+        0,
+        "doc soft-deleté : ignoré"
+    );
+
+    // Idempotence (boot/redémarrage suivant) : plus rien à enqueue.
+    let again = enqueue_pending_backfill(&ctx.state.pool).await;
+    assert_eq!(again, 0, "second appel : aucun doublon : {again}");
+
+    ctx.teardown().await;
 }

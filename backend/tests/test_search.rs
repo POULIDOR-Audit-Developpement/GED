@@ -398,6 +398,13 @@ async fn reindex_endpoint() {
         .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 2})))
         .mount(&ctx.server)
         .await;
+    // Wipe préalable (review finale I2) : le rebuild purge l'index avant
+    // de re-pousser — mock requis sinon la purge serait une panne (500).
+    Mock::given(method("DELETE"))
+        .and(path(DOCS_ROUTE))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({ "taskUid": 3 })))
+        .mount(&ctx.server)
+        .await;
 
     let (status, body) = serve(
         ctx.router.clone(),
@@ -406,6 +413,13 @@ async fn reindex_endpoint() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["message"], "1005 documents réindexés", "{body}");
+
+    // Wipe reçu UNE fois (spec v2 §7 : « vide l'index puis re-push »).
+    assert_eq!(
+        received_count(&ctx.server, "DELETE", DOCS_ROUTE).await,
+        1,
+        "wipe de l'index au rebuild (I2)"
+    );
 
     // Settings appliqués AVANT le push (facettes/filtres connus de Meili) —
     // PATCH (v1.13.3), miroir ensure_settings.
@@ -681,4 +695,79 @@ fn pushed_doc_exposes_all_filterable_attributes() {
     assert_eq!(doc["status"], "actif", "{doc}");
     assert_eq!(doc["person_id"], "p1", "{doc}");
     assert_eq!(doc["person_kind"], "client", "{doc}");
+}
+
+// ---------------------------------------------------------------------------
+// Rebuild admin avec wipe préalable (review finale I2, spec v2 §7)
+// ---------------------------------------------------------------------------
+
+/// Rebuild avec WIPE de l'index : un document soft-deleté pendant une panne
+/// Meili n'a JAMAIS vu son DELETE délivré — l'entrée obsolète resterait
+/// indexée pour toujours (hit dont le download 404), le push seul ne
+/// faisant qu'UPSERT les actifs. Piné : le wipe (DELETE sur la route
+/// documents) est reçu AVANT les pushes (enregistreur ordonné), et les
+/// lots poussés ne contiennent que le document actif.
+#[tokio::test]
+async fn admin_reindex_wipes_stale_entries() {
+    let Some(ctx) = mount().await else { return };
+    let active = insert_document(&ctx, SEED_CONTRAT, Some("texte actif")).await;
+    let stale = insert_document(&ctx, SEED_CONTRAT, Some("texte supprimé")).await;
+    // « Supprimé pendant une panne Meili » : le DELETE unitaire n'a jamais
+    // atteint l'index — seule la ligne SQL est soft-deletée.
+    sqlx::query("UPDATE documents SET deleted_at = NOW() WHERE id = $1")
+        .bind(&stale)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("soft delete direct");
+
+    // Enregistreur ORDONNÉ : le wipe doit précéder les pushes (sinon le
+    // re-push réindexerait sur un index jamais purgé de ses obsolètes).
+    let order: Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+    let wipe_log = order.clone();
+    Mock::given(method("DELETE"))
+        .and(path(DOCS_ROUTE))
+        .respond_with(move |_: &_| {
+            wipe_log.lock().expect("lock wipe").push("wipe");
+            ResponseTemplate::new(202).set_body_json(json!({ "taskUid": 9 }))
+        })
+        .mount(&ctx.server)
+        .await;
+    let push_log = order.clone();
+    Mock::given(method("POST"))
+        .and(path(DOCS_ROUTE))
+        .respond_with(move |_: &_| {
+            push_log.lock().expect("lock push").push("push");
+            ResponseTemplate::new(202).set_body_json(json!({ "taskUid": 10 }))
+        })
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("POST", "/api/admin/search/reindex", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["message"], "1 documents réindexés", "{body}");
+
+    assert_eq!(
+        *order.lock().expect("lock order"),
+        vec!["wipe", "push"],
+        "wipe AVANT push (I2)"
+    );
+    // Lots poussés : SEUL le document actif — l'entrée obsolète est
+    // éliminée par le wipe, jamais re-poussée.
+    let pushes = received_json(&ctx.server, "POST", DOCS_ROUTE).await;
+    let pushed_ids: Vec<String> = pushes
+        .iter()
+        .flat_map(|batch| batch.as_array().cloned().unwrap_or_default())
+        .filter_map(|doc| doc["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        pushed_ids,
+        vec![active],
+        "seul l'actif est re-poussé (l'obsolète sort par le wipe) : {pushed_ids:?}"
+    );
+
+    ctx.teardown().await;
 }

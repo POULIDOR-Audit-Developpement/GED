@@ -162,6 +162,25 @@ impl MeiliClient {
         Ok(())
     }
 
+    /// Vide COMPLÈTEMENT l'index (DELETE /indexes/{uid}/documents) —
+    /// utilisé par le rebuild admin AVANT le re-push (spec v2 §7 : « vide
+    /// l'index puis re-push », review finale I2) : les entrées obsolètes
+    /// (documents soft-deletés/purgés pendant une panne Meili, jamais
+    /// retirés faute de DELETE délivré) sont éliminées — le push seul ne
+    /// ferait qu'UPSERT les actifs sans purger les disparus.
+    pub async fn delete_all(&self) -> Result<(), String> {
+        let path = format!("/indexes/{}/documents", self.index);
+        let response = self
+            .request(reqwest::Method::DELETE, &path)
+            .send()
+            .await
+            .map_err(|err| format!("purge index : {err}"))?;
+        if !response.status().is_success() {
+            return Err(format!("purge index : statut {}", response.status()));
+        }
+        Ok(())
+    }
+
     /// Recherche (POST /indexes/{uid}/search) — corps construit par la
     /// route (q, filter injecté serveur, facets, page, hitsPerPage) ;
     /// réponse brute (hits/totalHits/facetDistribution mappés par la
