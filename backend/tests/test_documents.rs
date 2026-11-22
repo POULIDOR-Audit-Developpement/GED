@@ -257,14 +257,16 @@ async fn upload_single_document_201() {
         .expect("created_at rfc3339");
 
     // Fichier réellement sous {UPLOADS_DIR}/client/{person_id}/contrat/
-    // (arbo serveur du plan), nom {doc_id}_{filename} nettoyé.
+    // {YYYY}/{MM}/ (arbo UUID pure spec v2 §4), nom {doc_id}.pdf.
+    let ym = chrono::Utc::now().date_naive().format("%Y/%m").to_string();
     let expected_file = ctx
         .uploads
         .path()
         .join("client")
         .join(&person_id)
         .join("contrat")
-        .join(format!("{doc_id}_contrat-dupont.pdf"));
+        .join(&ym)
+        .join(format!("{doc_id}.pdf"));
     assert!(expected_file.exists(), "fichier présent : {}", expected_file.display());
     let stored = std::fs::read(&expected_file).expect("octets stockés");
     assert_eq!(stored, content, "roundtrip disque");
@@ -453,14 +455,18 @@ async fn streamed_upload_roundtrip() {
         assert_eq!(item["sha256"], expected_sha256(content), "{item}");
 
         // Octets du fichier stocké IDENTIQUES (roundtrip disque, streaming).
+        // Arbo UUID pure (spec v2 §4) : {doc_id}.{ext}, ext = safe_extension.
         let doc_id = item["id"].as_str().unwrap();
+        let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("bin");
+        let ym = chrono::Utc::now().date_naive().format("%Y/%m").to_string();
         let stored_path = ctx
             .uploads
             .path()
             .join("client")
             .join(&person_id)
             .join("contrat")
-            .join(format!("{doc_id}_{filename}"));
+            .join(&ym)
+            .join(format!("{doc_id}.{ext}"));
         let stored = std::fs::read(&stored_path)
             .unwrap_or_else(|err| panic!("fichier stocké {} : {err}", stored_path.display()));
         assert_eq!(stored.as_slice(), content.as_slice(), "roundtrip {filename}");
@@ -720,14 +726,17 @@ async fn soft_delete_hides_from_lists() {
     .await;
     assert_eq!(status, 404, "deleted → download 404");
 
-    // Fichier toujours sur le volume (soft delete conserve, spec §5).
+    // Fichier toujours sur le volume (soft delete conserve, spec §5) —
+    // arbo UUID pure (spec v2 §4) : client/{person_id}/contrat/{YYYY}/{MM}/.
+    let ym = chrono::Utc::now().date_naive().format("%Y/%m").to_string();
     let stored = ctx
         .uploads
         .path()
         .join("client")
         .join(&person_id)
         .join("contrat")
-        .join(format!("{gone_id}_gone.pdf"));
+        .join(&ym)
+        .join(format!("{gone_id}.pdf"));
     assert!(stored.exists(), "fichier conservé : {}", stored.display());
 
     // Second DELETE → 404 « Document introuvable ».
@@ -775,16 +784,18 @@ async fn general_document_requires_both_type_422() {
     assert!(item["person_prenom"].is_null());
     assert_eq!(item["type_code"], "contrat");
     let doc_id = item["id"].as_str().unwrap();
+    let ym = chrono::Utc::now().date_naive().format("%Y/%m").to_string();
     let stored = ctx
         .uploads
         .path()
         .join("general")
         .join("none")
         .join("contrat")
-        .join(format!("{doc_id}_info-pratique.pdf"));
+        .join(&ym)
+        .join(format!("{doc_id}.pdf"));
     assert!(
         stored.exists(),
-        "arbo general/none/<type_code>/ (cohérence fixée) : {}",
+        "arbo general/none/<type_code>/{ym}/ (cohérence fixée) : {}",
         stored.display()
     );
 

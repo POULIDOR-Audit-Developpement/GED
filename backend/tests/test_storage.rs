@@ -1,23 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Tests du module [`ged_am::storage`] (Task 4, plan 2026-11-20-ged-am) —
-//! confinement des chemins serveur (spec §8), écriture/suppression, sha256.
+//! Tests du module [`ged_am::storage`] (Task 4 plan v1, Task 2 plan v2
+//! 2026-11-22) — confinement des chemins serveur (spec §8), nommage UUID
+//! pur partitionné `{YYYY}/{MM}/` (spec v2 §4), écriture/suppression, sha256.
 //!
 //! Tests PURS : aucun DB, aucun réseau — `tempfile` seule dépendance
-//! d'environnement. Piné (Review Focus 1 du plan) : un nom hostile ne sort
-//! JAMAIS de la base (`UPLOADS_DIR`), jamais de `..` ni de `/` dans le nom
-//! stocké, un id invalide → [`StorageError::PathEscape`].
+//! d'environnement. Piné (Review Focus 1) : un id hostile ne sort JAMAIS de
+//! la base (`UPLOADS_DIR`), jamais de `..` ni de séparateur dans un
+//! composant, extension neutralisée par [`safe_extension`] — un id invalide
+//! → [`StorageError::PathEscape`].
 
 use std::path::Path;
 
 use ged_am::storage::{
-    build_stored_path, delete_document, sanitize_filename, sha256_hex, write_document,
-    StorageError,
+    build_stored_path, delete_document, safe_extension, sanitize_filename, sha256_hex,
+    write_document, StorageError,
 };
+
+/// Date de dépôt des tests (arbo `{YYYY}/{MM}/` — zéro-pad via chrono).
+fn deposit_date() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date fixe de test")
+}
 
 // ---------------------------------------------------------------------------
 // sanitize_filename — nettoyage des noms fournis par l'utilisateur
+// (fallback Content-Disposition du download — plus utilisé dans le chemin)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -66,86 +74,172 @@ fn sanitize_no_double_dot_even_in_normal_names() {
 }
 
 // ---------------------------------------------------------------------------
-// build_stored_path — arborescence {kind}/{person_id}/{type_code}/{doc}_{name}
+// safe_extension — extension sûre du nommage UUID pur (spec v2 §4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn safe_extension_lowercase_filtered_and_fallback() {
+    // Piné plan Task 2 : cas nominal, dotfile, double extension.
+    assert_eq!(
+        safe_extension("Contrat Dupont (2026).PDF"),
+        "pdf",
+        "minuscule, ponctuation ignorée (partie après le dernier point)"
+    );
+    assert_eq!(safe_extension(".hidden"), "bin", "dotfile → fallback bin");
+    assert_eq!(safe_extension("arch.tar.gz"), "gz", "dernier point uniquement");
+
+    // Sans point / point final / extension non alnum → fallback "bin".
+    assert_eq!(safe_extension("sans_extension"), "bin", "aucun point → bin");
+    assert_eq!(safe_extension("trailing."), "bin", "extension vide → bin");
+    assert_eq!(safe_extension(""), "bin", "vide → bin");
+
+    // Filtrage : seuls [a-z0-9] survivent (après minuscule).
+    assert_eq!(safe_extension("photo.JP#G"), "jpg", "caractères hostiles filtrés");
+    assert_eq!(safe_extension("rapport.final..PDF"), "pdf", "dernier point gagne");
+
+    // Trop longue (> 8 caractères utiles) → fallback "bin".
+    assert_eq!(
+        safe_extension("archive.longextension"),
+        "bin",
+        "> 8 caractères → bin"
+    );
+    assert_eq!(safe_extension("doc.a1b2c3d4"), "a1b2c3d4", "8 caractères exactement");
+}
+
+// ---------------------------------------------------------------------------
+// build_stored_path — arborescence UUID pure
+// {kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}
 // ---------------------------------------------------------------------------
 
 #[test]
 fn build_stored_path_rejects_traversal_in_ids() {
     let base = std::env::temp_dir().join("ged-storage-test-ids");
+    let d = deposit_date();
     // person_id hostile : JAMAIS concaténé — erreur de confinement.
-    let err = build_stored_path(&base, "client", "../../x", "contrat", "a.pdf", "doc-1")
+    let err = build_stored_path(&base, "client", "../../x", "contrat", "doc-1", "pdf", d)
         .expect_err("traversée refusée");
     assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
 
     for hostile in [("../x", "person_id"), ("a/b", "person_id")] {
         let (value, _) = hostile;
-        let err = build_stored_path(&base, "client", value, "contrat", "a.pdf", "doc-1")
+        let err = build_stored_path(&base, "client", value, "contrat", "doc-1", "pdf", d)
             .expect_err("composant invalide refusé");
         assert!(matches!(err, StorageError::PathEscape), "{value} : {err:?}");
     }
 
-    let err = build_stored_path(&base, "client", "p1", "../types", "a.pdf", "doc-1")
+    let err = build_stored_path(&base, "client", "p1", "../types", "doc-1", "pdf", d)
         .expect_err("type_code hostile refusé");
     assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
 
-    let err = build_stored_path(&base, "client", "p1", "contrat", "a.pdf", "../../doc")
+    let err = build_stored_path(&base, "client", "p1", "contrat", "../../doc", "pdf", d)
         .expect_err("doc_id hostile refusé");
     assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
 
-    let err = build_stored_path(&base, "client", "", "contrat", "a.pdf", "doc-1")
+    let err = build_stored_path(&base, "client", "", "contrat", "doc-1", "pdf", d)
         .expect_err("id vide refusé");
+    assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
+
+    // Extension hostile (l'appelant contractuel est safe_extension, mais le
+    // module reste défensif : tout séparateur/point est une évasion).
+    let err = build_stored_path(&base, "client", "p1", "contrat", "doc-1", "../evil", d)
+        .expect_err("ext hostile refusée");
     assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
 }
 
 #[test]
 fn build_stored_path_rejects_unknown_kind() {
     let base = std::env::temp_dir().join("ged-storage-test-kind");
-    let err = build_stored_path(&base, "autre", "p1", "contrat", "a.pdf", "doc-1")
-        .expect_err("kind hors {client,salarie} refusé");
+    let err = build_stored_path(
+        &base,
+        "autre",
+        "p1",
+        "contrat",
+        "doc-1",
+        "pdf",
+        deposit_date(),
+    )
+    .expect_err("kind hors {client,salarie,general} refusé");
     assert!(
         matches!(err, StorageError::InvalidFilename),
         "kind invalide → InvalidFilename : {err:?}"
     );
 }
 
+/// Piné plan Task 2 : arborescence EXACTE du nommage UUID pur, partition
+/// année/mois zéro-paddée — `base/general/none/contrat/2026/11/d9.pdf`.
 #[test]
-fn build_stored_path_shape_and_hostile_filename() {
+fn build_stored_path_shape_uuid_pure() {
     let base = std::env::temp_dir().join("ged-storage-test-shape");
-    let path = build_stored_path(&base, "client", "p-1", "contrat", "Contrat final.pdf", "d-1")
-        .expect("chemin valide");
+    let path = build_stored_path(
+        &base,
+        "general",
+        "none",
+        "contrat",
+        "d9",
+        "pdf",
+        chrono::NaiveDate::from_ymd_opt(2026, 11, 15).expect("date"),
+    )
+    .expect("chemin valide");
     assert_eq!(
         path,
-        base.join("client").join("p-1").join("contrat").join("d-1_Contrat_final.pdf"),
-        "arborescence kind/person_id/type_code/docid_nom nettoyé : {path:?}"
+        base.join("general")
+            .join("none")
+            .join("contrat")
+            .join("2026")
+            .join("11")
+            .join("d9.pdf"),
+        "arbo kind/person_id/type_code/YYYY/MM/doc_id.ext : {path:?}"
     );
 
-    // Nom original hostile : confiné sous la base, nom nettoyé.
-    let path = build_stored_path(&base, "salarie", "p2", "diplome", "../../evil.pdf", "d2")
-        .expect("chemin valide même avec nom hostile");
-    let relative = path
-        .strip_prefix(&base)
-        .expect("toujours sous la base");
+    // Zéro-pad : janvier → "2026/01" (MM sur 2 chiffres).
+    let path = build_stored_path(
+        &base,
+        "client",
+        "p-1",
+        "contrat",
+        "d-1",
+        "pdf",
+        chrono::NaiveDate::from_ymd_opt(2026, 1, 9).expect("date"),
+    )
+    .expect("chemin valide");
+    assert_eq!(
+        path,
+        base.join("client").join("p-1").join("contrat").join("2026").join("01").join("d-1.pdf"),
+        "MM zéro-paddé : {path:?}"
+    );
+
+    // Toujours sous la base, chemin relatif propre (jamais de `..`).
+    let relative = path.strip_prefix(&base).expect("toujours sous la base");
     let relative = relative.to_string_lossy();
     assert!(!relative.contains(".."), "jamais de remontée : {relative:?}");
     assert!(
-        relative.starts_with("salarie/p2/diplome/"),
+        relative.starts_with("client/p-1/contrat/2026/01/"),
         "arborescence serveur respectée : {relative:?}"
     );
     assert!(Path::new(&*relative).is_relative(), "chemin relatif à la base");
 }
 
 // ---------------------------------------------------------------------------
-// write / read / delete — roundtrip sur tempdir
+// write / read / delete — roundtrip sur tempdir (parents créés jusqu'à MM/)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn write_read_delete_roundtrip_creates_parent_dirs() {
     let base = tempfile::tempdir().expect("tempdir");
-    let full = build_stored_path(base.path(), "client", "p1", "contrat", "doc.pdf", "d1")
-        .expect("chemin valide");
+    let full = build_stored_path(
+        base.path(),
+        "client",
+        "p1",
+        "contrat",
+        "d1",
+        "pdf",
+        deposit_date(),
+    )
+    .expect("chemin valide");
     assert!(!full.exists(), "rien d'écrit avant write_document");
 
-    // Les répertoires parents n'existent pas : write_document les crée.
+    // Les répertoires parents (jusqu'à {YYYY}/{MM}/) n'existent pas :
+    // write_document les crée.
     write_document(&full, b"contenu ged").expect("écriture");
     let read = std::fs::read(&full).expect("relecture");
     assert_eq!(read, b"contenu ged", "octets identiques au roundtrip");
@@ -157,7 +251,14 @@ fn write_read_delete_roundtrip_creates_parent_dirs() {
 #[test]
 fn delete_absent_file_is_ok() {
     let base = tempfile::tempdir().expect("tempdir");
-    let full = base.path().join("client").join("p9").join("contrat").join("absent.pdf");
+    let full = base
+        .path()
+        .join("client")
+        .join("p9")
+        .join("contrat")
+        .join("2026")
+        .join("11")
+        .join("absent.pdf");
     delete_document(&full).expect("absent = OK (idempotent)");
 }
 

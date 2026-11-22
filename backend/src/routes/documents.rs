@@ -22,7 +22,8 @@
 //!   [`crate::storage::build_stored_path`] (chemin serveur confiné),
 //!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
 //!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
-//!   Arborescence : `{kind}/{person_id}/{type_code}/{doc_id}_{filename}` ;
+//!   Arborescence UUID pure (spec v2 §4) :
+//!   `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ;
 //!   documents généraux (person_id NULL) → `kind="general"`,
 //!   `person_id="none"` (cohérence fixée une fois pour toutes, pinée par
 //!   test).
@@ -472,9 +473,10 @@ async fn upload_documents(
     //         FIX I-1 : la taille par fichier a DÉJÀ été appliquée pendant
     //         le streaming (abort early 422) — ici les temporaires (validés,
     //         empreinte et taille connus) rejoignent leur chemin final par
-    //         rename, PUIS l'INSERT. Arbo
-    //         {kind}/{person_id}/{type_code}/ — document général :
-    //         kind="general", person_id="none" (cohérence fixée, pinée test).
+    //         rename, PUIS l'INSERT. Arbo UUID pure (spec v2 §4)
+    //         {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ — document
+    //         général : kind="general", person_id="none" (cohérence fixée,
+    //         pinée test).
     let storage_kind = person_kind.clone().unwrap_or_else(|| "general".to_string());
     let storage_person = person_id.clone().unwrap_or_else(|| "none".to_string());
     let base = StdPath::new(&state.cfg.uploads_dir);
@@ -489,13 +491,18 @@ async fn upload_documents(
     let mut created_ids: Vec<String> = Vec::with_capacity(files.len());
     for file in files {
         let doc_id = uuid::Uuid::new_v4().to_string();
+        // Nommage UUID pur (spec v2 §4) : nom = id serveur + extension
+        // sûre (le nom original n'entre plus dans le chemin) ; partition
+        // année/mois du dépôt.
+        let ext = storage::safe_extension(&file.filename);
         let full = match storage::build_stored_path(
             base,
             &storage_kind,
             &storage_person,
             &type_code,
-            &file.filename,
             &doc_id,
+            &ext,
+            Utc::now().date_naive(),
         ) {
             Ok(path) => path,
             Err(err) => {
@@ -509,7 +516,8 @@ async fn upload_documents(
         // Validations passées → le temporaire rejoint son chemin final par
         // rename (même volume ; la cible n'existe jamais : doc_id uuid v4).
         // Répertoires parents créés d'abord (miroir write_document : l'arbo
-        // {kind}/{person_id}/{type_code}/ n'existe pas au premier dépôt).
+        // {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ n'existe pas au
+        // premier dépôt).
         // En cas d'échec, le temporaire est supprimé par le drop de
         // l'erreur de persistance.
         if let Some(parent) = full.parent() {
