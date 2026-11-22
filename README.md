@@ -63,12 +63,17 @@ vérité, aucune migration de fichiers n'est requise. Pour homogénéiser volont
 l'arborescence :
 
 ```bash
-python3 scripts/backfill_paths.py            # DRY-RUN : affiche les renommages + UPDATE, n'écrit rien
-python3 scripts/backfill_paths.py --apply    # exécution, confirmation ligne par ligne
+python3 scripts/backfill_paths.py                 # DRY-RUN : affiche les renommages + UPDATE, n'écrit rien
+python3 scripts/backfill_paths.py --apply         # exécution, confirmation ligne par ligne
+python3 scripts/backfill_paths.py --apply --yes   # exécution sans confirmation (tout accepter d'un coup)
 ```
 
 Le script lit `GED_STORAGE_DIR` (ou `--storage-dir`), interroge la base via
 `docker compose exec postgres psql` et renomme **jamais de suppression**.
+Code de sortie wrapper-détectable : `0` sans avertissement, `1` si au moins un
+⚠️ a été émis (ligne psql mal formée, chemin suspect, fichier introuvable,
+UPDATE sans effet — soft-delete concurrent), `2` en erreur d'environnement
+(volume ou base indisponible).
 
 ## Stockage externe (obligatoire)
 

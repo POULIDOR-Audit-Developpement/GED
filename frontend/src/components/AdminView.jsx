@@ -276,6 +276,12 @@ function TypesPanel() {
 function DomainsPanel() {
   const [sub, setSub] = useState('')
   const [checked, setChecked] = useState({ rh: false, medicosocial: false })
+  // POSTs séquentiels : soumission en cours + erreur PONCTUÉE par domaine
+  // ({ domain, message }) — le formulaire n'est vidé qu'après le succès des
+  // DEUX POST (le 2e peut 409 seul : « Déjà habilité » sans compromettre
+  // le 1er, l'utilisateur retente sans ressaisir le sub).
+  const [submitting, setSubmitting] = useState(false)
+  const [formError, setFormError] = useState(null)
 
   const domainsQuery = useApiQuery({
     queryKey: ['admin', 'domains'],
@@ -306,20 +312,37 @@ function DomainsPanel() {
     invalidateKeys: [['admin', 'domains']],
   })
 
-  const submit = (event) => {
+  const submit = async (event) => {
     event.preventDefault()
     const value = sub.trim()
-    if (!value) return
+    if (!value || submitting) return
     const selected = HABILITABLE_DOMAINS.filter((domain) => checked[domain])
     if (selected.length === 0) return
-    // Une requête POST par domaine coché (contrat {sub, domain}) — la
-    // réponse 409 « Déjà habilité » reste affichée telle quelle.
-    for (const domain of selected) createDomain.mutate({ sub: value, domain })
-    setSub('')
-    setChecked({ rh: false, medicosocial: false })
+    setSubmitting(true)
+    setFormError(null)
+    try {
+      // Une requête POST par domaine coché (contrat {sub, domain}), en
+      // SÉQUENCE via mutateAsync : le premier échec (ex. 409 « Déjà
+      // habilité » sur le 2e) interrompt la boucle, garde le formulaire
+      // intact et pointe le domaine en cause. La liste est réinvalidée par
+      // le hook après chaque succès — ce qui a réussi reste visible.
+      for (const domain of selected) {
+        try {
+          await createDomain.mutateAsync({ sub: value, domain })
+        } catch (error) {
+          setFormError({ domain, message: error?.message ?? String(error) })
+          return
+        }
+      }
+      // Vidage UNIQUEMENT après le succès des deux POST.
+      setSub('')
+      setChecked({ rh: false, medicosocial: false })
+    } finally {
+      setSubmitting(false)
+    }
   }
 
-  const pending = createDomain.isPending || removeDomain.isPending
+  const pending = submitting || removeDomain.isPending
 
   return (
     <section className="hub-panel hub-panel--padded">
@@ -368,9 +391,11 @@ function DomainsPanel() {
           Impossible de charger les habilitations : {domainsQuery.error.message}
         </div>
       )}
-      {(createDomain.error || removeDomain.error) && (
+      {(formError || removeDomain.error) && (
         <div className="hub-alert hub-alert-danger" role="alert">
-          {(createDomain.error || removeDomain.error).message}
+          {formError
+            ? `Habilitation ${DOMAIN_LABELS[formError.domain] ?? formError.domain} refusée : ${formError.message}`
+            : removeDomain.error.message}
         </div>
       )}
 

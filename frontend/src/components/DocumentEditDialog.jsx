@@ -77,7 +77,11 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const [dateDebut, setDateDebut] = useState(doc.date_debut ?? '')
   const [dateFin, setDateFin] = useState(doc.date_fin ?? '')
   const [notes, setNotes] = useState(doc.notes ?? '')
-  const [typeId, setTypeId] = useState(doc.type_id)
+  // Hit /search dont le type_code est introuvable dans la liste des types →
+  // type_id non résolu (« ») : le select affiche le placeholder « — »
+  // (disabled, sinon il montrerait silencieusement la 1re option) et le
+  // PUT omet type_id (absent = inchangé côté backend).
+  const [typeId, setTypeId] = useState(doc.type_id ?? '')
   const [personId, setPersonId] = useState(doc.person_id ?? '')
   const [status, setStatus] = useState(doc.status ?? 'actif')
   const [retentionUntil, setRetentionUntil] = useState(doc.retention_until ?? '')
@@ -194,7 +198,9 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
       id: doc.id,
       body: {
         titre: titre.trim(),
-        type_id: typeId,
+        // Type non résolu (« — ») : type_id OMITTED (absent = inchangé —
+        // on ne remplace jamais le type existant par une valeur devinée).
+        ...(typeId ? { type_id: typeId } : {}),
         person_id: personId || null,
         date_debut: dateDebut || null,
         date_fin: dateFin || null,
@@ -287,6 +293,15 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
           <label className="hub-field">
             <span className="hub-label">Type de document *</span>
             <select className="hub-select" value={typeId} onChange={(event) => setTypeId(event.target.value)}>
+              {/* Placeholder : présent et sélectionné quand le type du hit
+                  /search est introuvable dans la liste (sinon le select
+                  tomberait visuellement sur la 1re option) — disabled,
+                  jamais re-sélectionnable. */}
+              {!typeId && (
+                <option value="" disabled>
+                  —
+                </option>
+              )}
               {allowedTypes.map((type) => (
                 <option key={type.id} value={type.id}>
                   {type.libelle} ({type.applies_to === 'both' ? 'tous' : KIND_LABELS[type.applies_to]})

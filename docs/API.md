@@ -719,6 +719,8 @@ actifs (cloisonnement appliqué), tri `created_at` ASC.
 > **`root_id` est nullable (G11)** : l'id du root n'est renvoyé que s'il
 > figure parmi les `items` **visibles** (filtrés domaine) — sinon `null`, pour
 > ne jamais fuiter l'uuid d'un maillon hors des habilitations de l'appelant.
+> Cas fail-closed (ceinture) : domaines résolus à vide → `{items: [], root_id: null}`
+> sans même interroger la chaîne.
 
 **Erreurs possibles** : `404` introuvable · `403` hors domaine.
 
