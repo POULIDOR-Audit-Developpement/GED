@@ -69,18 +69,25 @@ pub async fn allowed_domains(
     }
 }
 
-/// Un type de domaine est-il visible pour ces habilitations ? `None` = bypass
-/// ; sinon le domaine `both` reste visible, les autres exigent l'habilitation.
+/// Un type de domaine est-il visible pour ces habilitations ? `None` =
+/// bypass ; sinon fail-closed STRICT (review B) : SANS habilitation
+/// (`Some([])`) même les types « both » sont inaccessibles — « Some([])
+/// = ne voit rien », y compris le download des octets et le dépôt vers
+/// un type `both`. Les chemins SQL gèrent déjà la liste vide avant la
+/// clause (réponses vides sans requête).
 pub fn type_allowed(domains: Option<&Vec<String>>, type_domain: &str) -> bool {
     match domains {
         None => true,
-        Some(list) => type_domain == "both" || list.iter().any(|d| d == type_domain),
+        Some(list) => {
+            !list.is_empty() && (type_domain == "both" || list.iter().any(|d| d == type_domain))
+        }
     }
 }
 
-/// Garde d'accès à UN document (download, partage) : `Err(403 « Domaine non
-/// habilité »)` si le domaine du TYPE du document est hors habilitations.
-/// Type absent (impossible pour un document référencé par son JOIN) → Ok.
+/// Garde d'accès à UN document (download, partage, refresh) : `Err(403 «
+/// Domaine non habilité »)` si le domaine du TYPE du document est hors
+/// habilitations — habilitations vides comprises (fail-closed strict,
+/// review B). Un id inconnu reste 404 côté appelant.
 pub async fn ensure_document_allowed(
     pool: &sqlx::PgPool,
     payload: &TokenPayload,

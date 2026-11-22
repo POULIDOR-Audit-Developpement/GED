@@ -28,11 +28,12 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, multipart_request,
-    request, serve, serve_raw, setup_test_db, state_with_jwks_isolated, teardown_db, test_config,
-    text_part, MpPart,
+    app_router, apply_app_migrations, encode_token, file_part, fresh_pool, grant_domains,
+    multipart_request, request, serve, serve_raw, setup_test_db, state_with_jwks_isolated,
+    teardown_db, test_config, text_part, MpPart,
 };
 use hub_client::state::AppState;
+use rsa::RsaPrivateKey;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -55,12 +56,28 @@ fn push_path(flux_id: &str) -> String {
 struct Ctx {
     router: axum::Router,
     state: Arc<AppState>,
+    key: RsaPrivateKey,
     manager: String,
+    admin: String,
+    service: String,
     user: String,
     uploads: tempfile::TempDir,
     db_name: String,
     hub: MockServer,
     ft: MockServer,
+}
+
+impl Ctx {
+    /// Token d'un sub/rôle arbitraire (habilitations en BASE via
+    /// `common::grant_domains`).
+    fn token_for(&self, sub: &str, role: &str) -> String {
+        common::token_for(&self.key, sub, role)
+    }
+
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
 }
 
 /// Montage complet : DB jetable + HUB simulé (JWKS + register + token +
@@ -87,23 +104,35 @@ async fn mount() -> Option<Ctx> {
     grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
+    // Review B : admin (bypass rôle) + service (bypass is_service_account)
+    // pour les pins ft_shares hors domaine.
+    let admin = common::token_for(&key, "root", "admin");
+    let service = encode_token(
+        &key,
+        "kid-test",
+        json!({
+            "sub": "svc",
+            "apps": {"mon-app": "manager"},
+            "type": "service",
+            "exp": chrono::Utc::now().timestamp() + 600,
+            "iat": chrono::Utc::now().timestamp(),
+            "jti": "t-svc",
+            "roles": [],
+        }),
+    );
     Some(Ctx {
         router: app_router(state.clone()),
         state,
+        key,
         manager,
+        admin,
+        service,
         user,
         uploads,
         db_name: db.name,
         hub,
         ft,
     })
-}
-
-impl Ctx {
-    async fn teardown(self) {
-        self.state.pool.close().await;
-        teardown_db(&self.db_name).await;
-    }
 }
 
 /// Monte le faux FT : push du flux → 201 {transfer_id} (ou {id} si
@@ -659,6 +688,128 @@ async fn refresh_ft_down_503_status_kept() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
     assert_eq!(share_status(&ctx, &share_id).await, "queued", "statut conservé");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Cloisonnement (review B) — l'historique/refresh ft_shares d'un document
+// hors habilitations est invisible : « filtre dans TOUTES les requêtes
+// documents/deadlines/ft_shares » (spec §5, fail-closed).
+// ---------------------------------------------------------------------------
+
+/// INSERT direct d'un type avec domaine métier (miroir test_domain_scope).
+async fn insert_med_type(ctx: &Ctx) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain) \
+         VALUES ($1, 'dossier-med', 'Dossier médical', 'both', 50, 'medicosocial')",
+    )
+    .bind(&id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct type medicosocial");
+    id
+}
+
+#[tokio::test]
+async fn ft_shares_domain_scoped() {
+    let Some(ctx) = mount().await else { return };
+    let med_id = insert_med_type(&ctx).await;
+
+    // Document médico-social créé + partagé par l'ADMIN (bypass) — le push
+    // FT réussit (2xx) donc la ligne ft_shares existe.
+    let parts: Vec<MpPart> = vec![
+        file_part("files", "med.pdf", "application/pdf", b"m".to_vec()),
+        text_part("type_id", &med_id),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.admin), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-9"})).await;
+    let (status, body) = share_ft(&ctx, &med_doc_id, Some(&ctx.admin), FLUX_ID).await;
+    assert_eq!(status, 201, "admin bypass au partage : {body}");
+    let share_id = body["share_id"].as_str().unwrap().to_string();
+
+    // u-rh (habilité rh, manager) : partage possible d'un doc both mais PAS
+    // accès à celui-ci — ni l'historique…
+    grant_domains(&ctx.state.pool, "u-rh", &["rh"]).await;
+    let rh_manager = ctx.token_for("u-rh", "manager");
+    let rh_user = ctx.token_for("u-rh", "user");
+
+    // Historique SANS filtre : le share du doc medicosocial est invisible.
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft-shares", Some(&rh_user), None),
+    )
+    .await;
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        0,
+        "u-rh ne voit pas les partages du medicosocial : {list}"
+    );
+
+    // Historique AVEC filtre document_id explicite : invisible aussi (pas
+    // de fuite d'existence par l'UUID).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/ft-shares?document_id={med_doc_id}"),
+            Some(&rh_user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        0,
+        "filtre document_id hors domaine → vide : {list}"
+    );
+
+    // Refresh du partage d'un doc hors domaine → 403 AVANT tout appel FT
+    // (miroir share_document : 404 doc absent, 403 hors habilitations).
+    let (status, body) = refresh_ft(&ctx, &share_id, Some(&rh_manager)).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
+
+    // Bypass : admin et service voient l'historique (les listes échappent
+    // au cloisonnement) et le refresh passe la garde domaine.
+    for token in [&ctx.admin, &ctx.service] {
+        let (_, list) = serve(
+            ctx.router.clone(),
+            request("GET", "/api/ft-shares", Some(token), None),
+        )
+        .await;
+        let items = list.as_array().expect("tableau ft_shares");
+        assert_eq!(items.len(), 1, "bypass voit le partage : {list}");
+        assert_eq!(items[0]["document_id"], med_doc_id, "{list}");
+
+        // Le refresh bypass atteint le FT réel : mock du suivi → 200.
+        mock_ft_transfer(&ctx, "t-9", 200, json!({"status": "sent"})).await;
+        let (status, body) = refresh_ft(&ctx, &share_id, Some(token)).await;
+        assert_eq!(status, 200, "bypass refresh : {body}");
+        assert_eq!(body["status"], "sent", "{body}");
+    }
+
+    // Le doc contrat (both) reste visible à u-rh dans l'historique.
+    let person_id = create_person(&ctx, "Dupont").await;
+    let contrat_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+    let (status, body) = share_ft(&ctx, &contrat_id, Some(&ctx.manager), FLUX_ID).await;
+    assert_eq!(status, 201, "{body}");
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft-shares", Some(&rh_user), None),
+    )
+    .await;
+    let items = list.as_array().expect("tableau ft_shares");
+    assert_eq!(items.len(), 1, "u-rh voit le partage du doc both : {list}");
+    assert_eq!(items[0]["document_id"], contrat_id, "{list}");
 
     ctx.teardown().await;
 }

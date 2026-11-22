@@ -50,7 +50,7 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use super::documents::{DocumentRow, SELECT_DOCUMENT};
-use super::domain::ensure_document_allowed;
+use super::domain::{allowed_domains, ensure_document_allowed};
 
 /// Slug EXACT du service cible (registre Hub, dépendance spec §7).
 const FT_SLUG: &str = "file-transfert";
@@ -348,13 +348,40 @@ async fn load_ft_share(
 async fn refresh_ft_share(
     State(state): State<Arc<AppState>>,
     Path(share_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
     // ---- 1. Ligne ft_shares (404 « Partage introuvable »).
     let row = match load_ft_share(&state.pool, &share_id).await {
         Ok(row) => row,
         Err(response) => return response,
     };
+
+    // ---- 1bis. Cloisonnement (review B, miroir share_document) : charger
+    //         le document du partage puis appliquer la garde domaine —
+    //         doc absent OU soft-deleted → 404 « Document introuvable »,
+    //         hors habilitations → 403 « Domaine non habilité ». AVANT tout
+    //         appel FT (la garde ne fuit ni l'existence du transfert).
+    let doc_type = match sqlx::query_as::<_, (String,)>(
+        "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&row.document_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some((type_id,))) => type_id,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document (refresh)", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &doc_type,
+    )
+    .await
+    {
+        return response;
+    }
 
     // ---- 2. transfer_id requis pour interroger FileTransfert (push sans
     //         réponse JSON exploitable → colonne NULL, rien à suivre).
@@ -478,17 +505,36 @@ struct FtSharesQuery {
 async fn list_ft_shares(
     State(state): State<Arc<AppState>>,
     Query(query): Query<FtSharesQuery>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
-    let rows = sqlx::query_as::<_, FtShareRow>(
-        "SELECT id, document_id, destination_label, transfer_id, status, shared_by, \
-         created_at FROM ft_shares \
-         WHERE ($1::text IS NULL OR document_id = $1) \
-         ORDER BY created_at DESC, id DESC",
-    )
-    .bind(&query.document_id)
-    .fetch_all(&state.pool)
-    .await;
+    // Cloisonnement (review B, spec §5 « toutes les requêtes ft_shares ») :
+    // l'historique de partage d'un document hors habilitations est invisible
+    // — `Some([])` → réponse vide SANS requête (miroir des lectures GED).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!([])).into_response();
+        }
+    }
+
+    // JOIN documents + document_types pour la clause domaine (types « both »
+    // toujours visibles à un habilité) ; $2 = habilitations.
+    let mut sql = "SELECT f.id, f.document_id, f.destination_label, f.transfer_id, \
+         f.status, f.shared_by, f.created_at FROM ft_shares f \
+         JOIN documents d ON d.id = f.document_id \
+         JOIN document_types t ON t.id = d.type_id \
+         WHERE ($1::text IS NULL OR f.document_id = $1)"
+        .to_string();
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+    }
+    sql.push_str(" ORDER BY f.created_at DESC, f.id DESC");
+    let mut rows_q = sqlx::query_as::<_, FtShareRow>(&sql).bind(&query.document_id);
+    if let Some(list) = &domains {
+        rows_q = rows_q.bind(list);
+    }
+    let rows = rows_q.fetch_all(&state.pool).await;
     match rows {
         Ok(rows) => {
             let items: Vec<Value> = rows.iter().map(ft_share_json).collect();

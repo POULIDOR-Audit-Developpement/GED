@@ -310,10 +310,17 @@ async fn user_without_domains_sees_nothing() {
     let Some(ctx) = mount().await else { return };
     let med_id = insert_type(&ctx, "dossier-med", "medicosocial").await;
 
-    // Un document existe (créé par l'admin, bypass) — mais le user sans
-    // habilitation ne doit RIEN voir.
+    // Deux documents existent, créés par l'admin (bypass) : un medicosocial
+    // ET un type « both » (contrat) — le fail-closed strict doit masquer les
+    // DEUX sémantiques (review B : Some([]) = ne voit RIEN, même « both »).
     let (status, body) = upload_one(&ctx, &ctx.admin, None, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
+    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (status, body) =
+        upload_one(&ctx, &ctx.admin, None, SEED_CONTRAT, "contrat.pdf", b"c").await;
+    assert_eq!(status, 201, "{body}");
+    let contrat_doc_id =
+        body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     let nobody = ctx.token_for("u-x", "user");
     let (status, list) = serve(
@@ -345,9 +352,60 @@ async fn user_without_domains_sees_nothing() {
     assert_eq!(status, 200, "{types}");
     assert_eq!(types, json!([]), "types fail-closed : {types}");
 
-    // Upload vers un type quelconque → 403 (aucun domaine habilité).
+    // Download du doc MEDICOSOCIAL dont l'UUID serait connu (URL/log) → 403.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{med_doc_id}/download"),
+            Some(&nobody),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
+
+    // Review B (fail-closed strict) : MÊME un doc de type « both » est
+    // inaccessible sans habilitation — download → 403 (pas les octets).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{contrat_doc_id}/download"),
+            Some(&nobody),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "type both : Some([]) ne voit rien : {body}");
+    assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
+
+    // Review B : upload d'un MANAGER sans habilitation vers un type « both »
+    // → 403 « Domaine non habilité » (les listes vides ne donnent pas le
+    // droit de dépôt).
+    let nobody_manager = ctx.token_for("u-x-mgr", "manager");
+    let (status, body) =
+        upload_one(&ctx, &nobody_manager, None, SEED_CONTRAT, "refuse-both.pdf", b"r").await;
+    assert_eq!(status, 403, "upload both sans habilitation : {body}");
+    assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
+    // Toujours rien écrit côté base (les 403 n'écrivent pas).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(list["total"], 2, "rien d'écrit par les 403 : {list}");
+
+    // Upload avec un token SANS rôle suffisant (user) → 403 rôle (gate
+    // hub-client byte-exact, indépendante du cloisonnement).
     let (status, body) = upload_one(&ctx, &nobody, None, &med_id, "refuse.pdf", b"r").await;
     assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
+        "{body}"
+    );
 
     ctx.teardown().await;
 }
