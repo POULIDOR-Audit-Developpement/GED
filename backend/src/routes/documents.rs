@@ -33,6 +33,16 @@
 //! - Soft delete : `deleted_at=NOW()`, fichier conservé (purge manuelle
 //!   admin ultérieure, spec §5). Tout document deleted est invisible
 //!   (listes, détail fiche, download, mutations).
+//! - Versioning chaîné NON destructif (Task 8 v2, spec §8) : champ
+//!   multipart optionnel `parent_document_id` — parent inexistant ou
+//!   soft-deleted → 422 ; garde anti-cycle DÉFENSIVE (la chaîne est
+//!   insert-only, la garde ne protège qu'une base altérée) : remontée
+//!   récursive des ancêtres plafonnée à [`VERSION_CHAIN_CAP`] → 422
+//!   « Cycle de versions détecté » si l'id du nouveau document apparaît
+//!   dans la chaîne ou si le cap est atteint. `GET
+//!   /api/documents/{id}/versions` (layer USER) : remontée au root puis
+//!   descendants, filtrés par habilitations (clause canonique), réponse
+//!   `{items: [DocumentItem… par created_at ASC], root_id}`.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -143,6 +153,7 @@ pub fn documents_router(state: Arc<AppState>) -> Router {
         .route("/api/documents", get(list_documents))
         .route("/api/documents/search", get(search_documents))
         .route("/api/documents/{id}", get(document_detail))
+        .route("/api/documents/{id}/versions", get(document_versions))
         .route("/api/documents/{id}/download", get(download_document))
         .route_layer(Extension(require_role(RoleLevel::USER)));
     // Écriture (manager) : dépôt et cycle de vie + reindex unitaire.
@@ -439,6 +450,42 @@ fn check_coherence(applies_to: &str, code: &str, kind: Option<&str>) -> Result<(
 // POST /api/documents — upload multipart STREAMÉ (manager)
 // ---------------------------------------------------------------------------
 
+/// Cap de profondeur des remontées récursives de la chaîne de versions
+/// (Task 8, spec §8 — ceinture de sécurité : une chaîne de 100+ niveaux est
+/// traitée comme suspecte, JAMAIS parcourue au-delà — aucune boucle
+/// infinie possible, même sur base altérée).
+const VERSION_CHAIN_CAP: i64 = 100;
+
+/// Garde anti-cycle défensive (Task 8, spec §8) : remonte la chaîne des
+/// ancêtres du parent visé (`WITH RECURSIVE`, plafonnée à
+/// [`VERSION_CHAIN_CAP`]) — `true` (→ 422 côté appelant) si l'id du NOUVEAU
+/// document (généré avant INSERT) apparaît dans la chaîne OU si le cap est
+/// atteint. En nominal la chaîne est insert-only donc sans cycle : la garde
+/// ne protège qu'une base altérée (Review Focus 4 : 422, jamais de boucle
+/// infinie).
+async fn version_cycle_detected(
+    pool: &sqlx::PgPool,
+    parent_id: &str,
+    new_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let (chain_size, contains_new): (i64, bool) = sqlx::query_as(
+        "WITH RECURSIVE chain AS (\
+             SELECT id, parent_document_id, 1 AS depth \
+             FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d.id, d.parent_document_id, c.depth + 1 \
+             FROM documents d JOIN chain c ON d.id = c.parent_document_id \
+             WHERE c.depth < $3) \
+         SELECT count(*)::bigint, COALESCE(bool_or(id = $2), false) FROM chain",
+    )
+    .bind(parent_id)
+    .bind(new_id)
+    .bind(VERSION_CHAIN_CAP)
+    .fetch_one(pool)
+    .await?;
+    Ok(contains_new || chain_size >= VERSION_CHAIN_CAP)
+}
+
 /// Fichier streamé du multipart (FIX I-1 — mémoire) : le contenu est écrit
 /// au fil des chunks dans un fichier temporaire posé SOUS UPLOADS_DIR (même
 /// volume que la destination finale → persistance par rename, jamais de
@@ -641,6 +688,38 @@ async fn upload_documents(
         None => None,
     };
 
+    // ---- 3ter. Parent de versioning (Task 8 v2, spec §8) : champ
+    //         optionnel `parent_document_id` — 422 « Document parent
+    //         introuvable » si inexistant, « Document parent supprimé » si
+    //         soft-deleted (miroir style v1, RIEN écrit). La garde
+    //         anti-cycle défensive, qui exige l'id du NOUVEAU document, est
+    //         posée par fichier juste avant l'INSERT (version_cycle_detected).
+    let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
+        Some(raw) => match sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>,)>(
+            "SELECT deleted_at FROM documents WHERE id = $1",
+        )
+        .bind(raw)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some((None,))) => Some(raw.clone()),
+            Ok(Some((Some(_),))) => {
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Document parent supprimé".to_string(),
+                );
+            }
+            Ok(None) => {
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Document parent introuvable".to_string(),
+                );
+            }
+            Err(err) => return db_error("Upload lecture parent", err),
+        },
+        None => None,
+    };
+
     // ---- 4. Type existe (404 « Type introuvable »).
     let type_id = match fields.get("type_id") {
         Some(id) if !id.is_empty() => id.clone(),
@@ -757,6 +836,22 @@ async fn upload_documents(
     let mut created_ids: Vec<String> = Vec::with_capacity(files.len());
     for file in files {
         let doc_id = uuid::Uuid::new_v4().to_string();
+        // Garde anti-cycle défensive (Task 8, spec §8) : le parent visé ne
+        // doit avoir AUCUNE chaîne d'ancêtres contenant l'id du NOUVEAU
+        // document, ni atteindre le cap de profondeur — 422 AVANT toute
+        // écriture de fichier/INSERT.
+        if let Some(pid) = &parent_id {
+            match version_cycle_detected(&state.pool, pid, &doc_id).await {
+                Ok(true) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Cycle de versions détecté".to_string(),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => return db_error("Garde anti-cycle", err),
+            }
+        }
         // Nommage UUID pur (spec v2 §4) : nom = id serveur + extension
         // sûre (le nom original n'entre plus dans le chemin) ; partition
         // année/mois du dépôt.
@@ -813,8 +908,9 @@ async fn upload_documents(
         let size_bytes = file.size_bytes as i64;
         let inserted = sqlx::query(
             "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
-             mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, metadata) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+             mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
+             metadata, parent_document_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(&doc_id)
         .bind(&person_id)
@@ -835,6 +931,7 @@ async fn upload_documents(
         .bind(&notes)
         .bind(&uploaded_by)
         .bind(&metadata)
+        .bind(&parent_id)
         .execute(&state.pool)
         .await;
         if let Err(err) = inserted {
@@ -1778,6 +1875,110 @@ async fn document_detail(
         .map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect());
     item["text_content"] = json!(preview);
     Json(item).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id}/versions — chaîne de versioning (Task 8 v2,
+// layer USER) : remontée au root (WITH RECURSIVE ascendant, cap 100) puis
+// descendants, filtrés par habilitations, réponse `{items: [DocumentItem…
+// par created_at ASC], root_id}` (spec §8)
+// ---------------------------------------------------------------------------
+
+async fn document_versions(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Document visé : 404 absent/soft-deleted (miroir download), 403 hors
+    // habilitations (garde ensure_document_allowed, décision contrôleur :
+    // GET direct hors domaine → 403).
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // Cloisonnement fail-closed (Task 3 v2) : Some([]) → chaîne vide SANS
+    // requête (la garde ci-dessus aurait déjà répondu 403 — ceinture).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!({ "items": [], "root_id": Value::Null })).into_response();
+        }
+    }
+
+    // 1. Remontée au ROOT (WITH RECURSIVE ascendant, plafonnée à
+    //    VERSION_CHAIN_CAP — spec §8 : une base altérée ne peut JAMAIS
+    //    provoquer de boucle infinie ; le root est le maillon le plus
+    //    profond de la remontée). Les maillons soft-deleted restent
+    //    traversés (la chaîne ne se casse pas — leur visibilité est traitée
+    //    au filtre final).
+    let root = sqlx::query_as::<_, (String,)>(
+        "WITH RECURSIVE chain AS (\
+             SELECT id, parent_document_id, 1 AS depth \
+             FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d.id, d.parent_document_id, c.depth + 1 \
+             FROM documents d JOIN chain c ON d.id = c.parent_document_id \
+             WHERE c.depth < $2) \
+         SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
+    )
+    .bind(&doc_id)
+    .bind(VERSION_CHAIN_CAP)
+    .fetch_one(&state.pool)
+    .await;
+    let root_id = match root {
+        Ok((id,)) => id,
+        Err(err) => return db_error("Remontée versions", err),
+    };
+
+    // 2. Descendants du root (WITH RECURSIVE descendant, même cap
+    //    défensif) + documents ACTIFS filtrés par habilitations (clause
+    //    canonique : types `both` toujours visibles), tri created_at ASC.
+    let mut sql = format!(
+        "WITH RECURSIVE tree AS (\
+             SELECT id, 1 AS depth FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d2.id, t.depth + 1 FROM documents d2 \
+             JOIN tree t ON d2.parent_document_id = t.id WHERE t.depth < $2) \
+         {SELECT_DOCUMENT} \
+         WHERE d.deleted_at IS NULL AND d.id IN (SELECT id FROM tree)"
+    );
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($3::text[]))");
+    }
+    sql.push_str(" ORDER BY d.created_at ASC, d.id ASC");
+    let mut query = sqlx::query_as::<_, DocumentRow>(&sql)
+        .bind(&root_id)
+        .bind(VERSION_CHAIN_CAP);
+    if let Some(list) = &domains {
+        query = query.bind(list);
+    }
+    match query.fetch_all(&state.pool).await {
+        Ok(rows) => Json(json!({
+            "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
+            "root_id": root_id,
+        }))
+        .into_response(),
+        Err(err) => db_error("Chaîne de versions", err),
+    }
 }
 
 // ---------------------------------------------------------------------------
