@@ -32,3 +32,58 @@ fn ged_upload_limits_from_env_and_defaults() {
     );
     assert_eq!(cfg.ged_max_files_per_upload, 10, "défaut 10 fichiers");
 }
+
+/// GED v2 (plan 2026-11-22, Task 1) : extras worker/OCR/rétention + Meili
+/// lus via `Config::from_env` — même pattern que les limites upload (env
+/// posée → valeur lue, env retirée → défaut). Vars disjointes de celles du
+/// test limites upload → aucune course entre threads de test ; toutes les
+/// assertions d'une phase restent séquentielles dans ce `#[test]`.
+#[test]
+fn ged_v2_worker_meili_config_from_env_and_defaults() {
+    // 1. Env posée → valeurs lues telles quelles (get_or_parse / get_or).
+    std::env::set_var("GED_WORKER_POLL_MS", "500");
+    std::env::set_var("GED_WORKER_ENABLED", "0");
+    let cfg = Config::from_env();
+    assert_eq!(cfg.ged_worker_poll_ms, 500, "poll worker lu de l'env");
+    assert!(
+        !cfg.ged_worker_enabled,
+        "worker désactivé par GED_WORKER_ENABLED=0"
+    );
+
+    // 2. Env retirée → défauts GED v2 (worker actif, Meili interne compose).
+    std::env::remove_var("GED_WORKER_POLL_MS");
+    std::env::remove_var("GED_WORKER_ENABLED");
+    std::env::remove_var("GED_OCR_LANG");
+    std::env::remove_var("GED_OCR_DPI");
+    std::env::remove_var("GED_TEXT_MAX_BYTES");
+    std::env::remove_var("GED_METADATA_MAX_BYTES");
+    std::env::remove_var("GED_RETENTION_WARNING_DAYS");
+    std::env::remove_var("MEILI_URL");
+    std::env::remove_var("MEILI_MASTER_KEY");
+    std::env::remove_var("MEILI_INDEX");
+    std::env::remove_var("MEILI_TIMEOUT_MS");
+    let cfg = Config::from_env();
+    assert!(
+        cfg.ged_worker_enabled,
+        "défaut worker activé (absent d'env ≠ \"0\")"
+    );
+    assert_eq!(cfg.ged_worker_poll_ms, 2000, "défaut poll 2000 ms");
+    assert_eq!(cfg.ged_ocr_lang, "fra", "défaut OCR français");
+    assert_eq!(cfg.ged_ocr_dpi, 300, "défaut DPI OCR 300");
+    assert_eq!(cfg.ged_text_max_bytes, 2_000_000, "défaut texte 2 Mo");
+    assert_eq!(cfg.ged_metadata_max_bytes, 8192, "défaut metadata 8 Ko");
+    assert_eq!(
+        cfg.ged_retention_warning_days, 30,
+        "défaut alerte rétention 30 j"
+    );
+    assert_eq!(
+        cfg.meili_url, "http://meilisearch:7700",
+        "défaut Meili réseau interne compose"
+    );
+    assert_eq!(
+        cfg.meili_master_key, "",
+        "défaut clé vide (Meili absent au boot → repli SQL dégradé)"
+    );
+    assert_eq!(cfg.meili_index, "documents", "défaut index documents");
+    assert_eq!(cfg.meili_timeout_ms, 2000, "défaut timeout Meili 2000 ms");
+}

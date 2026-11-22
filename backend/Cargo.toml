@@ -19,7 +19,9 @@ sha2 = "0.10"
 # Stream du download (ReaderStream → axum Body::from_stream) : pas de
 # lecture complète en mémoire (spec GED §8 performance).
 tokio-util = { version = "0.7", features = ["io"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+# GED v2 (Task 1) : feature `process` — le worker d'ingestion lance les
+# binaires poppler/tesseract en processus fils (tokio::process::Command).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
