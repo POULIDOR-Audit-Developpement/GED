@@ -1226,3 +1226,46 @@ async fn upload_multiple_files_201() {
     assert_eq!(items[1]["size_bytes"], 4);
     assert_eq!(items[0]["titre"], "Lot de deux", "titre partagé du dépôt");
 }
+
+// ---------------------------------------------------------------------------
+// G13 — message PathEscape exact à l'upload : « Chemin hors du répertoire
+// de stockage » (l'anachronisme « Nom de fichier invalide » n'a plus de
+// sens — le nom original n'entre plus dans le chemin)
+// ---------------------------------------------------------------------------
+
+/// Un composant métier invalide (type_code provenant de la base) fait
+/// échouer [`build_stored_path`] (PathEscape) → 422 avec le message de
+/// confinement EXACT, avant toute écriture.
+#[tokio::test]
+async fn upload_path_escape_message() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // Type avec un code NON confinable (composant de chemin invalide) —
+    // inséré directement (l'API ne valide pas le format du code).
+    let evil_type = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain) \
+         VALUES ($1, '../escape', 'Code piégé', 'both', 90, 'both')",
+    )
+    .bind(&evil_type)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT type au code piégé");
+
+    let (status, body) = upload_one(&ctx, None, &evil_type, "piege.pdf", b"p").await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Chemin hors du répertoire de stockage"}),
+        "message PathEscape exact : {body}"
+    );
+
+    // Rien d'écrit (422 avant tout déplacement de temporaire).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 0, "rien d'écrit : {list}");
+
+    ctx.teardown().await;
+}

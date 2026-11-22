@@ -503,7 +503,7 @@ Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 | **Statuts document** | 4 états : `brouillon`, `en_attente_signature`, `actif`, `archive` (contrainte CHECK en base ; hors liste → 422). |
 | **search_status** | `pending` → `indexed` \| `failed` \| `skipped` — état d'ingestion recherche du worker (extraction texte/OCR puis sync Meilisearch). |
 | **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé, clôture de fiche. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
-| **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères**, sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
+| **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères** (G14 : comptés en CARACTÈRES, pas en bytes — un multibyte ne raccourcit pas la borne), sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
 | **Versioning** | Champ `parent_document_id` (upload avenant) : chaîne insert-only. Garde anti-cycle défensive plafonnée à 100 maillons → 422 « Cycle de versions détecté », jamais de boucle infinie. |
 | **Dédoublonnage** | SHA-256 par fichier : tout le batch est refusé **409** si un hash existe déjà en base (hors soft-deleted). |
 | **Pagination** | Listes : `{"items":[…],"total":N,"page":P,"page_size":S}`, `page_size` défaut 20, cap 100 silencieux. |
@@ -575,8 +575,8 @@ POST /api/documents
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » / « Fiche introuvable » |
-| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent introuvable », « Document parent supprimé », « Cycle de versions détecté » |
+| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé · `{"detail": "Le lot contient des fichiers identiques", "existing_document_id": []}` — deux fichiers identiques DANS le même lot (G12, rien d'écrit) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**
@@ -609,6 +609,8 @@ GET /api/documents
 | `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |
 | `q` | string | — | Contient (ILIKE) sur titre, filename, nom+prénom |
 | `meta` | string | — | JSON de containment : `meta={"numero":"C-2026-042"}` → `metadata @> JSON` (JSON invalide → 422 « Meta invalide ») |
+| `domain` | string | — | Domaine métier du type : `rh` \| `medicosocial` \| `both` (422 sinon) — **intersecté à l'habilitation** : un user rh demandant `domain=medicosocial` obtient une liste vide |
+| `person_kind` | string | — | Kind de la fiche liée : `client` \| `salarie` (422 sinon) — les documents généraux (sans fiche) sortent du filtre |
 | `page` | int | 1 | Numéro de page |
 | `page_size` | int | 20 | Par page (cap 100 silencieux) |
 
@@ -640,8 +642,15 @@ GET /api/documents/search
 | `domain` | string | Facette domaine (`rh` \| `medicosocial` — `both` n'est pas une valeur d'index) |
 | `status` | string | Facette statut document |
 | `person_id` | string | Documents d'une fiche |
-| `person_kind` | string | `client` \| `salarie` |
+| `person_kind` | string | `client` \| `salarie` — le **param API** reste `person_kind` ; l'attribut **indexé** Meili correspondant est `kind` (conformité spec v2 §7 : filtre envoyé à l'index sous `kind = "…"`) |
 | `page` / `page_size` | int | Défaut 1 / 20, cap 100 |
+
+> **`attributesToRetrieve`** : la recherche ne rapatrie JAMAIS `text_content`
+> (liste fixe : `id`, `titre`, `filename`, `person_id`, `person_name`, `kind`,
+> `type_code`, `type_libelle`, `domain`, `status`, `date_debut`, `date_fin`,
+> `retention_until`, `created_at`) — le texte sert au matching mais reste en
+> base (source de vérité), évitant jusqu'à 2 Mo/doc × 20 hits de transfert
+> inutile.
 
 **Réponse** `200 OK`
 
@@ -661,7 +670,8 @@ GET /api/documents/search
 ```
 
 > **Repli dégradé** : Meilisearch absent/HS/timeout → la même route répond via la
-> requête SQL de liste (mêmes filtres, `q` en ILIKE), `facets: {}` et
+> requête SQL de liste (mêmes filtres — `domain` et `person_kind` compris,
+> `q` en ILIKE), `facets: {}` et
 > **`degraded: true`** — jamais de 500.
 
 ### Détail d'un document
@@ -705,6 +715,12 @@ actifs (cloisonnement appliqué), tri `created_at` ASC.
   "root_id": "uuid-du-root"
 }
 ```
+
+> **`root_id` est nullable (G11)** : l'id du root n'est renvoyé que s'il
+> figure parmi les `items` **visibles** (filtrés domaine) — sinon `null`, pour
+> ne jamais fuiter l'uuid d'un maillon hors des habilitations de l'appelant.
+> Cas fail-closed (ceinture) : domaines résolus à vide → `{items: [], root_id: null}`
+> sans même interroger la chaîne.
 
 **Erreurs possibles** : `404` introuvable · `403` hors domaine.
 
@@ -824,14 +840,30 @@ GET /api/document-types
     "libelle": "Contrat",
     "applies_to": "both",
     "sort_order": 10,
-    "actif": true
+    "actif": true,
+    "domain": "both",
+    "retention_years": 5
   }
 ]
 ```
 
-> Les colonnes v2 `domain` et `retention_years` ne sont **pas exposées** en
-> lecture : le cloisonnement est appliqué serveur, la durée est visible via
-> `retention_until` des documents.
+> Les colonnes v2 `domain` et `retention_years` sont **exposées** en lecture
+> (classification visible, cloisonnement appliqué serveur ; durée visible aussi
+> via `retention_until` des documents).
+
+```http
+POST /api/document-types
+```
+
+**Rôle minimum** : `admin` — corps JSON (`code`, `libelle`, `applies_to` requis ;
+`sort_order` optionnel) + champs v2 **acceptés dès le POST (G16, miroir PUT)** :
+
+| Champ | Sémantique |
+|-------|------------|
+| `domain` | absent → `'both'` (comportement v1) · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide » sinon) |
+| `retention_years` | absent ou `null` → NULL (jamais purgée automatiquement) · valeur = 1..100 (422 « retention_years doit être entre 1 et 100 » sinon) |
+
+**Réponse** `201 Created` : type créé (`domain`/`retention_years` exposés).
 
 ```http
 PUT /api/document-types/{id}
@@ -842,11 +874,11 @@ PUT /api/document-types/{id}
 
 | Champ | Sémantique |
 |-------|------------|
+| `domain` | absent = inchangé · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide : rh, medicosocial ou both attendu » sinon) |
 | `retention_years` | absent = inchangé · `null` = jamais purgée automatiquement · valeur = 1..100 (sinon 422 « retention_years doit être entre 1 et 100 ») |
 
-> `domain` n'est pas modifiable via l'API (géré en base/seed) ; un type est créé
-> avec `domain='both'` et `retention_years` NULL. Un changement de
-> `retention_years` recalcule `retention_until` de **tous** les documents du type.
+> Un changement de `retention_years` recalcule `retention_until` de **tous** les
+> documents du type.
 
 **Réponse** `200 OK` : type à jour.
 **Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, `applies_to`

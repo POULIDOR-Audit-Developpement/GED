@@ -291,7 +291,10 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "filename": row.filename,
         "person_id": row.person_id,
         "person_name": person_name,
-        "person_kind": row.person_kind,
+        // spec v2 §7 : attribut indexé « kind » (G1) — la valeur reste
+        // `row.person_kind` (champ struct inchangé), seul le NOM indexé a
+        // changé ; le param API de recherche reste `person_kind`.
+        "kind": row.person_kind,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
@@ -354,13 +357,16 @@ fn metadata_depth(value: &Value) -> usize {
     }
 }
 
-/// Longueur de la PLUS LONGUE clé (tous niveaux confondus).
+/// Longueur de la PLUS LONGUE clé (tous niveaux confondus) — G14 : en
+/// CARACTÈRES (`chars().count()`), pas en bytes : la limite « clés ≤ 64 »
+/// du spec s'entend lisible à l'écran ; un multibyte (emoji/accents) ne
+/// doit pas écourter la borne.
 fn metadata_longest_key(value: &Value) -> usize {
     match value {
         Value::Object(map) => map
             .iter()
             .map(|(key, child)| {
-                key.len().max(metadata_longest_key(child))
+                key.chars().count().max(metadata_longest_key(child))
             })
             .max()
             .unwrap_or(0),
@@ -696,8 +702,9 @@ async fn upload_documents(
 
     // ---- 3ter. Parent de versioning (Task 8 v2, spec §8) : champ
     //         optionnel `parent_document_id` — 422 « Document parent
-    //         introuvable » si inexistant, « Document parent supprimé » si
-    //         soft-deleted (miroir style v1, RIEN écrit). La garde
+    //         indisponible » si inexistant OU soft-deleted (G15 : message
+    //         UNIFIÉ — un 422 distinct « supprimé »/introuvable ouvrait un
+    //         oracle d'existence sur les ids ; RIEN n'est écrit). La garde
     //         anti-cycle défensive, qui exige l'id du NOUVEAU document, est
     //         posée par fichier juste avant l'INSERT (version_cycle_detected).
     let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
@@ -713,13 +720,13 @@ async fn upload_documents(
                 Ok(Some((Some(_), _))) => {
                     return detail_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "Document parent supprimé".to_string(),
+                        "Document parent indisponible".to_string(),
                     );
                 }
                 Ok(None) => {
                     return detail_response(
                         StatusCode::UNPROCESSABLE_ENTITY,
-                        "Document parent introuvable".to_string(),
+                        "Document parent indisponible".to_string(),
                     );
                 }
                 Err(err) => return db_error("Upload lecture parent", err),
@@ -729,8 +736,7 @@ async fn upload_documents(
             // 403 « Domaine non habilité » AVANT toute écriture (miroir
             // download/PUT ; sinon un manager rh chaînerait un avenant sur
             // un doc médico invisible). La garde prend le TYPE du parent
-            // (même contrat que download/PUT). Les messages 422 distincts
-            // ci-dessus restent (oracle d'existence : Minor, ledgeré).
+            // (même contrat que download/PUT).
             if let Err(response) = ensure_document_allowed(
                 &state.pool,
                 guard.payload(),
@@ -817,6 +823,23 @@ async fn upload_documents(
     //         (409) si UN hash existe déjà en base (non soft-deleted) —
     //         vérifié AVANT toute écriture de fichier/INSERT (décision
     //         contrôleur : jamais de fichiers persistés puis annulés).
+    //         6quater (G12) : le DÉDOUBLONNAGE INTRA-batch est vérifié au
+    //         même endroit — deux fichiers identiques DANS le lot → 409
+    //         dédié avant toute écriture.
+    let mut seen_in_batch: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if files
+        .iter()
+        .any(|file| !seen_in_batch.insert(file.sha256.as_str()))
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "detail": "Le lot contient des fichiers identiques",
+                "existing_document_id": [],
+            })),
+        )
+            .into_response();
+    }
     let hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
     let duplicates = sqlx::query_as::<_, (String,)>(
         "SELECT id FROM documents WHERE sha256 = ANY($1) AND deleted_at IS NULL",
@@ -894,9 +917,13 @@ async fn upload_documents(
             Ok(path) => path,
             Err(err) => {
                 error!("⛔ Chemin refusé (confinement) : {err}");
+                // G13 : message exact du confinement — le nom original
+                // n'entrant plus dans le chemin, « Nom de fichier
+                // invalide » n'avait plus de sens (composant métier hors
+                // format ou canonicalisation hors base = PathEscape).
                 return detail_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    "Nom de fichier invalide".to_string(),
+                    "Chemin hors du répertoire de stockage".to_string(),
                 );
             }
         };
@@ -1025,12 +1052,25 @@ pub struct ListQuery {
     status: Option<String>,
     q: Option<String>,
     meta: Option<String>,
+    /// Filtre domaine métier du type (spec §10, G3) : `rh` | `medicosocial`
+    /// | `both` (422 sinon) — intersecté à l'habilitation.
+    domain: Option<String>,
+    /// Filtre kind de la fiche liée (spec §10, G3) : `client` | `salarie`
+    /// (422 sinon) — les documents généraux (sans fiche) sortent du filtre.
+    person_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
 
 const PAGE_SIZE_DEFAULT: i64 = 20;
 const PAGE_SIZE_CAP: i64 = 100;
+
+/// Domaines métier filtrables (`document_types.domain`, CHECK migration
+/// 002) — « both » reste une valeur de filtre légitime (« types des deux
+/// domaines »).
+const LIST_DOMAINS: [&str; 3] = ["rh", "medicosocial", "both"];
+/// Kinds de fiche filtrables (contrainte `persons.kind`, miroir persons.rs).
+const LIST_PERSON_KINDS: [&str; 2] = ["client", "salarie"];
 
 /// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
 /// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
@@ -1044,6 +1084,11 @@ pub struct ListParams {
     /// Filtre containment JSONB (v2 Task 4) : `meta=<JSON>` →
     /// `d.metadata @> <JSON>::jsonb`.
     pub meta: Option<String>,
+    /// Filtre domaine métier du type (spec §10, G3) — enum validé côté
+    /// [`list_documents_sql`] (422), intersecté à l'habilitation.
+    pub domain: Option<String>,
+    /// Filtre kind de la fiche liée (spec §10, G3) — enum validé (422).
+    pub person_kind: Option<String>,
     pub page: i64,
     pub page_size: i64,
 }
@@ -1064,6 +1109,28 @@ impl ListParams {
         }
     }
 
+    /// Valide les filtres enum G3 (`domain`, `person_kind`) — hors enum →
+    /// `Err(422 {"detail": "…"})` (jamais de filtre ignoré silencieusement).
+    fn validate_enums(&self) -> Result<(), Response> {
+        if let Some(domain) = self.domain.as_deref().filter(|d| !d.is_empty()) {
+            if !LIST_DOMAINS.contains(&domain) {
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Domaine invalide : rh, medicosocial ou both attendu".to_string(),
+                ));
+            }
+        }
+        if let Some(kind) = self.person_kind.as_deref().filter(|k| !k.is_empty()) {
+            if !LIST_PERSON_KINDS.contains(&kind) {
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Kind invalide : client ou salarie attendu".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
             person_id: query.person_id.clone(),
@@ -1071,6 +1138,8 @@ impl ListParams {
             status: query.status.clone(),
             q: query.q.clone(),
             meta: query.meta.clone(),
+            domain: query.domain.clone(),
+            person_kind: query.person_kind.clone(),
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -1102,6 +1171,9 @@ pub async fn list_documents_sql(
     let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
     let meta_filter = params.meta_filter()?;
+    // G3 : filtres enum `domain` / `person_kind` (422 hors enum, avant
+    // toute requête).
+    params.validate_enums()?;
     let mut filter = "d.deleted_at IS NULL \
          AND ($1::text IS NULL OR d.person_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
@@ -1114,6 +1186,19 @@ pub async fn list_documents_sql(
     let mut next_param = 5usize;
     if meta_filter.is_some() {
         filter.push_str(&format!(" AND d.metadata @> ${next_param}::jsonb"));
+        next_param += 1;
+    }
+    // Filtre utilisateur domain= (spec §10, G3) : égalité stricte sur le
+    // domaine du type — l'INTERSECTION avec l'habilitation est garantie par
+    // la clause qui suit (un user rh demandant domain=medicosocial → vide).
+    if params.domain.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND t.domain = ${next_param}"));
+        next_param += 1;
+    }
+    // Filtre utilisateur person_kind= (spec §10, G3) : kind de la fiche
+    // liée (LEFT JOIN) — les documents généraux (person_id NULL) sortent.
+    if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND p.kind = ${next_param}"));
         next_param += 1;
     }
     if domains.is_some() {
@@ -1137,6 +1222,12 @@ pub async fn list_documents_sql(
         // Binds dans l'ordre d'apparition des clauses optionnelles.
         if let Some(meta) = &meta_filter {
             query = query.bind(meta);
+        }
+        if params.domain.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.domain.as_deref().unwrap_or_default());
+        }
+        if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.person_kind.as_deref().unwrap_or_default());
         }
         if let Some(list) = domains {
             query = query.bind(list);
@@ -1163,6 +1254,12 @@ pub async fn list_documents_sql(
                 .bind(&pattern);
             if let Some(meta) = &meta_filter {
                 count = count.bind(meta);
+            }
+            if params.domain.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.domain.as_deref().unwrap_or_default());
+            }
+            if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.person_kind.as_deref().unwrap_or_default());
             }
             if let Some(list) = domains {
                 count = count.bind(list);
@@ -1785,11 +1882,34 @@ async fn search_documents(
         clauses.push(format!("person_id = {}", meili_quote(value)));
     }
     if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
-        clauses.push(format!("person_kind = {}", meili_quote(value)));
+        // G1 (spec v2 §7) : le param API reste `person_kind`, mais le
+        // filtre Meili cible l'attribut indexé renommé `kind`.
+        clauses.push(format!("kind = {}", meili_quote(value)));
     }
+    // G2 : attributesToRetrieve — les hits n'embarquent JAMAIS
+    // text_content (jusqu'à 2 Mo/doc × 20 hits pour un front qui ne
+    // l'affiche pas) ; le texte reste en base (source de vérité) et sert
+    // au MATCHING Meili sans être rapatrié.
+    const SEARCH_ATTRIBUTES_TO_RETRIEVE: [&str; 14] = [
+        "id",
+        "titre",
+        "filename",
+        "person_id",
+        "person_name",
+        "kind",
+        "type_code",
+        "type_libelle",
+        "domain",
+        "status",
+        "date_debut",
+        "date_fin",
+        "retention_until",
+        "created_at",
+    ];
     let mut body = json!({
         "q": query.q.as_deref().unwrap_or_default(),
         "facets": SEARCH_FACETS,
+        "attributesToRetrieve": SEARCH_ATTRIBUTES_TO_RETRIEVE,
         "page": page,
         "hitsPerPage": page_size,
     });
@@ -1843,6 +1963,11 @@ async fn search_documents(
                 status: query.status.clone(),
                 q: query.q.clone(),
                 meta: None,
+                // G3 : le repli dégradé applique les MÊMES filtres que la
+                // liste v1 (domain intersecté à l'habilitation, kind de la
+                // fiche) — validation enum 422 incluse.
+                domain: query.domain.clone(),
+                person_kind: query.person_kind.clone(),
                 page,
                 page_size,
             };
@@ -1898,18 +2023,26 @@ async fn document_detail(
     let mut item = document_item_json(&row);
     // Aperçu tronqué à 10 000 caractères (`chars().take` — frontière de
     // caractère sûre, jamais de panic multioctet) ; le texte COMPLET reste
-    // en base (source de vérité, spec v2 §7).
+    // en base (source de vérité, spec v2 §7). Un échec DB de la lecture
+    // d'aperçu ne dégrade PAS la réponse 200 du détail — mais il est
+    // LOGGÉ (G7) : le `ok()` silencieux masquait une panne SQL réelle.
     let preview: Option<String> =
-        sqlx::query_as::<_, (Option<String>,)>(
+        match sqlx::query_as::<_, (Option<String>,)>(
             "SELECT text_content FROM documents WHERE id = $1",
         )
         .bind(&doc_id)
         .fetch_optional(&state.pool)
         .await
-        .ok()
-        .flatten()
-        .and_then(|(text,)| text)
-        .map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect());
+        {
+            Ok(Some((text,))) => {
+                text.map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect())
+            }
+            Ok(None) => None,
+            Err(err) => {
+                warn!("⚠️ Aperçu text_content ({doc_id}) illisible : {err}");
+                None
+            }
+        };
     item["text_content"] = json!(preview);
     Json(item).into_response()
 }
@@ -1979,10 +2112,14 @@ async fn document_versions(
     )
     .bind(&doc_id)
     .bind(VERSION_CHAIN_CAP)
-    .fetch_one(&state.pool)
+    .fetch_optional(&state.pool)
     .await;
     let root_id = match root {
-        Ok((id,)) => id,
+        // G11 : fetch_optional → 404 propre si la remontée ne renvoie
+        // rien (branche défensive — le document visé existe déjà, la
+        // chaîne devrait toujours le contenir).
+        Ok(Some((id,))) => id,
+        Ok(None) => return document_not_found(),
         Err(err) => return db_error("Remontée versions", err),
     };
 
@@ -2009,11 +2146,20 @@ async fn document_versions(
         query = query.bind(list);
     }
     match query.fetch_all(&state.pool).await {
-        Ok(rows) => Json(json!({
-            "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
-            "root_id": root_id,
-        }))
-        .into_response(),
+        Ok(rows) => {
+            // G11 : root_id VISIBLE-ONLY — l'id du root n'est renvoyé QUE
+            // s'il figure parmi les items visibles (filtrés domaine).
+            // Sinon `null` : un user habilité rh remontant depuis un
+            // maillon visible n'apprend JAMAIS l'uuid du root hors
+            // domaine (anti-fuite ; la chaîne reste exploitable par ses
+            // seuls maillons visibles).
+            let root_visible = rows.iter().any(|row| row.id == root_id);
+            Json(json!({
+                "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
+                "root_id": if root_visible { Value::from(root_id) } else { Value::Null },
+            }))
+            .into_response()
+        }
         Err(err) => db_error("Chaîne de versions", err),
     }
 }
@@ -2052,13 +2198,21 @@ async fn reindex_document(
     }
 
     // search_status='pending' + INSERT jobs(extract) — le worker
-    // ré-extraira puis enchaînera le sync Meilisearch.
+    // ré-extraira puis enchaînera le sync Meilisearch. Les deux écritures
+    // passent dans UNE transaction sqlx (G9) : plus de fenêtre
+    // « pending sans job » si l'INSERT échouait entre-temps (le document
+    // serait resté pending, jamais rattrapé par le worker — le backfill ne
+    // prend que les documents SANS job pending/running).
+    let mut tx = match state.pool.begin().await {
+        Ok(tx) => tx,
+        Err(err) => return db_error("Transaction réindexation", err),
+    };
     let updated = sqlx::query(
         "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await;
     match updated {
         Ok(result) if result.rows_affected() == 1 => {}
@@ -2071,10 +2225,13 @@ async fn reindex_document(
     )
     .bind(&job_id)
     .bind(&doc_id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     {
         return db_error("Enqueue réindexation", err);
+    }
+    if let Err(err) = tx.commit().await {
+        return db_error("Validation réindexation", err);
     }
     Json(json!({ "message": "Réindexation planifiée" })).into_response()
 }
@@ -2124,14 +2281,22 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
     }
 
     let mut reindexed: i64 = 0;
-    let mut offset: i64 = 0;
+    // Keyset pagination (G10) : curseur (created_at, id) du dernier maillon
+    // du lot précédent — ordre ASC stable sous inserts concurrents (un
+    // OFFSET sauterait ou dupliquerait des lots quand de nouvelles lignes
+    // arrivent devant la fenêtre). Le tiebreaker `id` rend l'ordre total
+    // même à created_at égal (bulk seed).
+    let mut last_created: Option<chrono::DateTime<Utc>> = None;
+    let mut last_id = String::new();
     loop {
         let rows = match sqlx::query_as::<_, DocumentRow>(&format!(
             "{SELECT_DOCUMENT} WHERE d.deleted_at IS NULL \
-             ORDER BY d.created_at DESC, d.id DESC LIMIT $1 OFFSET $2"
+             AND ($1::timestamptz IS NULL OR (d.created_at, d.id) > ($1, $2)) \
+             ORDER BY d.created_at ASC, d.id ASC LIMIT $3"
         ))
+        .bind(last_created)
+        .bind(&last_id)
         .bind(REINDEX_BATCH)
-        .bind(offset)
         .fetch_all(&state.pool)
         .await
         {
@@ -2174,7 +2339,12 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
             );
         }
         reindexed += docs.len() as i64;
-        offset += REINDEX_BATCH;
+        // Curseur keyset : dernier maillon du lot VIENT d'être traité — le
+        // lot suivant reprend STRICTEMENT après lui (G10).
+        if let Some(row) = rows.last() {
+            last_created = Some(row.created_at);
+            last_id = row.id.clone();
+        }
         if (rows.len() as i64) < REINDEX_BATCH {
             break;
         }

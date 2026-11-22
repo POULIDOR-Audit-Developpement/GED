@@ -813,3 +813,75 @@ async fn ft_shares_domain_scoped() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// G18 — list ft_shares : les partages d'un document soft-deleté sortent de
+// l'historique (cohérence avec le refresh 404)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ft_shares_list_hides_deleted_documents() {
+    let Some(ctx) = mount().await else { return };
+    mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
+    mock_ft_push(&ctx, FLUX_ID_2, json!({"id": "t-999"})).await;
+
+    let person_id = create_person(&ctx, "Gone").await;
+    let doc_alive = upload_document(&ctx, &person_id, "contrat-vivant.pdf").await;
+    let doc_gone = upload_document(&ctx, &person_id, "contrat-supprime.pdf").await;
+    let (status, _) = share_ft(&ctx, &doc_alive, Some(&ctx.manager), FLUX_ID).await;
+    assert_eq!(status, 201);
+    let (status, _) = share_ft(&ctx, &doc_gone, Some(&ctx.manager), FLUX_ID_2).await;
+    assert_eq!(status, 201);
+
+    // Soft delete du second : sa ligne ft_shares reste en base (traçabilité)
+    // mais doit SORTIR de la liste (le document n'est plus visible, le
+    // refresh répond déjà 404 — la liste suivait).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "DELETE",
+            &format!("/api/documents/{doc_gone}"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Refresh du partage du doc supprimé → 404 (cohérence existante).
+    let share_gone: (String,) =
+        sqlx::query_as("SELECT id FROM ft_shares WHERE document_id = $1")
+            .bind(&doc_gone)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("ligne ft_shares du doc supprimé");
+    let (status, _) = refresh_ft(&ctx, &share_gone.0, Some(&ctx.manager)).await;
+    assert_eq!(status, 404, "refresh d'un doc supprimé : 404");
+
+    // Liste SANS filtre : SEUL le partage du doc vivant reste.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/ft-shares", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body.as_array().expect("tableau ft_shares");
+    assert_eq!(items.len(), 1, "le partage du doc supprimé est masqué : {body}");
+    assert_eq!(items[0]["document_id"], doc_alive, "{body}");
+
+    // Filtre document_id sur le doc supprimé → liste vide.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/ft-shares?document_id={doc_gone}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body.as_array().expect("tableau").len(), 0, "{body}");
+
+    ctx.teardown().await;
+}

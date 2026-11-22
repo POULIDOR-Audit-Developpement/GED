@@ -36,7 +36,7 @@ use common::{
 use ged_am::extraction::{extract_text, ExtractOutcome};
 use ged_am::worker::{claim_job, enqueue_pending_backfill, run_once, sweep_retention};
 use hub_client::state::AppState;
-use serde_json::Value;
+use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -364,6 +364,16 @@ async fn sweep_purges_expired() {
         .expect("backdate retention");
     let _job = insert_job(&ctx, &doc, "extract", 0).await;
 
+    // G5 : le retrait de l'index Meili de la purge est PINÉ (route DELETE
+    // montée — sinon wiremock répond 404 et l'échec, best-effort, passe
+    // inaperçu sous les logs).
+    let index_route = format!("/indexes/documents/documents/{doc}");
+    Mock::given(method("DELETE"))
+        .and(path(&index_route))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 7})))
+        .mount(&ctx.server)
+        .await;
+
     let today = chrono::Utc::now().date_naive();
     let purged = sweep_retention(&ctx.state, today).await;
     assert_eq!(purged, 1, "exactement un document purgé");
@@ -378,6 +388,11 @@ async fn sweep_purges_expired() {
         scalar_count(&ctx, "SELECT count(*) FROM jobs").await,
         0,
         "job lié supprimé par CASCADE"
+    );
+    assert_eq!(
+        common::received_count(&ctx.server, "DELETE", &index_route).await,
+        1,
+        "retrait de l'index Meili reçu par la purge (G5)"
     );
 
     // purge_log : traçabilité RGPD avec les colonnes exactes (la ligne
@@ -457,6 +472,65 @@ async fn sweep_keeps_not_expired() {
         ctx.uploads.path().join("kept/today.pdf").exists()
             && ctx.uploads.path().join("kept/future.pdf").exists(),
         "fichiers conservés"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// G4 — purge des jobs 'done' > 7 jours dans le sweep (hygiène de la file)
+// ---------------------------------------------------------------------------
+
+/// Le sweep rétention purge AUSSI les jobs 'done' de plus de 7 jours
+/// (`updated_at < NOW() - interval '7 days'`) — la table jobs grossissait
+/// sans borne (un extract+sync par dépôt, jamais retirés). Piné : job done
+/// backdaté 8 jours → supprimé ; job done récent → conservé ; les jobs NON
+/// done (pending/running/error) ne sont JAMAIS touchés, même vieux.
+#[tokio::test]
+async fn sweep_purges_done_jobs_older_than_7_days() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "jobs-hygiene/doc.pdf").await;
+    let old_done = insert_job(&ctx, &doc, "extract", 0).await;
+    let recent_done = insert_job(&ctx, &doc, "sync", 0).await;
+    let old_pending = insert_job(&ctx, &doc, "extract", 0).await;
+    sqlx::query("UPDATE jobs SET state = 'done', updated_at = NOW() - interval '8 days' WHERE id = $1")
+        .bind(&old_done)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("job done ancien");
+    sqlx::query("UPDATE jobs SET state = 'done', updated_at = NOW() WHERE id = $1")
+        .bind(&recent_done)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("job done récent");
+    // pending backdaté 8 jours : NE DOIT PAS être purgé (seul 'done' l'est).
+    sqlx::query("UPDATE jobs SET updated_at = NOW() - interval '8 days' WHERE id = $1")
+        .bind(&old_pending)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("job pending ancien");
+
+    // Aucun document échu : la purge ne porte QUE sur la file jobs.
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(sweep_retention(&ctx.state, today).await, 0, "aucun doc purgé");
+
+    let remaining: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, state FROM jobs ORDER BY created_at")
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("lecture jobs");
+    let ids: Vec<&str> = remaining.iter().map(|(id, _)| id.as_str()).collect();
+    assert!(
+        !ids.contains(&old_done.as_str()),
+        "job done > 7 jours purgé : {ids:?}"
+    );
+    assert!(
+        ids.contains(&recent_done.as_str()),
+        "job done récent conservé : {ids:?}"
+    );
+    assert!(
+        ids.contains(&old_pending.as_str()),
+        "job pending jamais purgé, même vieux : {ids:?}"
     );
 
     ctx.teardown().await;

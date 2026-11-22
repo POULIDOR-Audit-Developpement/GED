@@ -180,11 +180,13 @@ async fn search_injects_domain_filter() {
         .mount(&ctx.server)
         .await;
 
+    // `person_kind=salarie` ajouté : pin du mapping G1 (param API
+    // `person_kind` → filtre Meili sur l'attribut indexé `kind`).
     let (status, body) = serve(
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents/search?q=contrat&type_code=contrat&page=1&page_size=20",
+            "/api/documents/search?q=contrat&type_code=contrat&person_kind=salarie&page=1&page_size=20",
             Some(&ctx.user),
             None,
         ),
@@ -223,6 +225,44 @@ async fn search_injects_domain_filter() {
     assert!(
         filter.contains("type_code = \"contrat\""),
         "filtre user transmis : {filter}"
+    );
+    // G1 (spec v2 §7) : le PARAM API reste `person_kind`, mais l'attribut
+    // indexé est désormais `kind` — le filtre Meili cible l'attribut indexé.
+    assert!(
+        filter.contains("kind = \"salarie\""),
+        "filtre person_kind → attribut indexé kind : {filter}"
+    );
+    assert!(
+        !filter.contains("person_kind ="),
+        "l'attribut person_kind n'existe plus dans l'index : {filter}"
+    );
+    // G2 : attributesToRetrieve — la recherche ne rapporcche JAMAIS
+    // text_content (jusqu'à 2 Mo/doc × 20 hits inutiles côté front).
+    let retrieved = sent["attributesToRetrieve"].as_array().expect("attributesToRetrieve");
+    let names: Vec<&str> = retrieved.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "id",
+            "titre",
+            "filename",
+            "person_id",
+            "person_name",
+            "kind",
+            "type_code",
+            "type_libelle",
+            "domain",
+            "status",
+            "date_debut",
+            "date_fin",
+            "retention_until",
+            "created_at",
+        ],
+        "shape attributesToRetrieve exacte : {names:?}"
+    );
+    assert!(
+        !names.contains(&"text_content"),
+        "text_content JAMAIS rappatrié par /search : {names:?}"
     );
     assert_eq!(
         sent["facets"],
@@ -298,6 +338,123 @@ async fn search_degraded_fallback() {
     ctx.teardown().await;
 }
 
+/// G3 (spec §10) : les filtres `domain=` et `person_kind=` du /search sont
+/// appliqués AUSSI par le repli SQL dégradé (`ListParams` partagés) —
+/// intersection avec l'habilitation (un user rh demandant domain=medicosocial
+/// → vide), person_kind filtre la fiche liée.
+#[tokio::test]
+async fn search_degraded_fallback_applies_domain_and_person_kind() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    // Seed SQL : un type rh, un type médico ; un document rh sur fiche
+    // salarié, un document both sur fiche client, un document médico.
+    let (salarie_id, client_id): (String, String) = {
+        let mut out = Vec::new();
+        for kind in ["salarie", "client"] {
+            let id = uuid::Uuid::new_v4().to_string();
+            sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ($1, $2, 'Doe', 'J')")
+                .bind(&id)
+                .bind(kind)
+                .execute(&ctx.state.pool)
+                .await
+                .expect("INSERT person");
+            out.push(id);
+        }
+        (out[0].clone(), out[1].clone())
+    };
+    let med_type = {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain) \
+             VALUES ($1, 'med-fallback', 'Médico', 'both', 70, 'medicosocial')",
+        )
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("INSERT type");
+        id
+    };
+    let doc_rh = insert_document(&ctx, SEED_CONTRAT, Some("texte contrat")).await;
+    sqlx::query("UPDATE documents SET person_id = $2 WHERE id = $1")
+        .bind(&doc_rh)
+        .bind(&salarie_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("personne salarié");
+    let doc_med = insert_document(&ctx, &med_type, Some("texte médical")).await;
+
+    // Meili EN PANNE (500) → repli SQL dégradé sur toutes les requêtes.
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&ctx.server)
+        .await;
+
+    // domain=both (type contrat) en user rh → le contrat salarié seul
+    // (l'intersect habilitation laisse passer both + rh).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?domain=both",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["degraded"], true, "{body}");
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], doc_rh, "{body}");
+
+    // person_kind=salarie → filtre la fiche liée (le contrat salarié seul).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?person_kind=salarie",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], doc_rh, "{body}");
+
+    // domain=medicosocial en user rh → vide (habilitation intersectée).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?domain=medicosocial",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 0, "habilitation intersectée : {body}");
+
+    // domain=medicosocial en admin (bypass) → le document médico seul.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?domain=medicosocial",
+            Some(&ctx.admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], doc_med, "{body}");
+
+    let _ = client_id;
+    ctx.teardown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Sync worker — extract → INSERT jobs(sync) → push Meili
 // ---------------------------------------------------------------------------
@@ -353,7 +510,9 @@ async fn sync_pushes_meili_doc() {
     // (`facets?.domain`) — « type_domain » n'existe plus dans l'index.
     assert_eq!(pushed["domain"], "both", "{pushed}");
     assert_eq!(pushed["status"], "actif", "{pushed}");
-    assert_eq!(pushed["person_kind"], Value::Null, "{pushed}");
+    // G1 : l'attribut indexé de la fiche est « kind » (param API inchangé
+    // `person_kind`) — document général → null.
+    assert_eq!(pushed["kind"], Value::Null, "{pushed}");
     assert_eq!(pushed["person_name"], "", "{pushed}");
     assert!(
         pushed["text_content"]
@@ -694,7 +853,13 @@ fn pushed_doc_exposes_all_filterable_attributes() {
     assert_eq!(doc["type_code"], "contrat", "{doc}");
     assert_eq!(doc["status"], "actif", "{doc}");
     assert_eq!(doc["person_id"], "p1", "{doc}");
-    assert_eq!(doc["person_kind"], "client", "{doc}");
+    // G1 (spec v2 §7) : l'attribut indexé est « kind » (la valeur vient de
+    // `row.person_kind` — champ struct inchangé, seul le NOM indexé change).
+    assert_eq!(doc["kind"], "client", "{doc}");
+    assert!(
+        doc.get("person_kind").is_none(),
+        "l'attribut indexé person_kind n'existe plus : {doc}"
+    );
 }
 
 // ---------------------------------------------------------------------------

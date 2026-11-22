@@ -31,9 +31,16 @@ Comportement :
   un fichier introuvable sur le volume est ignoré (jamais recréé) ;
 - l'UPDATE suit le renommage (jamais l'inverse) et ne touche pas
   `updated_at` (chemin technique, l'historique du document est préservé) ;
+  un UPDATE sans effet (soft-delete concurrent) est signalé en warning ;
 - les chemins suspects (absolus, "..", composants non alnum/dash) sont
   ignorés avec un avertissement — même politique de confinement que le
-  backend (`is_safe_component`).
+  backend (`is_safe_component`) ;
+- les lignes psql mal formées (≠ 6 champs) sont comptées et signalées
+  (⚠️), jamais ignorées silencieusement ;
+- CODE DE SORTIE : 0 sans avertissement ; 1 si au moins un ⚠️ a été émis
+  (ligne mal formée, chemin suspect, fichier introuvable, UPDATE sans
+  effet…) — détectable par un wrapper ; 2 en erreur d'environnement
+  (volume ou base indisponible).
 
 Usage :
     python3 scripts/backfill_paths.py                 # dry-run
@@ -115,9 +122,15 @@ def safe_extension(filename: str) -> str:
     return filtered
 
 
-def fetch_documents(env: dict[str, str]) -> list[dict[str, str]]:
-    """Documents actifs : id, stored_path, kind, type_code, person, YYYY-MM."""
+def fetch_documents(env: dict[str, str]) -> tuple[list[dict[str, str]], int]:
+    """Documents actifs : id, stored_path, kind, type_code, person, YYYY-MM.
+
+    Retourne (lignes, nb_mal_formées) : une ligne psql ≠ 6 champs est
+    signalée (⚠️ + compteur) au lieu d'être ignorée silencieusement —
+    le total alimente le code de sortie (1 si avertissements).
+    """
     rows: list[dict[str, str]] = []
+    malformed = 0
     output = psql(
         env,
         "SELECT d.id, d.stored_path, COALESCE(p.kind, 'general'), t.code, "
@@ -132,6 +145,11 @@ def fetch_documents(env: dict[str, str]) -> list[dict[str, str]]:
     for line in output.splitlines():
         fields = line.split("\t")
         if len(fields) != 6:
+            malformed += 1
+            log(
+                f"⚠️  ligne psql mal formée ({len(fields)} champ(s) au lieu de 6), "
+                f"ignorée : {line!r}"
+            )
             continue
         doc_id, stored_path, kind, type_code, person, year_month = fields
         rows.append(
@@ -144,7 +162,7 @@ def fetch_documents(env: dict[str, str]) -> list[dict[str, str]]:
                 "year_month": year_month,
             }
         )
-    return rows
+    return rows, malformed
 
 
 def expected_path(row: dict[str, str], filename: str) -> str | None:
@@ -180,13 +198,27 @@ def is_stored_path_safe(stored_path: str) -> bool:
     return bool(re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", filename))
 
 
-def run_update(env: dict[str, str], doc_id: str, new_path: str) -> None:
-    psql(
+def run_update(env: dict[str, str], doc_id: str, new_path: str) -> bool:
+    """UPDATE `stored_path` (après le rename) — True si une ligne modifiée.
+
+    0 ligne modifiée = soft-delete concurrent (le document a été supprimé
+    entre l'inventaire et l'UPDATE) : signalé en ⚠️ par l'appelant, ce
+    n'est PAS une erreur — le fichier renommé d'un document supprimé est
+    sans conséquence (stored_path d'un soft-deleted n'est plus lu).
+    """
+    result = psql(
         env,
         "UPDATE documents SET stored_path = "
         f"'{sql_quote(new_path)}' WHERE id = '{sql_quote(doc_id)}' "
         "AND deleted_at IS NULL;",
-    )
+    ).strip()
+    if result != "UPDATE 1":
+        log(
+            f"⚠️  UPDATE sans effet ({result or 'sortie vide'}) : document "
+            f"soft-deleted entre-temps (suppression concurrente) — {doc_id}"
+        )
+        return False
+    return True
 
 
 def confirm(label: str, allow_all: bool) -> str:
@@ -201,7 +233,14 @@ def confirm(label: str, allow_all: bool) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Backfill OPTIONNEL du nommage v2 (dry-run par défaut)."
+        description="Backfill OPTIONNEL du nommage v2 (dry-run par défaut).",
+        epilog=(
+            "Code de sortie : 0 = aucun avertissement ; 1 = au moins un "
+            "avertissement (⚠️ ligne psql mal formée, chemin suspect, fichier "
+            "introuvable, UPDATE sans effet — soft-delete concurrent…) — "
+            "détectable par un wrapper ; 2 = erreur d'environnement (volume "
+            "ou base indisponible). Dry-run : n'écrit jamais."
+        ),
     )
     parser.add_argument(
         "--storage-dir",
@@ -228,7 +267,7 @@ def main() -> int:
         return 2
 
     try:
-        documents = fetch_documents(env)
+        documents, malformed_rows = fetch_documents(env)
     except RuntimeError as err:
         log(f"❌ {err}")
         log("   (la base doit être démarrée : docker compose up -d postgres)")
@@ -245,7 +284,7 @@ def main() -> int:
     # os.rename remplacerait silencieusement la cible → destruction).
     actions: list[tuple[dict[str, str], str, bool]] = []
     already_v2 = 0
-    warnings = 0
+    warnings = malformed_rows
     collisions = 0
 
     for row in documents:
@@ -290,7 +329,7 @@ def main() -> int:
 
     if not actions:
         log("\nRien à faire — toutes les dates de stockage sont déjà conformes v2.")
-        return 0
+        return 1 if warnings else 0
 
     done = 0
     refused = 0
@@ -339,7 +378,9 @@ def main() -> int:
             warnings += 1
             continue
         try:
-            run_update(env, row["id"], new)
+            if not run_update(env, row["id"], new):
+                warnings += 1
+                continue
         except RuntimeError as err:
             log(f"  ❌ UPDATE échoué ({err}) — fichier renommé, base à corriger manuellement")
             warnings += 1
@@ -358,7 +399,9 @@ def main() -> int:
         log("    renommages exécutés : 0 (dry-run — relancer avec --apply)")
     if warnings:
         log(f"    avertissements      : {warnings}")
-    return 0
+    # Wrapper-détectable : 1 dès qu'un ⚠️ a été émis (dry-run comme apply),
+    # 0 seulement si tout s'est déroulé sans avertissement.
+    return 1 if warnings else 0
 
 
 if __name__ == "__main__":
