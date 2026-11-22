@@ -38,6 +38,11 @@ use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::MockServer;
 
+/// id du type seedé `contrat` (both, rétention 5) — migration 001/002.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `justificatif` (both, rétention 3) — migration 001/002.
+const SEED_JUSTIFICATIF: &str = "86b2eb77-ae0e-49c8-a7c0-072f9dfce58c";
+
 /// Contexte de test : router + state + tokens + tempdir uploads + DB.
 struct Ctx {
     router: axum::Router,
@@ -407,6 +412,46 @@ async fn manual_prolongation_preserved_when_dates_unchanged() {
     assert_eq!(
         body["retention_until"], "2031-06-30",
         "date_fin changée → recalcul type : {body}"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// PUT type_id changé — la source retention_years du document change → recalcul
+// (ruling contrôleur : dates changées OU type_id changé)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn put_type_change_recomputes_retention() {
+    let Some(ctx) = mount().await else { return };
+
+    // Doc justificatif (3 ans, both) avec date_fin fixe → 2025-06-01 + 3 ans.
+    let (status, body) = upload_doc(&ctx, SEED_JUSTIFICATIF, Some("2025-06-01")).await;
+    assert_eq!(status, 201, "{body}");
+    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        body.as_array().unwrap()[0]["retention_until"], "2028-06-01",
+        "prérequis : 3 ans (justificatif) : {body}"
+    );
+
+    // PUT type_id → contrat (5 ans), AUCUNE date changée : la source
+    // retention_years du document change → recalcul sur la MÊME base.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_CONTRAT})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type_code"], "contrat", "{body}");
+    assert_eq!(
+        body["retention_until"], "2030-06-01",
+        "changement de type → recalcul 3→5 ans à base date_fin inchangée : {body}"
     );
 
     ctx.teardown().await;

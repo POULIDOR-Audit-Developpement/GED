@@ -69,9 +69,11 @@ use crate::storage;
 /// `retention_until = (COALESCE(date_fin, date_debut, created_at::date) +
 /// make_interval(years => t.retention_years))::date`.
 ///
-/// La « date du document » du plan est portée par la colonne `date_debut`
-/// du schéma v1 (la migration 002 appliquée ne définit pas de colonne
-/// `document_date`). `retention_years NULL` → `make_interval(years =>
+/// Ordre des bases explicite : **`date_fin` → `date_debut` → `created_at`**
+/// (clôture du document, sinon date du document, sinon création). La « date
+/// du document » du plan est portée par la colonne `date_debut` du schéma
+/// v1 (la migration 002 appliquée ne définit pas de colonne
+/// `document_date` — résolution validée par le contrôleur). `retention_years NULL` → `make_interval(years =>
 /// NULL)` propage NULL : un type sans durée n'est JAMAIS purgé
 /// automatiquement (aucun filtre supplémentaire nécessaire).
 const RETENTION_FORMULA: &str = "(COALESCE(d.date_fin, d.date_debut, d.created_at::date) + \
@@ -1341,10 +1343,16 @@ async fn update_document(
         return db_error("Mise à jour document", err);
     }
 
-    // Hook rétention (Task 5, décision contrôleur) : recalcule SEULEMENT si
-    // une date effective change (protection de la prolongation manuelle —
-    // un PUT titre/notes/metadata n'écrase PAS `retention_until`).
-    if date_debut != row.date_debut || date_fin != row.date_fin {
+    // Hook rétention (Task 5, ruling contrôleur étendu) : recalcule si une
+    // date effective change OU si le type change (la source
+    // `retention_years` du document est alors différente — sans recalcul la
+    // valeur resterait STALE sur l'ancienne durée). Un PUT titre/notes/
+    // metadata/status/retention_until seul n'écrase JAMAIS la prolongation
+    // manuelle.
+    if date_debut != row.date_debut
+        || date_fin != row.date_fin
+        || new_type_id != row.type_id
+    {
         if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
             error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
         }
