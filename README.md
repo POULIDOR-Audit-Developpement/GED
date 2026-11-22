@@ -16,6 +16,60 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
 - **Échéances** de contrats (J-30, regroupement en retard / semaine / mois)
 - **Partage externe** via FileTransfert (dispatch M2M, traçabilité `ft_shares`)
 
+## Fonctionnalités (v2 — recherche, cloisonnement, cycle de vie)
+
+- **Cloisonnement RH / médico-social** : chaque type de document porte un domaine
+  (`rh` | `medicosocial` | `both`), les habilitations par utilisateur sont gérées en
+  base (`user_domains`, routes `/api/admin/domains` réservées admin). Le
+  cloisonnement est **fail-closed** (aucune habilitation = ne voit rien) et appliqué
+  à **toutes** les routes documents / échéances / partages / recherche — listes 200
+  vides (jamais 500), documents hors domaine → 403.
+- **Recherche plein-texte à facettes** : conteneur **Meilisearch** sur le réseau
+  interne du compose (**aucun port public**), index `documents` avec facettes
+  `type_code` / `domain` / `status` et contenu extrait. `MEILI_MASTER_KEY` est
+  **requise** au démarrage du compose — la générer une fois :
+
+  ```bash
+  openssl rand -hex 32   # → MEILI_MASTER_KEY dans .env
+  ```
+
+  PostgreSQL reste la source de vérité du texte (`text_content`), la clé ne sort
+  jamais côté front. **Meili est optionnel à l'exécution** : en cas de panne/timeout,
+  `/api/documents/search` répond en **repli SQL dégradé** (`"degraded": true`,
+  facettes vides) — l'app démarre et cherche même sans index.
+- **Worker embarqué** (dans le conteneur api, `GED_WORKER_ENABLED=1` par défaut) :
+  extraction texte des PDF (`poppler-utils`) et **OCR français des scans**
+  (`tesseract-ocr-fra`, packages embarqués dans l'image), puis push Meilisearch ;
+  file de jobs en base (`jobs`, 3 tentatives max, un PDF corrompu finit
+  `search_status='failed'` sans jamais crasher le worker) ; **purge RGPD** :
+  sweep toutes les 24 h des documents au-delà de `retention_until` (fichier +
+  ligne, traçabilité `purge_log`).
+- **Cycle de vie enrichi** : statuts à 4 états (`brouillon`,
+  `en_attente_signature`, `actif`, `archive`), metadata JSONB validée (profondeur
+  ≤ 3, clés ≤ 64 car., ≤ `GED_METADATA_MAX_BYTES`) filtrable (`?meta=<JSON>`),
+  **dédoublonnage SHA-256** (batch refusé 409 avec `existing_document_id`),
+  **versioning chaîné** (`parent_document_id`, garde anti-cycle), rétention
+  calculée automatiquement et prolongeable (PUT `retention_until` future stricte),
+  route détail avec aperçu `text_content` (10 000 caractères), chaîne de versions,
+  réindexation unitaire (manager) et rebuild global (admin).
+- **Nommage UUID pur du stockage** : `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{uuid}.{ext}`
+  (partition année/mois du dépôt, le nom original n'entre plus dans le chemin).
+
+### Backfill optionnel du nommage v2
+
+Les documents déposés avant la v2 gardent leur ancien chemin (`{doc_id}_{filename}`)
+et **restent pleinement fonctionnels** — `stored_path` en base est la source de
+vérité, aucune migration de fichiers n'est requise. Pour homogénéiser volontairement
+l'arborescence :
+
+```bash
+python3 scripts/backfill_paths.py            # DRY-RUN : affiche les renommages + UPDATE, n'écrit rien
+python3 scripts/backfill_paths.py --apply    # exécution, confirmation ligne par ligne
+```
+
+Le script lit `GED_STORAGE_DIR` (ou `--storage-dir`), interroge la base via
+`docker compose exec postgres psql` et renomme **jamais de suppression**.
+
 ## Stockage externe (obligatoire)
 
 Les fichiers sont stockés sur un **volume hôte en bind mount** — `docker-compose.yml`
@@ -30,8 +84,11 @@ GED_STORAGE_DIR=/mnt/data2/ged/uploads
 ```
 
 Sans `GED_STORAGE_DIR` défini, le compose **refuse de démarrer** (fail-fast `:?`).
-Arborescence interne (toujours générée serveur, confinement anti-traversée) :
-`{kind}/{person_id}/{type_code}/{doc_id}_{filename}`, `kind` ∈ client | salarie | general.
+Arborescence interne (toujours générée serveur, confinement anti-traversée) —
+nommage UUID pur v2 : `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}`,
+`kind` ∈ client | salarie | general (document général → `person_id="none"`).
+Les anciens chemins v1 (`{doc_id}_{filename}`) restent valides ; le script
+optionnel `scripts/backfill_paths.py` permet de les homogénéiser (dry-run par défaut).
 
 ## Partage externe (FileTransfert)
 
@@ -50,6 +107,17 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 | `GED_STORAGE_DIR` | — (requis) | chemin hôte du bind mount de stockage |
 | `GED_MAX_FILE_SIZE_BYTES` | 52428800 | taille max par fichier (422 au-delà) |
 | `GED_MAX_FILES_PER_UPLOAD` | 10 | nb max de fichiers par dépôt |
+| `MEILI_MASTER_KEY` | — (requis compose) | clé maître Meilisearch (`openssl rand -hex 32`) |
+| `MEILI_URL` | `http://meilisearch:7700` | URL interne du service (aucun port public) |
+| `MEILI_INDEX` | `documents` | nom de l'index de recherche |
+| `MEILI_TIMEOUT_MS` | 2000 | timeout des appels Meili → repli SQL `degraded` |
+| `GED_WORKER_ENABLED` | `1` | worker embarqué (extraction + purge) ; `0` = désactivé |
+| `GED_WORKER_POLL_MS` | 2000 | intervalle de polling de la file de jobs |
+| `GED_OCR_LANG` | `fra` | langue tesseract pour l'OCR des scans |
+| `GED_OCR_DPI` | 300 | résolution pdftoppm avant OCR |
+| `GED_TEXT_MAX_BYTES` | 2000000 | taille max du texte stocké/indexé (tronqué) |
+| `GED_METADATA_MAX_BYTES` | 8192 | taille max de la metadata JSONB (422 au-delà) |
+| `GED_RETENTION_WARNING_DAYS` | 30 | fenêtre d'alerte UI avant `retention_until` |
 
 ## Démarrage
 
