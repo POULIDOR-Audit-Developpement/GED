@@ -24,9 +24,11 @@ Comportement :
   correspondant, n'écrit RIEN (ni fichiers, ni base) ;
 - `--apply` pour exécuter, avec confirmation LIGNE PAR LIGNE
   (`--yes` pour tout accepter d'un coup) ;
-- jamais de suppression : uniquement des renommages (`os.rename`), la cible
-  est refusée si elle existe déjà (collision), et un fichier introuvable sur
-  le volume est ignoré (jamais recréé) ;
+- jamais de suppression : uniquement des renommages (`os.rename`) ; une cible
+  qui existe DÉJÀ sur le volume (collision) est REFUSÉE sans aucun
+  renommage — vérifiée à l'inventaire puis re-vérifiée juste avant chaque
+  rename (POSIX `os.rename` remplacerait sinon silencieusement la cible) ;
+  un fichier introuvable sur le volume est ignoré (jamais recréé) ;
 - l'UPDATE suit le renommage (jamais l'inverse) et ne touche pas
   `updated_at` (chemin technique, l'historique du document est préservé) ;
 - les chemins suspects (absolus, "..", composants non alnum/dash) sont
@@ -238,9 +240,13 @@ def main() -> int:
     log(f"    documents  : {len(documents)}")
 
     claimed: set[str] = set()
-    actions: list[tuple[dict[str, str], str]] = []
+    # (row, cible, collision disque) — collision = un fichier existe DÉJÀ au
+    # chemin cible : la ligne est affichée mais le rename sera REFUSÉ (POSIX
+    # os.rename remplacerait silencieusement la cible → destruction).
+    actions: list[tuple[dict[str, str], str, bool]] = []
     already_v2 = 0
     warnings = 0
+    collisions = 0
 
     for row in documents:
         old = row["stored_path"]
@@ -265,11 +271,20 @@ def main() -> int:
             log(f"⚠️  {row['id']} : fichier introuvable sur le volume ({old}), ignoré")
             warnings += 1
             continue
+        # Garde de collision SUR DISQUE (inventaire) : un fichier existe déjà
+        # au chemin cible → le rename serait destructeur sur POSIX. La ligne
+        # reste listée (affichée avec le marqueur ⚠️ en dry-run comme en
+        # apply) mais le renommage sera refusé avant exécution (2e garde).
+        disk_collision = (storage_dir / new).exists()
+        if disk_collision:
+            collisions += 1
         claimed.add(new)
-        actions.append((row, new))
+        actions.append((row, new, disk_collision))
 
     log(f"    déjà conforme v2 : {already_v2}")
     log(f"    à renommer       : {len(actions)}")
+    if collisions:
+        log(f"    collisions cible : {collisions} (renommages refusés)")
     if warnings:
         log(f"    avertissements   : {warnings}")
 
@@ -278,8 +293,9 @@ def main() -> int:
         return 0
 
     done = 0
+    refused = 0
     quit_requested = False
-    for index, (row, new) in enumerate(actions, start=1):
+    for index, (row, new, disk_collision) in enumerate(actions, start=1):
         old = row["stored_path"]
         update_sql = (
             f"UPDATE documents SET stored_path = '{sql_quote(new)}' "
@@ -289,6 +305,8 @@ def main() -> int:
         log(f"  ancien  : {old}")
         log(f"  nouveau : {new}")
         log(f"  UPDATE  : {update_sql}")
+        if disk_collision:
+            log("  ⚠️  COLLISION : la cible existe déjà sur le volume — renommage refusé (aucune destruction)")
 
         if not args.apply:
             continue
@@ -303,8 +321,17 @@ def main() -> int:
             if answer == "a":
                 args.yes = True
 
-        # 1. renommage (jamais de suppression ; cible déjà vérifiée libre),
-        # 2. SEULEMENT ENSUITE l'UPDATE (stored_path reste la source de vérité).
+        # Garde de collision SUR DISQUE (re-vérification au moment du
+        # rename) : le fichier cible peut être apparu depuis l'inventaire
+        # (TOCTOU — l'apply peut attendre une confirmation) ou avoir été
+        # créé par un renommage précédent de cette même exécution. POSIX
+        # os.rename remplacerait silencieusement cette cible.
+        if (storage_dir / new).exists():
+            log("  ❌ renommage refusé : la cible existe déjà (aucune destruction) — UPDATE non exécuté")
+            refused += 1
+            continue
+        # 1. renommage, 2. SEULEMENT ENSUITE l'UPDATE (stored_path reste la
+        # source de vérité).
         try:
             os.rename(storage_dir / old, storage_dir / new)
         except OSError as err:
@@ -323,6 +350,8 @@ def main() -> int:
     log("\n=== Résumé ===")
     if args.apply:
         log(f"    renommages exécutés : {done}")
+        if refused:
+            log(f"    renommages refusés  : {refused} (collision — cible intacte)")
         if quit_requested:
             log("    arrêt demandé — relancer le script pour traiter le reste.")
     else:
