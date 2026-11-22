@@ -88,44 +88,39 @@ async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Optio
 /// job, aucun worker ne les extrait jamais (badge « Indexation… »
 /// perpétuel, remède manuel = POST /reindex document par document).
 /// Enqueue UN job `extract` pour chaque document pending SANS job extract
-/// pending/running (NOT EXISTS — idempotent : un redémarrage ne duplique
-/// pas ; l'index partiel `idx_documents_search_status` sert) ;
-/// soft-deletés exclus. Retourne le nombre de jobs créés (tests/logs).
+/// pending/running (NOT EXISTS dans le SELECT — idempotent : un
+/// redémarrage ne duplique pas ; l'index partiel
+/// `idx_documents_search_status` sert) ; soft-deletés exclus.
+/// UNE requête `INSERT … SELECT` (G6) : atomique au niveau statement —
+/// plus de fenêtre read-then-INSERT où deux instances démarrant ensemble
+/// lisaient les mêmes pending avant que l'autre n'insère (doublon possible
+/// à l'ancienne forme). `gen_random_uuid()::text` (pgcrypto natif PG13+,
+/// compose postgres:15 ✓) produit le même format VARCHAR(36) que
+/// `uuid::Uuid::new_v4` côté app. Retourne le nombre de jobs créés
+/// (tests/logs).
 pub async fn enqueue_pending_backfill(pool: &sqlx::PgPool) -> usize {
-    let pending: Vec<(String,)> = match sqlx::query_as(
-        "SELECT d.id FROM documents d \
+    let result = sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) \
+         SELECT gen_random_uuid()::text, d.id, 'extract' FROM documents d \
          WHERE d.search_status = 'pending' AND d.deleted_at IS NULL \
          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.document_id = d.id \
              AND j.job_type = 'extract' AND j.state IN ('pending', 'running'))",
     )
-    .fetch_all(pool)
-    .await
-    {
-        Ok(rows) => rows,
+    .execute(pool)
+    .await;
+    match result {
+        Ok(result) => {
+            let created = result.rows_affected() as usize;
+            if created > 0 {
+                info!("📥 Backfill extraction : {created} document(s) hérité(s) en file");
+            }
+            created
+        }
         Err(err) => {
-            error!("❌ Backfill extraction (lecture pending) : {err}");
-            return 0;
-        }
-    };
-    let mut created = 0;
-    for (doc_id,) in pending {
-        let job_id = uuid::Uuid::new_v4().to_string();
-        match sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
-            .bind(&job_id)
-            .bind(&doc_id)
-            .execute(pool)
-            .await
-        {
-            Ok(_) => created += 1,
-            // Doublon improbable (course inter-workers sur le même boot) :
-            // loggé, le document reste rattrapable par /reindex.
-            Err(err) => error!("❌ Backfill extraction (INSERT job {doc_id}) : {err}"),
+            error!("❌ Backfill extraction (INSERT … SELECT) : {err}");
+            0
         }
     }
-    if created > 0 {
-        info!("📥 Backfill extraction : {created} document(s) hérité(s) en file");
-    }
-    created
 }
 
 /// Boucle infinie du worker : boot (orphelins + backfill extraction + sweep),
@@ -498,7 +493,8 @@ async fn fail_job(
 /// 2. suppression du FICHIER ([`storage::delete_document`], idempotent) ;
 /// 3. suppression de la LIGNE (jobs liés par CASCADE).
 /// Stateless — aucune table d'état : appelé au boot puis toutes les 24 h
-/// par la boucle. Retourne le nombre de documents purgés.
+/// par la boucle. Retourne le nombre de documents purgés (la purge des
+/// jobs 'done' > 7 jours, G4, est loggée à part).
 pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>, Option<NaiveDate>)>(
         "SELECT id, stored_path, titre, filename, person_id, sha256, retention_until \
@@ -565,6 +561,31 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
             Err(err) => error!("❌ Purge {id} : suppression de la ligne impossible : {err}"),
         }
     }
+
+    // 4. Hygiène de la file (G4) : les jobs 'done' de plus de 7 jours sont
+    //    purgés — chaque dépôt crée extract+sync et, jusqu'ici, aucune
+    //    rotation n'existait (croissance sans borne de `jobs`). Les states
+    //    pending/running/error ne sont JAMAIS touchés (trace des échecs
+    //    conservée, jobs en vol intacts). Échec → loggé, non bloquant (le
+    //    sweep RGPD reste la priorité).
+    match sqlx::query(
+        "DELETE FROM jobs \
+         WHERE state = 'done' AND updated_at < NOW() - interval '7 days'",
+    )
+    .execute(&state.pool)
+    .await
+    {
+        Ok(result) => {
+            let purged_jobs = result.rows_affected();
+            if purged_jobs > 0 {
+                info!(
+                    "🧹 Sweep rétention : {purged_jobs} job(s) 'done' > 7 jours purgé(s)"
+                );
+            }
+        }
+        Err(err) => error!("❌ Sweep rétention : purge des jobs 'done' impossible : {err}"),
+    }
+
     purged
 }
 
