@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Search, UploadCloud } from 'lucide-react'
 import { useApiQuery } from '@poulidor/hub-socle'
+import { isRetentionWarning } from '../lib/format.js'
 import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import BadgeFilter from './BadgeFilter.jsx'
 import DocumentActionDialogs from './DocumentActionDialogs.jsx'
@@ -16,11 +17,15 @@ import Pagination from './Pagination.jsx'
 //   chip « Recherche dégradée » DISCRÈTE quand le repli SQL est actif
 //   (degraded:true — ruling 1, jamais de bannière pleine largeur).
 // Filtres combinables : type (id canonique, résolu en type_code en mode
-// recherche), statut 4 états, domaine (recherche uniquement), fiche.
+// recherche), statut 4 états, domaine (recherche uniquement), fiche, et
+// « Bientôt purgeables » (liste uniquement, v2 §9/§11 : FILTRE CLIENT sur
+// les items de la page affichée via isRetentionWarning — aucun filtre
+// rétention serveur ; la pagination reste serveur, la limite est documentée
+// en title de la chip).
 // Actions par ligne : télécharger, modifier, archiver/désarchiver,
 // supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
 export default function DocumentsView({ canWrite, searchSeed }) {
-  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, person_id }
+  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, person_id, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -50,6 +55,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
       // Le filtre domaine n'existe que côté /search : retiré quand on
       // repasse en liste v1 (sinon badge actif invisible et état fantôme).
       domain: debouncedQ ? previous.domain : undefined,
+      // Le filtre « Bientôt purgeables » n'existe qu'en liste (client-side
+      // sur les items de la page) : retiré en mode recherche (même raison).
+      retention_warning: debouncedQ ? undefined : previous.retention_warning,
     }))
     setPage(1)
   }, [debouncedQ])
@@ -123,6 +131,14 @@ export default function DocumentsView({ canWrite, searchSeed }) {
       ? doc
       : { ...doc, type_id: types.find((type) => type.code === doc.type_code)?.id },
   )
+  // Chip « Bientôt purgeables » (review finale I5) : filtre CLIENT appliqué
+  // aux items de la page affichée uniquement — la pagination et le total
+  // restent serveurs (aucun paramètre rétention côté API) ; la limite est
+  // documentée en title de la chip. Combinable aux autres filtres.
+  const retentionOnly = !searchMode && filters.retention_warning === true
+  const visibleDocuments = retentionOnly
+    ? documents.filter((doc) => isRetentionWarning(doc.retention_until))
+    : documents
   const total = documentsQuery.data?.total ?? 0
 
   return (
@@ -164,6 +180,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           types={types}
           personLabel={personLabel}
           facets={facets}
+          showRetention={!searchMode}
         />
 
         {actions.error && (
@@ -182,7 +199,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
         ) : (
           <>
             <DocumentsTable
-              documents={documents}
+              documents={visibleDocuments}
               canWrite={canWrite}
               emptyLabel="Aucun document"
               onDownload={actions.download}

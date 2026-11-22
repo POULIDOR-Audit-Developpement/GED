@@ -7,7 +7,10 @@ import { X } from 'lucide-react'
 //
 // DEUX MODES :
 // - liste v1 (facets absent) : GET /api/documents — filtres type_id + status
-//   actif/archive, pas de domaine (endpoint v1 ne l'accepte pas) ;
+//   actif/archive, pas de domaine (endpoint v1 ne l'accepte pas) + chip
+//   « Bientôt purgeables » (v2 §9/§11, review finale I5 : FILTRE CLIENT sur
+//   les items de la page affichée via isRetentionWarning — l'endpoint n'a
+//   pas de filtre rétention serveur ; la limite est documentée en title) ;
 // - recherche v2 (facets = facetDistribution de /api/documents/search, mode
 //   q non vide) : mêmes badges + domaine, AVEC compteurs de facettes servirs
 //   par Meilisearch (type_code résolu en id via la liste `types`). Compteurs
@@ -33,7 +36,14 @@ const DOMAIN_FILTERS = [
   { value: 'medicosocial', label: 'Médico-social' },
 ]
 
-export default function BadgeFilter({ filters, onFiltersChange, types = [], personLabel, facets = null }) {
+export default function BadgeFilter({
+  filters,
+  onFiltersChange,
+  types = [],
+  personLabel,
+  facets = null,
+  showRetention = false,
+}) {
   const setStatus = (value) => {
     onFiltersChange({ ...filters, status: filters.status === value ? undefined : value })
   }
@@ -43,12 +53,20 @@ export default function BadgeFilter({ filters, onFiltersChange, types = [], pers
   const setDomain = (value) => {
     onFiltersChange({ ...filters, domain: filters.domain === value ? undefined : value })
   }
+  const toggleRetention = () => {
+    onFiltersChange({
+      ...filters,
+      retention_warning: filters.retention_warning ? undefined : true,
+    })
+  }
   const clearPerson = () => {
     onFiltersChange({ ...filters, person_id: undefined })
   }
   const reset = () => onFiltersChange({ q: filters.q })
 
-  const hasActive = Boolean(filters.type_id || filters.status || filters.domain || filters.person_id)
+  const hasActive = Boolean(
+    filters.type_id || filters.status || filters.domain || filters.person_id || filters.retention_warning
+  )
   const actifTypes = types.filter((type) => type.actif)
 
   // Compteurs de facettes (mode recherche) — clés = valeurs brutes servies
@@ -100,6 +118,18 @@ export default function BadgeFilter({ filters, onFiltersChange, types = [], pers
             {withCount(label, domainCounts?.[value])}
           </button>
         ))}
+
+      {showRetention && (
+        <button
+          type="button"
+          className="hub-badge hub-badge-warning hub-search-badge ged-filter-badge"
+          aria-pressed={Boolean(filters.retention_warning)}
+          onClick={toggleRetention}
+          title="Filtre local à la page affichée (aucun filtre rétention côté serveur) : documents dont la date de purge (retention_until) est à 30 jours ou moins, déjà passées comprises."
+        >
+          Bientôt purgeables
+        </button>
+      )}
 
       {actifTypes.map((type) => (
         <button

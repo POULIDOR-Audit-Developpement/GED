@@ -701,28 +701,48 @@ async fn upload_documents(
     //         anti-cycle défensive, qui exige l'id du NOUVEAU document, est
     //         posée par fichier juste avant l'INSERT (version_cycle_detected).
     let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
-        Some(raw) => match sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>,)>(
-            "SELECT deleted_at FROM documents WHERE id = $1",
-        )
-        .bind(raw)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((None,))) => Some(raw.clone()),
-            Ok(Some((Some(_),))) => {
-                return detail_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Document parent supprimé".to_string(),
-                );
+        Some(raw) => {
+            let parent_row = sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, String)>(
+                "SELECT deleted_at, type_id FROM documents WHERE id = $1",
+            )
+            .bind(raw)
+            .fetch_optional(&state.pool)
+            .await;
+            let parent_type_id = match parent_row {
+                Ok(Some((None, type_id))) => type_id,
+                Ok(Some((Some(_), _))) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Document parent supprimé".to_string(),
+                    );
+                }
+                Ok(None) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Document parent introuvable".to_string(),
+                    );
+                }
+                Err(err) => return db_error("Upload lecture parent", err),
+            };
+            // Cloisonnement du parent (review finale minor 8) : un parent
+            // hors habilitations ne peut pas servir de racine de version —
+            // 403 « Domaine non habilité » AVANT toute écriture (miroir
+            // download/PUT ; sinon un manager rh chaînerait un avenant sur
+            // un doc médico invisible). La garde prend le TYPE du parent
+            // (même contrat que download/PUT). Les messages 422 distincts
+            // ci-dessus restent (oracle d'existence : Minor, ledgeré).
+            if let Err(response) = ensure_document_allowed(
+                &state.pool,
+                guard.payload(),
+                &state.cfg.app_slug,
+                &parent_type_id,
+            )
+            .await
+            {
+                return response;
             }
-            Ok(None) => {
-                return detail_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Document parent introuvable".to_string(),
-                );
-            }
-            Err(err) => return db_error("Upload lecture parent", err),
-        },
+            Some(raw.clone())
+        }
         None => None,
     };
 

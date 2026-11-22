@@ -73,9 +73,16 @@ struct DocumentType {
     applies_to: String,
     sort_order: i32,
     actif: bool,
+    /// Domaine métier du type (v2 : rh | medicosocial | both) — exposé en
+    /// lecture (review finale I4 : classification visible/correctible par
+    /// l'admin, habilitations en lecture live).
+    domain: String,
+    /// Durée de conservation (v2) — NULL = jamais purgée automatiquement.
+    retention_years: Option<i32>,
 }
 
-const TYPE_COLUMNS: &str = "id, code, libelle, applies_to, sort_order, actif";
+const TYPE_COLUMNS: &str =
+    "id, code, libelle, applies_to, sort_order, actif, domain, retention_years";
 
 fn type_json(t: &DocumentType) -> Value {
     json!({
@@ -85,6 +92,8 @@ fn type_json(t: &DocumentType) -> Value {
         "applies_to": t.applies_to,
         "sort_order": t.sort_order,
         "actif": t.actif,
+        "domain": t.domain,
+        "retention_years": t.retention_years,
     })
 }
 
@@ -130,6 +139,11 @@ struct TypeInput {
     /// (jamais purgée automatiquement), valeur = 1..=100 (contrainte CHECK).
     #[serde(default, deserialize_with = "dual_option_i32")]
     retention_years: Option<Option<i32>>,
+    /// Domaine métier (review finale I4) : absent = inchangé, valeur ∈
+    /// {rh, medicosocial, both} (422 sinon) — PUT uniquement (le POST reste
+    /// inchangé : type créé `domain='both'`, ruling Minor ledgeré).
+    #[serde(default)]
+    domain: Option<String>,
 }
 
 /// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
@@ -212,8 +226,8 @@ async fn list_document_types(
     // Actifs d'abord (sélecteurs d'upload), puis sort_order croissant ;
     // les désactivés restent visibles en fin de liste (admin, spec §6).
     // `code` en tiebreaker pour un ordre déterministe à sort_order égal.
-    let mut sql = "SELECT id, code, libelle, applies_to, sort_order, actif \
-          FROM document_types"
+    let mut sql = "SELECT id, code, libelle, applies_to, sort_order, actif, domain, \
+          retention_years FROM document_types"
         .to_string();
     if domains.is_some() {
         sql.push_str(" WHERE domain = 'both' OR domain = ANY($1::text[])");
@@ -276,27 +290,40 @@ async fn update_document_type(
             );
         }
     }
+    // Domaine métier (review finale I4) : fourni → enum {rh, medicosocial,
+    // both} sinon 422 propre (miroir CHECK migration 002). Absent = inchangé.
+    if let Some(domain) = &input.domain {
+        if domain != "rh" && domain != "medicosocial" && domain != "both" {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Domaine invalide : rh, medicosocial ou both attendu".to_string(),
+            );
+        }
+    }
     // Durée actuelle (pour détecter le CHANGEMENT → hook recompute) et
-    // valeur effective (absent = inchangé).
-    let current_retention: Option<i32> = match sqlx::query_as::<_, (Option<i32>,)>(
-        "SELECT retention_years FROM document_types WHERE id = $1 AND actif = true",
+    // valeur effective (absent = inchangé) ; domaine courant pour la même
+    // sémantique.
+    let current: (Option<i32>, String) = match sqlx::query_as::<_, (Option<i32>, String)>(
+        "SELECT retention_years, domain FROM document_types WHERE id = $1 AND actif = true",
     )
     .bind(&type_id)
     .fetch_optional(&state.pool)
     .await
     {
-        Ok(Some((years,))) => years,
+        Ok(Some(row)) => row,
         Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
         Err(err) => return db_error("Édition lecture type", err),
     };
+    let current_retention = current.0;
     let new_retention = input.retention_years.unwrap_or(current_retention);
     let retention_changed = input.retention_years.is_some() && new_retention != current_retention;
+    let new_domain = input.domain.clone().unwrap_or(current.1);
 
     let sort_order = input.sort_order.unwrap_or(0);
     let updated = sqlx::query_as::<_, DocumentType>(
         "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
-         sort_order = $5, retention_years = $6 WHERE id = $1 AND actif = true \
-         RETURNING id, code, libelle, applies_to, sort_order, actif",
+         sort_order = $5, retention_years = $6, domain = $7 WHERE id = $1 AND actif = true \
+         RETURNING id, code, libelle, applies_to, sort_order, actif, domain, retention_years",
     )
     .bind(&type_id)
     .bind(&input.code)
@@ -304,6 +331,7 @@ async fn update_document_type(
     .bind(&input.applies_to)
     .bind(sort_order)
     .bind(new_retention)
+    .bind(&new_domain)
     .fetch_optional(&state.pool)
     .await;
     match updated {

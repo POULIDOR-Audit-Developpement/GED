@@ -71,13 +71,24 @@ async fn list_document_types_seeds_ordered() {
         "ORDER BY actif DESC, sort_order ASC : {codes:?}"
     );
 
-    // Shape exacte d'un item (aucun champ en plus, aucun en moins).
+    // Shape exacte d'un item (aucun champ en plus, aucun en moins) — v2 I4
+    // (review finale) : `domain` + `retention_years` exposés (classification
+    // visible/correctible admin, habilitations en lecture live).
     let obj = items[0].as_object().expect("objet");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["actif", "applies_to", "code", "id", "libelle", "sort_order"],
+        vec![
+            "actif",
+            "applies_to",
+            "code",
+            "domain",
+            "id",
+            "libelle",
+            "retention_years",
+            "sort_order"
+        ],
         "shape DocumentType : {obj:?}"
     );
     assert_eq!(items[0]["code"], "contrat");
@@ -85,8 +96,15 @@ async fn list_document_types_seeds_ordered() {
     assert_eq!(items[0]["applies_to"], "both");
     assert_eq!(items[0]["sort_order"], 1);
     assert_eq!(items[0]["actif"], true);
+    assert_eq!(items[0]["domain"], "both", "seed contrat → both (I4)");
+    assert_eq!(items[0]["retention_years"], 5, "seed contrat → 5 ans (I4)");
     assert_eq!(items[3]["applies_to"], "salarie", "diplome → salarie");
     assert_eq!(items[3]["sort_order"], 4);
+    assert_eq!(
+        items[3]["retention_years"], json!(null),
+        "diplome → NULL (jamais purgée) : {}",
+        items[3]
+    );
 
     state.pool.close().await;
     teardown_db(&db.name).await;
@@ -679,6 +697,124 @@ async fn list_types_requires_user() {
     )
     .await;
     assert_eq!(status, 200);
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+// ---------------------------------------------------------------------------
+// PUT domain (review finale I4, spec §9/§10) — classification éditable admin
+// ---------------------------------------------------------------------------
+
+/// L'admin peut voir ET corriger la classification RH/médico d'un type :
+/// `type_json` expose `domain` + `retention_years` (lecture), le PUT
+/// accepte `domain` (enum rh/medicosocial/both → 422 sinon), absent =
+/// inchangé. Les habilitations s'appliquent immédiatement (lecture live,
+/// rien à faire côté rétention : domain n'affecte pas retention_until).
+#[tokio::test]
+async fn put_updates_domain_visible_in_read() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+    let user = common::token_for(&key, "alice", "user");
+
+    // PUT domain=rh sur le type seedé contrat (domain both, rétention 5).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{SEED_TYPE_CONTRAT}"),
+            Some(&admin),
+            Some(json!({
+                "code": "contrat",
+                "libelle": "Contrat",
+                "applies_to": "both",
+                "domain": "rh",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["domain"], "rh", "domain changé : {body}");
+    assert_eq!(body["retention_years"], 5, "rétention inchangée : {body}");
+
+    // Lecture (user) reflète immédiatement la classification corrigée.
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/document-types", Some(&user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body.as_array().expect("tableau");
+    let contrat = items
+        .iter()
+        .find(|t| t["id"] == json!(SEED_TYPE_CONTRAT))
+        .expect("contrat présent");
+    assert_eq!(contrat["domain"], "rh", "lecture live : {contrat}");
+    assert_eq!(contrat["retention_years"], 5, "rétention exposée : {contrat}");
+
+    // PUT SANS domain → inchangé (reste rh).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{SEED_TYPE_CONTRAT}"),
+            Some(&admin),
+            Some(json!({
+                "code": "contrat",
+                "libelle": "Contrat",
+                "applies_to": "both",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["domain"], "rh", "absent = inchangé : {body}");
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+/// PUT `domain` hors enum → 422 propre `{"detail": "…"}` (jamais panic,
+/// jamais 500).
+#[tokio::test]
+async fn put_domain_invalid_422() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    let (status, body) = serve(
+        router,
+        request(
+            "PUT",
+            &format!("/api/document-types/{SEED_TYPE_CONTRAT}"),
+            Some(&admin),
+            Some(json!({
+                "code": "contrat",
+                "libelle": "Contrat",
+                "applies_to": "both",
+                "domain": "inconnu",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["detail"],
+        "Domaine invalide : rh, medicosocial ou both attendu",
+        "{body}"
+    );
 
     state.pool.close().await;
     teardown_db(&db.name).await;

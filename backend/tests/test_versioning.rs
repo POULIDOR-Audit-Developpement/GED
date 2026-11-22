@@ -475,3 +475,50 @@ async fn versions_filtered_by_domain() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Garde de domaine sur le PARENT (review finale minor 8)
+// ---------------------------------------------------------------------------
+
+/// Un manager habilité rh ne peut PAS chaîner un avenant sur un document
+/// médico-social (invisible pour lui) — 403 « Domaine non habilité » AVANT
+/// toute écriture, rien créé (miroir des autres écritures). Le nouveau
+/// document vise un type « both » (avenant) pour que le 403 ne puisse venir
+/// que de la garde PARENT, pas du cloisonnement du type cible. Les
+/// messages 422 distincts (introuvable/supprimé) restent : l'oracle
+/// d'existence est Minor, ledgeré.
+#[tokio::test]
+async fn parent_outside_domain_403() {
+    let Some(ctx) = mount().await else { return };
+
+    // Parent actif sur un type médico-social (invisible pour un rh).
+    let med_type = insert_type(&ctx, "dossier-med", "medicosocial").await;
+    let parent = insert_chain_doc(&ctx, None, &med_type).await;
+
+    // Manager rh : habilitations EN BASE (aucune ligne medicosocial).
+    grant_domains(&ctx.state.pool, "chef-rh", &["rh"]).await;
+    let manager_rh = ctx.token_for("chef-rh", "manager");
+
+    let (status, body) = upload_doc(
+        &ctx,
+        &manager_rh,
+        SEED_AVENANT,
+        "avenant-rh.pdf",
+        b"avenant-rh-bytes",
+        Some(&parent),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["detail"], "Domaine non habilité", "{body}");
+
+    // Rien écrit : aucun document chaîné au parent.
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM documents WHERE parent_document_id = $1")
+            .bind(&parent)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count chaînés");
+    assert_eq!(count, 0, "aucun avenant créé : {count}");
+
+    ctx.teardown().await;
+}
