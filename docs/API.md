@@ -838,14 +838,30 @@ GET /api/document-types
     "libelle": "Contrat",
     "applies_to": "both",
     "sort_order": 10,
-    "actif": true
+    "actif": true,
+    "domain": "both",
+    "retention_years": 5
   }
 ]
 ```
 
-> Les colonnes v2 `domain` et `retention_years` ne sont **pas exposées** en
-> lecture : le cloisonnement est appliqué serveur, la durée est visible via
-> `retention_until` des documents.
+> Les colonnes v2 `domain` et `retention_years` sont **exposées** en lecture
+> (classification visible, cloisonnement appliqué serveur ; durée visible aussi
+> via `retention_until` des documents).
+
+```http
+POST /api/document-types
+```
+
+**Rôle minimum** : `admin` — corps JSON (`code`, `libelle`, `applies_to` requis ;
+`sort_order` optionnel) + champs v2 **acceptés dès le POST (G16, miroir PUT)** :
+
+| Champ | Sémantique |
+|-------|------------|
+| `domain` | absent → `'both'` (comportement v1) · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide » sinon) |
+| `retention_years` | absent ou `null` → NULL (jamais purgée automatiquement) · valeur = 1..100 (422 « retention_years doit être entre 1 et 100 » sinon) |
+
+**Réponse** `201 Created` : type créé (`domain`/`retention_years` exposés).
 
 ```http
 PUT /api/document-types/{id}
@@ -856,11 +872,11 @@ PUT /api/document-types/{id}
 
 | Champ | Sémantique |
 |-------|------------|
+| `domain` | absent = inchangé · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide : rh, medicosocial ou both attendu » sinon) |
 | `retention_years` | absent = inchangé · `null` = jamais purgée automatiquement · valeur = 1..100 (sinon 422 « retention_years doit être entre 1 et 100 ») |
 
-> `domain` n'est pas modifiable via l'API (géré en base/seed) ; un type est créé
-> avec `domain='both'` et `retention_years` NULL. Un changement de
-> `retention_years` recalcule `retention_until` de **tous** les documents du type.
+> Un changement de `retention_years` recalcule `retention_until` de **tous** les
+> documents du type.
 
 **Réponse** `200 OK` : type à jour.
 **Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, `applies_to`

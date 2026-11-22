@@ -519,10 +519,13 @@ async fn list_ft_shares(
     }
 
     // JOIN documents + document_types pour la clause domaine (types « both »
-    // toujours visibles à un habilité) ; $2 = habilitations.
+    // toujours visibles à un habilité) ; G18 : `d.deleted_at IS NULL` — un
+    // document soft-deleté sort de l'historique (cohérence avec le refresh,
+    // qui répond déjà 404 sur le même maillon ; la ligne reste en base pour
+    // la traçabilité, seule la LECTURE la masque). $2 = habilitations.
     let mut sql = "SELECT f.id, f.document_id, f.destination_label, f.transfer_id, \
          f.status, f.shared_by, f.created_at FROM ft_shares f \
-         JOIN documents d ON d.id = f.document_id \
+         JOIN documents d ON d.id = f.document_id AND d.deleted_at IS NULL \
          JOIN document_types t ON t.id = d.type_id \
          WHERE ($1::text IS NULL OR f.document_id = $1)"
         .to_string();

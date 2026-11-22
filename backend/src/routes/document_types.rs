@@ -139,9 +139,11 @@ struct TypeInput {
     /// (jamais purgée automatiquement), valeur = 1..=100 (contrainte CHECK).
     #[serde(default, deserialize_with = "dual_option_i32")]
     retention_years: Option<Option<i32>>,
-    /// Domaine métier (review finale I4) : absent = inchangé, valeur ∈
-    /// {rh, medicosocial, both} (422 sinon) — PUT uniquement (le POST reste
-    /// inchangé : type créé `domain='both'`, ruling Minor ledgeré).
+    /// Domaine métier (review finale I4 + G16) : absent = inchangé (PUT) /
+    /// défaut 'both' (POST), valeur ∈ {rh, medicosocial, both} (422 sinon) —
+    /// accepté au POST ET au PUT (miroir : un type est créable directement
+    /// avec sa classification ; le POST sans ce champ reste v1, domain
+    /// 'both', rétention NULL).
     #[serde(default)]
     domain: Option<String>,
 }
@@ -226,11 +228,14 @@ async fn list_document_types(
     // Actifs d'abord (sélecteurs d'upload), puis sort_order croissant ;
     // les désactivés restent visibles en fin de liste (admin, spec §6).
     // `code` en tiebreaker pour un ordre déterministe à sort_order égal.
+    // G17 : clause domaine PARENTHÉSÉE — sans parenthèses, un `AND` ajouté
+    // plus tard (filtre futur) se lierait au seul bras `domain = ANY(...)`
+    // (précédence AND > OR) et rouvrirait tout le domaine 'both'.
     let mut sql = "SELECT id, code, libelle, applies_to, sort_order, actif, domain, \
           retention_years FROM document_types"
         .to_string();
     if domains.is_some() {
-        sql.push_str(" WHERE domain = 'both' OR domain = ANY($1::text[])");
+        sql.push_str(" WHERE (domain = 'both' OR domain = ANY($1::text[]))");
     }
     sql.push_str(" ORDER BY actif DESC, sort_order ASC, code ASC");
     let mut query = sqlx::query_as::<_, DocumentType>(&sql);
@@ -252,17 +257,42 @@ async fn create_document_type(
     if let Err(response) = validate_input(&input) {
         return response;
     }
+    // G16 : validations au POST, miroir PUT — domain enum {rh,
+    // medicosocial, both} (422 propre) et retention_years 1..=100 (422,
+    // miroir de la contrainte CHECK) ; null → NULL (jamais purgée).
+    if let Some(domain) = &input.domain {
+        if domain != "rh" && domain != "medicosocial" && domain != "both" {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Domaine invalide : rh, medicosocial ou both attendu".to_string(),
+            );
+        }
+    }
+    if let Some(Some(years)) = &input.retention_years {
+        if !(1..=100).contains(years) {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "retention_years doit être entre 1 et 100".to_string(),
+            );
+        }
+    }
     let type_id = uuid::Uuid::new_v4().to_string();
     let sort_order = input.sort_order.unwrap_or(0);
+    // G16 : le POST SANS ces champs conserve le comportement v1 —
+    // domain='both', retention NULL.
+    let new_domain = input.domain.clone().unwrap_or_else(|| "both".to_string());
+    let new_retention = input.retention_years.flatten();
     let created = sqlx::query_as::<_, DocumentType>(&format!(
-        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order) \
-         VALUES ($1, $2, $3, $4, $5) RETURNING {TYPE_COLUMNS}"
+        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain, \
+         retention_years) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TYPE_COLUMNS}"
     ))
     .bind(&type_id)
     .bind(&input.code)
     .bind(&input.libelle)
     .bind(&input.applies_to)
     .bind(sort_order)
+    .bind(&new_domain)
+    .bind(new_retention)
     .fetch_one(&state.pool)
     .await;
     match created {

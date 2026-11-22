@@ -819,3 +819,147 @@ async fn put_domain_invalid_422() {
     state.pool.close().await;
     teardown_db(&db.name).await;
 }
+
+// ---------------------------------------------------------------------------
+// G16 — POST accepte domain + retention_years (miroir PUT ; POST minimal
+// inchangé : domain='both', retention NULL)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn create_type_accepts_domain_and_retention() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    // POST avec domain=rh + retention_years=3 → persistés, lus tels quels.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "g16-rh",
+                "libelle": "Type RH G16",
+                "applies_to": "both",
+                "domain": "rh",
+                "retention_years": 3,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["domain"], "rh", "{body}");
+    assert_eq!(body["retention_years"], 3, "{body}");
+    let (domain, retention): (String, Option<i32>) =
+        sqlx::query_as("SELECT domain, retention_years FROM document_types WHERE code = 'g16-rh'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("lecture type");
+    assert_eq!(domain, "rh", "persisté");
+    assert_eq!(retention, Some(3), "persisté");
+
+    // POST SANS ces champs → comportement v1 (domain='both', retention NULL).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "g16-minimal",
+                "libelle": "Type minimal G16",
+                "applies_to": "both",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["domain"], "both", "défaut v1 inchangé : {body}");
+    assert!(
+        body["retention_years"].is_null(),
+        "rétention NULL par défaut : {body}"
+    );
+
+    // POST domain hors enum → 422 propre.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "g16-bad-domain",
+                "libelle": "Type G16",
+                "applies_to": "both",
+                "domain": "inconnu",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["detail"],
+        "Domaine invalide : rh, medicosocial ou both attendu",
+        "{body}"
+    );
+
+    // POST retention_years hors bornes (0 et 101) → 422.
+    for years in [0, 101] {
+        let (status, body) = serve(
+            router.clone(),
+            request(
+                "POST",
+                "/api/document-types",
+                Some(&admin),
+                Some(json!({
+                    "code": format!("g16-bad-years-{years}"),
+                    "libelle": "Type G16",
+                    "applies_to": "both",
+                    "retention_years": years,
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, 422, "retention_years={years} : {body}");
+        assert_eq!(
+            body["detail"],
+            "retention_years doit être entre 1 et 100",
+            "{body}"
+        );
+    }
+
+    // POST retention_years=null → créé, jamais purgée automatiquement.
+    let (status, body) = serve(
+        router,
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "g16-null-years",
+                "libelle": "Type G16 null",
+                "applies_to": "both",
+                "retention_years": null,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert!(body["retention_years"].is_null(), "{body}");
+
+    // Les 422 n'ont rien écrit (3 valides seulement).
+    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM document_types WHERE code LIKE 'g16-%'")
+        .fetch_one(&state.pool)
+        .await
+        .expect("count");
+    assert_eq!(count.0, 3, "les 422 n'écrivent rien : {}", count.0);
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
