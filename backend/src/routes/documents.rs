@@ -115,6 +115,9 @@ pub struct DocumentRow {
     pub deleted_at: Option<chrono::DateTime<Utc>>,
     pub created_at: chrono::DateTime<Utc>,
     pub updated_at: chrono::DateTime<Utc>,
+    pub search_status: String,
+    pub retention_until: Option<NaiveDate>,
+    pub metadata: Option<Value>,
     pub person_nom: Option<String>,
     pub person_prenom: Option<String>,
     pub type_code: String,
@@ -124,10 +127,13 @@ pub struct DocumentRow {
 /// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
 /// PATCH, deadlines Task 8) — LEFT JOIN persons (document général) +
 /// JOIN document_types. `pub` : partagée avec `routes::deadlines` (une
-/// seule définition, shape DocumentItem unique).
+/// seule définition, shape DocumentItem unique). v2 (Task 4) : +
+/// `search_status` (worker Task 6, défaut colonne 'pending'),
+/// `retention_until` (Task 5) et `metadata` (JSONB).
 pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
+     d.search_status, d.retention_until, d.metadata, \
      p.nom AS person_nom, p.prenom AS person_prenom, \
      t.code AS type_code, t.libelle AS type_libelle \
      FROM documents d \
@@ -135,7 +141,8 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre,
      JOIN document_types t ON t.id = d.type_id";
 
 /// Shape `DocumentItem` du plan — centralisée UNE fois, utilisée partout
-/// (stored_path volontairement absent : jamais exposé, spec §8).
+/// (stored_path volontairement absent : jamais exposé, spec §8). v2
+/// (Task 4) : + `search_status`, `retention_until`, `metadata`.
 pub fn document_item_json(row: &DocumentRow) -> Value {
     json!({
         "id": row.id,
@@ -153,11 +160,83 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "uploaded_by": row.uploaded_by,
         "created_at": row.created_at.to_rfc3339(),
         "updated_at": row.updated_at.to_rfc3339(),
+        "search_status": row.search_status,
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "metadata": row.metadata,
         "person_nom": row.person_nom,
         "person_prenom": row.person_prenom,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
     })
+}
+
+/// Statuts de cycle de vie d'un document (v2 — 4 états, contrainte
+/// `documents_status_check` migration 002).
+const DOCUMENT_STATUSES: [&str; 4] = [
+    "brouillon",
+    "en_attente_signature",
+    "actif",
+    "archive",
+];
+
+/// Validation metadata (Task 4, spec v2) : objet JSON, profondeur ≤ 3,
+/// clés ≤ 64 caractères, sérialisation ≤ `max_bytes` (config
+/// GED_METADATA_MAX_BYTES, défaut 8192). Erreur → message → 422 côté
+/// handler (Review Focus 3 : JSON hostile → 422 propre, jamais panic).
+pub fn validate_metadata(raw: &str, max_bytes: usize) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("Metadata invalide : JSON attendu ({err})"))?;
+    if !value.is_object() {
+        return Err("Metadata invalide : objet JSON attendu".to_string());
+    }
+    if metadata_depth(&value) > 3 {
+        return Err("Metadata invalide : profondeur maximum 3".to_string());
+    }
+    if metadata_longest_key(&value) > 64 {
+        return Err("Metadata invalide : clés de 64 caractères maximum".to_string());
+    }
+    let serialized = serde_json::to_string(&value)
+        .map_err(|err| format!("Metadata invalide : sérialisation impossible ({err})"))?;
+    if serialized.len() > max_bytes {
+        return Err(format!(
+            "Metadata trop volumineuse : {} octets (maximum {max_bytes})",
+            serialized.len()
+        ));
+    }
+    Ok(value)
+}
+
+/// Profondeur de nidification d'une valeur JSON (objet/tableau = 1 niveau,
+/// scalaire = 0) — la racine objet compte pour 1.
+fn metadata_depth(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            1 + map.values().map(metadata_depth).max().unwrap_or(0)
+        }
+        Value::Array(items) => {
+            1 + items.iter().map(metadata_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Longueur de la PLUS LONGUE clé (tous niveaux confondus).
+fn metadata_longest_key(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, child)| {
+                key.len().max(metadata_longest_key(child))
+            })
+            .max()
+            .unwrap_or(0),
+        Value::Array(items) => items
+            .iter()
+            .map(metadata_longest_key)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 fn db_error(context: &str, err: sqlx::Error) -> Response {
@@ -431,6 +510,20 @@ async fn upload_documents(
         _ => None,
     };
 
+    // ---- 3bis. Metadata (Task 4 v2) : champ optionnel `metadata` (string
+    //         JSON) validé AVANT tout accès DB/écriture — 422 « Metadata
+    //         … » si hostile (objet, profondeur ≤ 3, clés ≤ 64 car.,
+    //         sérialisation ≤ GED_METADATA_MAX_BYTES).
+    let metadata = match fields.get("metadata").filter(|m| !m.is_empty()) {
+        Some(raw) => match validate_metadata(raw, state.cfg.ged_metadata_max_bytes) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+        },
+        None => None,
+    };
+
     // ---- 4. Type existe (404 « Type introuvable »).
     let type_id = match fields.get("type_id") {
         Some(id) if !id.is_empty() => id.clone(),
@@ -496,6 +589,33 @@ async fn upload_documents(
             StatusCode::FORBIDDEN,
             "Domaine non habilité".to_string(),
         );
+    }
+
+    // ---- 6ter. Dédoublonnage sha256 (Task 4 v2) : TOUT le batch est refusé
+    //         (409) si UN hash existe déjà en base (non soft-deleted) —
+    //         vérifié AVANT toute écriture de fichier/INSERT (décision
+    //         contrôleur : jamais de fichiers persistés puis annulés).
+    let hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
+    let duplicates = sqlx::query_as::<_, (String,)>(
+        "SELECT id FROM documents WHERE sha256 = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(&hashes)
+    .fetch_all(&state.pool)
+    .await;
+    match duplicates {
+        Ok(rows) if !rows.is_empty() => {
+            let existing: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "detail": "Document identique déjà présent",
+                    "existing_document_id": existing,
+                })),
+            )
+                .into_response();
+        }
+        Ok(_) => {}
+        Err(err) => return db_error("Dédoublonnage upload", err),
     }
 
     // ---- 7. Écriture finale (chemin serveur confiné, spec §8) + INSERT.
@@ -576,8 +696,8 @@ async fn upload_documents(
         let size_bytes = file.size_bytes as i64;
         let inserted = sqlx::query(
             "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
-             mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+             mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, metadata) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(&doc_id)
         .bind(&person_id)
@@ -597,6 +717,7 @@ async fn upload_documents(
         .bind(date_fin)
         .bind(&notes)
         .bind(&uploaded_by)
+        .bind(&metadata)
         .execute(&state.pool)
         .await;
         if let Err(err) = inserted {
@@ -641,6 +762,7 @@ struct ListQuery {
     type_id: Option<String>,
     status: Option<String>,
     q: Option<String>,
+    meta: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -657,17 +779,36 @@ pub struct ListParams {
     pub type_id: Option<String>,
     pub status: Option<String>,
     pub q: Option<String>,
+    /// Filtre containment JSONB (v2 Task 4) : `meta=<JSON>` →
+    /// `d.metadata @> <JSON>::jsonb`.
+    pub meta: Option<String>,
     pub page: i64,
     pub page_size: i64,
 }
 
 impl ListParams {
+    /// Parse/valide le filtre `meta` (JSON invalide → `Err(422 propre)`,
+    /// jamais panic — miroir Review Focus 3).
+    pub fn meta_filter(&self) -> Result<Option<Value>, Response> {
+        match &self.meta {
+            Some(raw) if !raw.is_empty() => match serde_json::from_str::<Value>(raw) {
+                Ok(value) => Ok(Some(value)),
+                Err(err) => Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Meta invalide : JSON attendu ({err})"),
+                )),
+            },
+            _ => Ok(None),
+        }
+    }
+
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
             person_id: query.person_id.clone(),
             type_id: query.type_id.clone(),
             status: query.status.clone(),
             q: query.q.clone(),
+            meta: query.meta.clone(),
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -698,6 +839,7 @@ pub async fn list_documents_sql(
     }
     let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
+    let meta_filter = params.meta_filter()?;
     let mut filter = "d.deleted_at IS NULL \
          AND ($1::text IS NULL OR d.person_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
@@ -705,13 +847,21 @@ pub async fn list_documents_sql(
          AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
          OR (p.nom || ' ' || p.prenom) ILIKE $4)"
         .to_string();
-    // Clause domaine : $5 = habilitations — LIMIT/OFFSET se décalent d'autant.
-    let (limit_i, offset_i) = if domains.is_some() {
-        filter.push_str(" AND (t.domain = 'both' OR t.domain = ANY($5::text[]))");
-        (6, 7)
-    } else {
-        (5, 6)
-    };
+    // Paramètres positionnels : les clauses optionnelles (meta @> Task 4,
+    // domaine Task 3) se numérotent à la suite, LIMIT/OFFSET en dernier.
+    let mut next_param = 5usize;
+    if meta_filter.is_some() {
+        filter.push_str(&format!(" AND d.metadata @> ${next_param}::jsonb"));
+        next_param += 1;
+    }
+    if domains.is_some() {
+        filter.push_str(&format!(
+            " AND (t.domain = 'both' OR t.domain = ANY(${next_param}::text[]))"
+        ));
+        next_param += 1;
+    }
+    let limit_i = next_param;
+    let offset_i = next_param + 1;
     let rows = {
         let rows_sql = format!(
             "{SELECT_DOCUMENT} WHERE {filter} \
@@ -722,6 +872,10 @@ pub async fn list_documents_sql(
             .bind(&params.type_id)
             .bind(&params.status)
             .bind(&pattern);
+        // Binds dans l'ordre d'apparition des clauses optionnelles.
+        if let Some(meta) = &meta_filter {
+            query = query.bind(meta);
+        }
         if let Some(list) = domains {
             query = query.bind(list);
         }
@@ -745,6 +899,9 @@ pub async fn list_documents_sql(
                 .bind(&params.type_id)
                 .bind(&params.status)
                 .bind(&pattern);
+            if let Some(meta) = &meta_filter {
+                count = count.bind(meta);
+            }
             if let Some(list) = domains {
                 count = count.bind(list);
             }
@@ -861,7 +1018,8 @@ fn document_not_found() -> Response {
 
 /// Champs optionnels PUT : absent = inchangé, null = remis à NULL,
 /// valeur = remplacement (shape `{titre?, date_debut?, date_fin?, notes?,
-/// person_id?, type_id?}` du plan).
+/// person_id?, type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
+/// `retention_until?` (DATE future libre, manager), `metadata?` (revalidé)).
 #[derive(Debug, Default, Deserialize)]
 struct DocumentUpdate {
     #[serde(default, deserialize_with = "dual_option")]
@@ -876,6 +1034,12 @@ struct DocumentUpdate {
     person_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     type_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    status: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    retention_until: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option_json")]
+    metadata: Option<Option<Value>>,
 }
 
 /// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
@@ -884,6 +1048,15 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Variante JSON pour `metadata` (Task 4) : absent → None (inchangé) ;
+/// null → Some(None) (remise à NULL) ; valeur JSON → Some(Some(v)).
+fn dual_option_json<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Value>::deserialize(deserializer).map(Some)
 }
 
 async fn update_document(
@@ -931,6 +1104,63 @@ async fn update_document(
             Ok(date) => Some(Some(date)),
             Err(response) => return response,
         },
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    // ---- status (v2 Task 4) : 4 états → 422 sinon (miroir PATCH).
+    if let Some(Some(status)) = &input.status {
+        if !DOCUMENT_STATUSES.contains(&status.as_str()) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": [{
+                    "type": "enum",
+                    "loc": ["body", "status"],
+                    "msg": "Input should be 'brouillon', 'en_attente_signature', 'actif' or 'archive'",
+                    "input": status,
+                    "ctx": {"expected": "'brouillon', 'en_attente_signature', 'actif' or 'archive'"},
+                }]})),
+            )
+                .into_response();
+        }
+    }
+
+    // ---- retention_until (v2 Task 4) : DATE future libre (manager) —
+    //         parse 422 miroir v1, passé → 422 « doit être une date
+    //         future » ; null → prolongation retirée.
+    let new_retention_until = match &input.retention_until {
+        Some(Some(raw)) => match parse_date("retention_until", raw) {
+            Ok(date) if date > Utc::now().date_naive() => Some(Some(date)),
+            Ok(_) => {
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "retention_until doit être une date future".to_string(),
+                )
+            }
+            Err(response) => return response,
+        },
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    // ---- metadata (v2 Task 4) : REVALIDÉE au PUT (objet, profondeur, clés,
+    //         taille — miroir upload) ; null → remise à NULL.
+    let new_metadata = match &input.metadata {
+        Some(Some(value)) => {
+            let serialized = match serde_json::to_string(value) {
+                Ok(text) => text,
+                Err(err) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("Metadata invalide : sérialisation impossible ({err})"),
+                    )
+                }
+            };
+            match validate_metadata(&serialized, state.cfg.ged_metadata_max_bytes) {
+                Ok(valid) => Some(Some(valid)),
+                Err(message) => return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message),
+            }
+        }
         Some(None) => Some(None),
         None => None,
     };
@@ -1014,9 +1244,13 @@ async fn update_document(
     };
     let date_debut = new_date_debut.unwrap_or(row.date_debut);
     let date_fin = new_date_fin.unwrap_or(row.date_fin);
+    let status = input.status.clone().flatten().unwrap_or(row.status.clone());
+    let retention_until = new_retention_until.unwrap_or(row.retention_until);
+    let metadata = new_metadata.unwrap_or(row.metadata.clone());
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
-         person_id = $6, type_id = $7, updated_at = NOW() \
+         person_id = $6, type_id = $7, status = $8, retention_until = $9, metadata = $10, \
+         updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -1026,6 +1260,9 @@ async fn update_document(
     .bind(&notes)
     .bind(&new_person_id)
     .bind(&new_type_id)
+    .bind(&status)
+    .bind(retention_until)
+    .bind(&metadata)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {
@@ -1061,17 +1298,17 @@ async fn patch_status(
     guard: RoleGuard,
     Json(input): Json<StatusInput>,
 ) -> Response {
-    // Validation body (enum) → 422 shape pydantic loc ["body","status"].
-    // (v1 : actif|archive — l'extension 4 états est la Task 4.)
-    if input.status != "actif" && input.status != "archive" {
+    // Validation body (enum, v2 Task 4 : 4 états) → 422 shape pydantic
+    // loc ["body","status"] — miroir v1.
+    if !DOCUMENT_STATUSES.contains(&input.status.as_str()) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({"detail": [{
                 "type": "enum",
                 "loc": ["body", "status"],
-                "msg": "Input should be 'actif' or 'archive'",
+                "msg": "Input should be 'brouillon', 'en_attente_signature', 'actif' or 'archive'",
                 "input": input.status,
-                "ctx": {"expected": "'actif' or 'archive'"},
+                "ctx": {"expected": "'brouillon', 'en_attente_signature', 'actif' or 'archive'"},
             }]})),
         )
             .into_response();

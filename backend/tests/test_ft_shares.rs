@@ -131,14 +131,17 @@ async fn create_person(ctx: &Ctx, nom: &str) -> String {
     body["id"].as_str().unwrap().to_string()
 }
 
-/// Upload un document (contrat sur une fiche) et retourne son id.
+/// Upload un document (contrat sur une fiche) et retourne son id. Le
+/// contenu est dérivé du nom de fichier : deux dépôts ne partagent JAMAIS
+/// le même sha256 (dédoublonnage 409, Task 4 v2).
 async fn upload_document(ctx: &Ctx, person_id: &str, filename: &str) -> String {
+    let content = format!("%PDF-1.4 contrat de test ({filename})").into_bytes();
     let parts: Vec<MpPart> = vec![
         file_part(
             "files",
             filename,
             "application/pdf",
-            b"%PDF-1.4 contrat de test".to_vec(),
+            content,
         ),
         text_part("person_id", person_id),
         text_part("type_id", SEED_CONTRAT),
@@ -320,7 +323,10 @@ async fn share_document_pushes_multipart() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(bytes.as_ref(), b"%PDF-1.4 contrat de test");
+    assert_eq!(
+        bytes.as_ref(),
+        b"%PDF-1.4 contrat de test (contrat-dupont.pdf)"
+    );
 
     ctx.teardown().await;
 }
@@ -354,7 +360,10 @@ async fn share_ft_down_503_no_row() {
     )
     .await;
     assert_eq!(status, 200, "document intact");
-    assert_eq!(bytes.as_ref(), b"%PDF-1.4 contrat de test");
+    assert_eq!(
+        bytes.as_ref(),
+        b"%PDF-1.4 contrat de test (contrat-martin.pdf)"
+    );
 
     ctx.teardown().await;
 }

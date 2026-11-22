@@ -37,9 +37,9 @@ use wiremock::MockServer;
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 19 clés exactes (les 15 colonnes documents + person_* et
-/// type_* du JOIN) — `stored_path` JAMAIS exposé (plan Task 7, shape unique
-/// réutilisée par Tasks 8/10/11/12).
+/// DocumentItem : 22 clés exactes (les 15 colonnes documents + search_status/
+/// retention_until/metadata v2 Task 4 + person_* et type_* du JOIN) —
+/// `stored_path` JAMAIS exposé (shape unique, Tasks 8/10/11/12).
 fn assert_document_item_shape(item: &Value) {
     let obj = item.as_object().expect("objet DocumentItem");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -52,11 +52,14 @@ fn assert_document_item_shape(item: &Value) {
             "date_fin",
             "filename",
             "id",
+            "metadata",
             "mime_type",
             "notes",
             "person_id",
             "person_nom",
             "person_prenom",
+            "retention_until",
+            "search_status",
             "sha256",
             "size_bytes",
             "status",

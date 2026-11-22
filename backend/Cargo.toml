@@ -39,6 +39,8 @@ sqlx = { version = "0.8", default-features = false, features = [
     "postgres",
     "chrono",
     "macros",
+    # JSONB documents.metadata (Task 4 v2 : bind/decode serde_json::Value).
+    "json",
 ] }
 
 [dev-dependencies]
