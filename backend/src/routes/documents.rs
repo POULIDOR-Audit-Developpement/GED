@@ -1,0 +1,2260 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Documents — upload multipart, liste filtrée, download, cycle de vie
+//! (Task 7, plan 2026-11-20-ged-am), spec GED §4 (documents), §5 (API) et
+//! §8 (confinement + stream download).
+//!
+//! - Rôles (miroir persons/document_types) : GET + download =
+//!   `require_role(USER)` en `route_layer` ; POST/PUT/PATCH/DELETE =
+//!   sous-router `require_role(MANAGER)` — 401/403 byte-exact hub-client.
+//! - `DocumentItem` : shape unique du plan (15 colonnes documents + person_*
+//!   et type_* du JOIN), centralisée dans [`document_item_json`] et
+//!   réutilisée par Tasks 8/10/11/12 ; `stored_path` JAMAIS exposé.
+//! - Upload (ordre de validations FIXÉ par le plan, FIX I-1 streaming) :
+//!   lecture multipart STREAMÉE (chunks → fichier temporaire sous
+//!   UPLOADS_DIR, taille + SHA-256 incrémentaux — jamais d'octets complets
+//!   en RAM) avec abort early au fil des parts : nb fichiers > limite (422
+//!   « Trop de fichiers ») ou taille > limite (422 « Fichier trop
+//!   volumineux ») arrêtent la lecture dès détection. Puis dates → type
+//!   existe (404) → fiche existe (404) → cohérence applies_to/kind (422),
+//!   toutes AVANT tout déplacement de temporaire. Enfin
+//!   [`crate::storage::build_stored_path`] (chemin serveur confiné),
+//!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
+//!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
+//!   Arborescence UUID pure (spec v2 §4) :
+//!   `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ;
+//!   documents généraux (person_id NULL) → `kind="general"`,
+//!   `person_id="none"` (cohérence fixée une fois pour toutes, pinée par
+//!   test).
+//! - Download : stream (ReaderStream, pas de lecture complète en mémoire,
+//!   spec §8) ; fichier absent du volume → 404 « Document introuvable »,
+//!   jamais 500.
+//! - Soft delete : `deleted_at=NOW()`, fichier conservé (purge manuelle
+//!   admin ultérieure, spec §5). Tout document deleted est invisible
+//!   (listes, détail fiche, download, mutations).
+//! - Versioning chaîné NON destructif (Task 8 v2, spec §8) : champ
+//!   multipart optionnel `parent_document_id` — parent inexistant ou
+//!   soft-deleted → 422 ; garde anti-cycle DÉFENSIVE (la chaîne est
+//!   insert-only, la garde ne protège qu'une base altérée) : remontée
+//!   récursive des ancêtres plafonnée à [`VERSION_CHAIN_CAP`] → 422
+//!   « Cycle de versions détecté » si l'id du nouveau document apparaît
+//!   dans la chaîne ou si le cap est atteint. `GET
+//!   /api/documents/{id}/versions` (layer USER) : remontée au root puis
+//!   descendants, filtrés par habilitations (clause canonique), réponse
+//!   `{items: [DocumentItem… par created_at ASC], root_id}`.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path as StdPath;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::multipart::{Field, Multipart};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::CONTENT_DISPOSITION;
+use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post, put};
+use axum::{Extension, Json, Router};
+use chrono::{NaiveDate, Utc};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio_util::io::ReaderStream;
+use tracing::{error, warn};
+
+use hub_client::auth::{require_role, RoleGuard, RoleLevel};
+use hub_client::state::AppState;
+
+use super::detail_response;
+use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
+use crate::extraction::truncate_text;
+use crate::meili::MeiliClient;
+use crate::storage;
+
+// ---------------------------------------------------------------------------
+// Rétention — recalculateurs (Task 5 v2, spec v2)
+// ---------------------------------------------------------------------------
+
+/// Formule canonique de rétention (spéc v2) :
+/// `retention_until = (COALESCE(date_fin, date_debut, created_at::date) +
+/// make_interval(years => t.retention_years))::date`.
+///
+/// Ordre des bases explicite : **`date_fin` → `date_debut` → `created_at`**
+/// (clôture du document, sinon date du document, sinon création). La « date
+/// du document » du plan est portée par la colonne `date_debut` du schéma
+/// v1 (la migration 002 appliquée ne définit pas de colonne
+/// `document_date` — résolution validée par le contrôleur). `retention_years NULL` → `make_interval(years =>
+/// NULL)` propage NULL : un type sans durée n'est JAMAIS purgé
+/// automatiquement (aucun filtre supplémentaire nécessaire).
+const RETENTION_FORMULA: &str = "(COALESCE(d.date_fin, d.date_debut, d.created_at::date) + \
+     make_interval(years => t.retention_years))::date";
+
+/// Recalcule `retention_until` d'UN document (hook upload / PUT dates
+/// changées). Best-effort côté hooks : l'écriture primaire reste la source
+/// de vérité, l'échec est loggé (rétention NULL = jamais purgée = sûr).
+pub async fn recompute_for_document(
+    pool: &sqlx::PgPool,
+    document_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE documents d SET retention_until = {RETENTION_FORMULA} \
+         FROM document_types t WHERE d.type_id = t.id AND d.id = $1"
+    ))
+    .bind(document_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Recalcule les documents SANS dates d'une fiche à sa CLÔTURE (soft
+/// delete `actif=false`) : base = date de clôture (`NOW()::date`) — SQL
+/// canonique du plan (Task 5), `document_date` portée par `date_debut`.
+pub async fn recompute_for_person_closure(
+    pool: &sqlx::PgPool,
+    person_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE documents SET retention_until = \
+         (NOW()::date + make_interval(years => t.retention_years))::date \
+         FROM document_types t \
+         WHERE documents.type_id = t.id AND documents.person_id = $1 \
+         AND documents.date_fin IS NULL AND documents.date_debut IS NULL",
+    )
+    .bind(person_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Recalcule TOUS les documents d'un type (hook PUT type : `retention_years`
+/// changé) — la formule canonique s'applique à chaque ligne du type.
+pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE documents d SET retention_until = {RETENTION_FORMULA} \
+         FROM document_types t WHERE d.type_id = t.id AND t.id = $1"
+    ))
+    .bind(type_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
+// Routeur — GET/download gated USER, écritures gated MANAGER (sous-router)
+// ---------------------------------------------------------------------------
+
+/// Routeur documents — fusionné dans [`super::ged_router`].
+pub fn documents_router(state: Arc<AppState>) -> Router {
+    // Lecture (user) : liste, RECHERCHE à facettes (Task 7, route statique
+    // — matchit la priorise sur `/{id}`), détail, download.
+    let read = Router::new()
+        .route("/api/documents", get(list_documents))
+        .route("/api/documents/search", get(search_documents))
+        .route("/api/documents/{id}", get(document_detail))
+        .route("/api/documents/{id}/versions", get(document_versions))
+        .route("/api/documents/{id}/download", get(download_document))
+        .route_layer(Extension(require_role(RoleLevel::USER)));
+    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire.
+    let write = Router::new()
+        .route("/api/documents", post(upload_documents))
+        .route(
+            "/api/documents/{id}",
+            put(update_document).delete(delete_document),
+        )
+        .route("/api/documents/{id}/reindex", post(reindex_document))
+        .route("/api/documents/{id}/status", patch(patch_status))
+        .route_layer(Extension(require_role(RoleLevel::MANAGER)))
+        // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
+        // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
+        // multipart (en-têtes, boundaries).
+        .layer(DefaultBodyLimit::max(
+            (state.cfg.ged_max_file_size_bytes.saturating_mul(
+                state.cfg.ged_max_files_per_upload as u64,
+            ) as usize)
+                .saturating_add(1_048_576),
+        ));
+    read.merge(write).with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Représentation — DocumentItem, shape UNIQUE (Tasks 8/10/11/12)
+// ---------------------------------------------------------------------------
+
+/// Ligne document + champs des JOIN (miroir SELECT_DOCUMENT) — jamais
+/// sérialisée directement : passer par [`document_item_json`].
+#[derive(Debug, sqlx::FromRow)]
+pub struct DocumentRow {
+    pub id: String,
+    pub person_id: Option<String>,
+    pub type_id: String,
+    pub titre: String,
+    pub filename: String,
+    pub stored_path: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub status: String,
+    pub date_debut: Option<NaiveDate>,
+    pub date_fin: Option<NaiveDate>,
+    pub notes: Option<String>,
+    pub uploaded_by: String,
+    pub deleted_at: Option<chrono::DateTime<Utc>>,
+    pub created_at: chrono::DateTime<Utc>,
+    pub updated_at: chrono::DateTime<Utc>,
+    pub search_status: String,
+    pub retention_until: Option<NaiveDate>,
+    pub metadata: Option<Value>,
+    pub person_nom: Option<String>,
+    pub person_prenom: Option<String>,
+    /// `kind` de la fiche liée (LEFT JOIN — NULL pour un document général).
+    /// v2 Task 7 : projeté par SELECT_DOCUMENT, consommé par le doc Meili.
+    pub person_kind: Option<String>,
+    pub type_code: String,
+    pub type_libelle: String,
+    /// Domaine métier du type (`rh` | `medicosocial` | `both`) — v2 Task 7,
+    /// consommé par le doc Meili (facet `domain`).
+    pub type_domain: String,
+}
+
+/// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
+/// PATCH, deadlines Task 8) — LEFT JOIN persons (document général) +
+/// JOIN document_types. `pub` : partagée avec `routes::deadlines` (une
+/// seule définition, shape DocumentItem unique). v2 (Task 4) : +
+/// `search_status` (worker Task 6, défaut colonne 'pending'),
+/// `retention_until` (Task 5) et `metadata` (JSONB).
+pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
+     d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
+     d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
+     d.search_status, d.retention_until, d.metadata, \
+     p.nom AS person_nom, p.prenom AS person_prenom, p.kind AS person_kind, \
+     t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
+     FROM documents d \
+     LEFT JOIN persons p ON p.id = d.person_id \
+     JOIN document_types t ON t.id = d.type_id";
+
+/// Shape `DocumentItem` du plan — centralisée UNE fois, utilisée partout
+/// (stored_path volontairement absent : jamais exposé, spec §8). v2
+/// (Task 4) : + `search_status`, `retention_until`, `metadata`.
+pub fn document_item_json(row: &DocumentRow) -> Value {
+    json!({
+        "id": row.id,
+        "person_id": row.person_id,
+        "type_id": row.type_id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "mime_type": row.mime_type,
+        "size_bytes": row.size_bytes,
+        "sha256": row.sha256,
+        "status": row.status,
+        "date_debut": row.date_debut.map(|d| d.to_string()),
+        "date_fin": row.date_fin.map(|d| d.to_string()),
+        "notes": row.notes,
+        "uploaded_by": row.uploaded_by,
+        "created_at": row.created_at.to_rfc3339(),
+        "updated_at": row.updated_at.to_rfc3339(),
+        "search_status": row.search_status,
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "metadata": row.metadata,
+        "person_nom": row.person_nom,
+        "person_prenom": row.person_prenom,
+        "type_code": row.type_code,
+        "type_libelle": row.type_libelle,
+    })
+}
+
+/// Shape du DOCUMENT Meilisearch (Task 7, spec v2 §7) — id = id SQL
+/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `domain`
+/// portant le cloisonnement (champ indexé attendu par le filtre serveur
+/// `domain IN [...]`, la facette `domain` et le front `facets?.domain` —
+/// review finale C1 : un nom « type_domain » n'était ciblé par AUCUN
+/// filterableAttribute → recherche vide pour tout utilisateur habilité),
+/// `text_content` pour le plein-texte. Chaque attribut de
+/// [`crate::meili::FILTERABLE_ATTRIBUTES`] doit exister ici (pin
+/// `pushed_doc_exposes_all_filterable_attributes`).
+/// `text_content` doit être PRÉ-TRONQUÉ par l'appelant à
+/// `ged_text_max_bytes` ([`crate::extraction::truncate_text`] — la
+/// fonction reste sans cfg pour miroir la signature du plan ; le texte
+/// complet reste en base, source de vérité).
+pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
+    let person_name = format!(
+        "{} {}",
+        row.person_nom.as_deref().unwrap_or_default(),
+        row.person_prenom.as_deref().unwrap_or_default(),
+    )
+    .trim()
+    .to_string();
+    json!({
+        "id": row.id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "person_id": row.person_id,
+        "person_name": person_name,
+        "person_kind": row.person_kind,
+        "type_code": row.type_code,
+        "type_libelle": row.type_libelle,
+        "domain": row.type_domain,
+        "status": row.status,
+        "date_debut": row.date_debut.map(|d| d.to_string()),
+        "date_fin": row.date_fin.map(|d| d.to_string()),
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "created_at": row.created_at.to_rfc3339(),
+        "text_content": text_content,
+    })
+}
+
+/// Statuts de cycle de vie d'un document (v2 — 4 états, contrainte
+/// `documents_status_check` migration 002).
+const DOCUMENT_STATUSES: [&str; 4] = [
+    "brouillon",
+    "en_attente_signature",
+    "actif",
+    "archive",
+];
+
+/// Validation metadata (Task 4, spec v2) : objet JSON, profondeur ≤ 3,
+/// clés ≤ 64 caractères, sérialisation ≤ `max_bytes` (config
+/// GED_METADATA_MAX_BYTES, défaut 8192). Erreur → message → 422 côté
+/// handler (Review Focus 3 : JSON hostile → 422 propre, jamais panic).
+pub fn validate_metadata(raw: &str, max_bytes: usize) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(raw)
+        .map_err(|err| format!("Metadata invalide : JSON attendu ({err})"))?;
+    if !value.is_object() {
+        return Err("Metadata invalide : objet JSON attendu".to_string());
+    }
+    if metadata_depth(&value) > 3 {
+        return Err("Metadata invalide : profondeur maximum 3".to_string());
+    }
+    if metadata_longest_key(&value) > 64 {
+        return Err("Metadata invalide : clés de 64 caractères maximum".to_string());
+    }
+    let serialized = serde_json::to_string(&value)
+        .map_err(|err| format!("Metadata invalide : sérialisation impossible ({err})"))?;
+    if serialized.len() > max_bytes {
+        return Err(format!(
+            "Metadata trop volumineuse : {} octets (maximum {max_bytes})",
+            serialized.len()
+        ));
+    }
+    Ok(value)
+}
+
+/// Profondeur de nidification d'une valeur JSON (objet/tableau = 1 niveau,
+/// scalaire = 0) — la racine objet compte pour 1.
+fn metadata_depth(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            1 + map.values().map(metadata_depth).max().unwrap_or(0)
+        }
+        Value::Array(items) => {
+            1 + items.iter().map(metadata_depth).max().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Longueur de la PLUS LONGUE clé (tous niveaux confondus).
+fn metadata_longest_key(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, child)| {
+                key.len().max(metadata_longest_key(child))
+            })
+            .max()
+            .unwrap_or(0),
+        Value::Array(items) => items
+            .iter()
+            .map(metadata_longest_key)
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn db_error(context: &str, err: sqlx::Error) -> Response {
+    error!("❌ {context}: {err}");
+    detail_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Opération impossible : {err}"),
+    )
+}
+
+/// Documents ACTIFS d'une fiche (branchement GET /api/persons/{id}) — tri
+/// date_fin ASC NULLS LAST puis created_at DESC (contrat du plan Task 7).
+/// Cloisonnement v2 (Task 3) : `domains` = habilitations du porteur du
+/// token (`allowed_domains`) — `Some([])` → aucune ligne (fail-closed,
+/// sans requête), sinon clause domaine (types `both` toujours visibles).
+pub async fn documents_for_person(
+    pool: &sqlx::PgPool,
+    person_id: &str,
+    domains: Option<&Vec<String>>,
+) -> Result<Vec<DocumentRow>, sqlx::Error> {
+    if let Some(list) = domains {
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+    // $2 = habilitations (la requête JOIN déjà `t` via SELECT_DOCUMENT).
+    let mut sql = format!(
+        "{SELECT_DOCUMENT} WHERE d.person_id = $1 AND d.deleted_at IS NULL"
+    );
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+    }
+    sql.push_str(" ORDER BY d.date_fin ASC NULLS LAST, d.created_at DESC, d.id DESC");
+    let mut query = sqlx::query_as::<_, DocumentRow>(&sql).bind(person_id);
+    if let Some(list) = domains {
+        query = query.bind(list);
+    }
+    query.fetch_all(pool).await
+}
+
+// ---------------------------------------------------------------------------
+// Validation partagée — dates, cohérence type/kind (upload ET PUT)
+// ---------------------------------------------------------------------------
+
+/// Parse une date ISO `YYYY-MM-DD` (NaiveDate) — erreur → 422
+/// `{"detail":"Date invalide : {champ}"}` (contrat du plan Task 7).
+fn parse_date(field: &str, raw: &str) -> Result<NaiveDate, Response> {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| {
+        detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Date invalide : {field}"),
+        )
+    })
+}
+
+/// Vérifie la cohérence (applies_to du type, kind de la fiche ou None pour
+/// un document général) — Ok(()) ou la réponse 422 exacte du plan
+/// (fiche : « Type incohérent : « {code} » ne s'applique pas aux fiches
+/// {kind} » ; général : « Type requis : les documents généraux exigent un
+/// type « both » »).
+fn check_coherence(applies_to: &str, code: &str, kind: Option<&str>) -> Result<(), Response> {
+    let ok = match kind {
+        Some(kind) => applies_to == "both" || applies_to == kind,
+        None => applies_to == "both",
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(match kind {
+            Some(kind) => detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Type incohérent : « {code} » ne s'applique pas aux fiches {kind}"),
+            ),
+            None => detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Type requis : les documents généraux exigent un type « both »".to_string(),
+            ),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/documents — upload multipart STREAMÉ (manager)
+// ---------------------------------------------------------------------------
+
+/// Cap de profondeur des remontées récursives de la chaîne de versions
+/// (Task 8, spec §8 — ceinture de sécurité : une chaîne de 100+ niveaux est
+/// traitée comme suspecte, JAMAIS parcourue au-delà — aucune boucle
+/// infinie possible, même sur base altérée).
+const VERSION_CHAIN_CAP: i64 = 100;
+
+/// Garde anti-cycle défensive (Task 8, spec §8) : remonte la chaîne des
+/// ancêtres du parent visé (`WITH RECURSIVE`, plafonnée à
+/// [`VERSION_CHAIN_CAP`]) — `true` (→ 422 côté appelant) si l'id du NOUVEAU
+/// document (généré avant INSERT) apparaît dans la chaîne OU si le cap est
+/// atteint. En nominal la chaîne est insert-only donc sans cycle : la garde
+/// ne protège qu'une base altérée (Review Focus 4 : 422, jamais de boucle
+/// infinie).
+async fn version_cycle_detected(
+    pool: &sqlx::PgPool,
+    parent_id: &str,
+    new_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let (chain_size, contains_new): (i64, bool) = sqlx::query_as(
+        "WITH RECURSIVE chain AS (\
+             SELECT id, parent_document_id, 1 AS depth \
+             FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d.id, d.parent_document_id, c.depth + 1 \
+             FROM documents d JOIN chain c ON d.id = c.parent_document_id \
+             WHERE c.depth < $3) \
+         SELECT count(*)::bigint, COALESCE(bool_or(id = $2), false) FROM chain",
+    )
+    .bind(parent_id)
+    .bind(new_id)
+    .bind(VERSION_CHAIN_CAP)
+    .fetch_one(pool)
+    .await?;
+    Ok(contains_new || chain_size >= VERSION_CHAIN_CAP)
+}
+
+/// Fichier streamé du multipart (FIX I-1 — mémoire) : le contenu est écrit
+/// au fil des chunks dans un fichier temporaire posé SOUS UPLOADS_DIR (même
+/// volume que la destination finale → persistance par rename, jamais de
+/// copie cross-device), la taille et le SHA-256 sont comptés de façon
+/// incrémentale. Les octets complets ne passent JAMAIS par la RAM (le
+/// conteneur est limité à 512 Mo, un dépôt peut porter ~500 Mo).
+struct UploadFile {
+    filename: String,
+    mime_type: Option<String>,
+    temp: tempfile::NamedTempFile,
+    size_bytes: u64,
+    sha256: String,
+}
+
+/// Digest SHA-256 → hexadécimal minuscule (64 caractères — `CHAR(64)` en
+/// base, même format que [`crate::storage::sha256_hex`]).
+fn finalize_sha256(hasher: Sha256) -> String {
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Stream UNE part `files` vers un fichier temporaire : chunk par chunk
+/// (`field.chunk()` — jamais `field.bytes()`), compteur d'octets + SHA-256
+/// incrémentaux. Dépassement de `max_size` → `Err(422 « Fichier trop
+/// volumineux »)` SANS lire la suite du flux (abort early ; le temporaire
+/// est supprimé par son drop). Erreur de lecture multipart → 422 « Requête
+/// multipart invalide » ; erreur d'écriture disque → 500 « Écriture du
+/// document impossible ».
+async fn stream_field_to_temp(
+    uploads_dir: &str,
+    field: &mut Field<'_>,
+    max_size: u64,
+) -> Result<UploadFile, Response> {
+    let filename = field.file_name().unwrap_or_default().to_string();
+    let mime_type = field.content_type().map(str::to_string);
+
+    // Temporaire sous UPLOADS_DIR (idempotent, base créée au début du
+    // handler) — supprimé automatiquement en cas d'abandon.
+    let temp = match tempfile::Builder::new()
+        .prefix(".ged-upload-")
+        .tempfile_in(uploads_dir)
+    {
+        Ok(temp) => temp,
+        Err(err) => {
+            error!("❌ Fichier temporaire impossible : {err}");
+            return Err(detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Écriture du document impossible".to_string(),
+            ));
+        }
+    };
+
+    let mut hasher = Sha256::new();
+    let mut size_bytes: u64 = 0;
+    let mut oversize: Option<u64> = None;
+    loop {
+        match field.chunk().await {
+            Ok(Some(chunk)) => {
+                size_bytes = size_bytes.saturating_add(chunk.len() as u64);
+                if size_bytes > max_size {
+                    // Abort early : la suite du flux n'est PAS lue — le
+                    // champ est droppé avec la requête, le temporaire avec lui.
+                    oversize = Some(size_bytes);
+                    break;
+                }
+                hasher.update(&chunk);
+                if let Err(err) = temp.as_file().write_all(&chunk) {
+                    error!("❌ Écriture chunk temporaire : {err}");
+                    return Err(detail_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Écriture du document impossible".to_string(),
+                    ));
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                error!("❌ Lecture fichier multipart : {err}");
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Requête multipart invalide".to_string(),
+                ));
+            }
+        }
+    }
+
+    if let Some(size) = oversize {
+        let mo = size as f64 / 1_048_576.0;
+        let max_mo = max_size as f64 / 1_048_576.0;
+        return Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "Fichier trop volumineux : {filename} ({mo:.1} Mo, maximum {max_mo:.0} Mo)"
+            ),
+        ));
+    }
+
+    Ok(UploadFile {
+        filename,
+        mime_type,
+        temp,
+        size_bytes,
+        sha256: finalize_sha256(hasher),
+    })
+}
+
+async fn upload_documents(
+    State(state): State<Arc<AppState>>,
+    guard: RoleGuard,
+    mut multipart: Multipart,
+) -> Response {
+    let max_files = state.cfg.ged_max_files_per_upload;
+    let max_size = state.cfg.ged_max_file_size_bytes;
+
+    // Base uploads en place AVANT de poser les temporaires (idempotent —
+    // elle existe déjà au boot et dans les tests, ceinture + bretelles).
+    if let Err(err) = tokio::fs::create_dir_all(&state.cfg.uploads_dir).await {
+        error!("❌ Création répertoire uploads : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Écriture du document impossible".to_string(),
+        );
+    }
+
+    // ---- 1. Lecture STREAMÉE des parties (aucun accès DB avant le
+    //         comptage — l'ordre des validations du plan fixe le comptage EN
+    //         PREMIER). FIX I-1 : chaque `files` va sur disque au fil des
+    //         chunks ; les deux limites (nb fichiers, taille par fichier)
+    //         abortent DÈS la part excédentaire, sans lire la suite.
+    let mut files: Vec<UploadFile> = Vec::new();
+    let mut fields: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                error!("❌ Multipart invalide : {err}");
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Requête multipart invalide".to_string(),
+                );
+            }
+        };
+        let name = field.name().unwrap_or_default().to_string();
+        if name == "files" {
+            // Comptage au fil des parts : dès la part excédentaire (n°
+            // max_files + 1), on abandonne SANS lire la suite — n est donc
+            // le compteur à la détection, pas le total déclaré.
+            if files.len() >= max_files {
+                let n = files.len() + 1;
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Trop de fichiers : {n} (maximum {max_files})"),
+                );
+            }
+            match stream_field_to_temp(&state.cfg.uploads_dir, &mut field, max_size).await {
+                Ok(file) => files.push(file),
+                Err(response) => return response,
+            }
+        } else {
+            let value = field.text().await.unwrap_or_default();
+            fields.insert(name, value);
+        }
+    }
+
+    // ---- 2. Fichier d'au moins une part ? (la limite de nb fichiers est
+    //         déjà appliquée au fil de l'eau).
+    if files.is_empty() {
+        return detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Aucun fichier reçu".to_string(),
+        );
+    }
+
+    // ---- 3. Dates (validation de body, avant les accès DB).
+    let date_debut = match fields.get("date_debut") {
+        Some(raw) if !raw.is_empty() => match parse_date("date_debut", raw) {
+            Ok(date) => Some(date),
+            Err(response) => return response,
+        },
+        _ => None,
+    };
+    let date_fin = match fields.get("date_fin") {
+        Some(raw) if !raw.is_empty() => match parse_date("date_fin", raw) {
+            Ok(date) => Some(date),
+            Err(response) => return response,
+        },
+        _ => None,
+    };
+
+    // ---- 3bis. Metadata (Task 4 v2) : champ optionnel `metadata` (string
+    //         JSON) validé AVANT tout accès DB/écriture — 422 « Metadata
+    //         … » si hostile (objet, profondeur ≤ 3, clés ≤ 64 car.,
+    //         sérialisation ≤ GED_METADATA_MAX_BYTES).
+    let metadata = match fields.get("metadata").filter(|m| !m.is_empty()) {
+        Some(raw) => match validate_metadata(raw, state.cfg.ged_metadata_max_bytes) {
+            Ok(value) => Some(value),
+            Err(message) => {
+                return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message);
+            }
+        },
+        None => None,
+    };
+
+    // ---- 3ter. Parent de versioning (Task 8 v2, spec §8) : champ
+    //         optionnel `parent_document_id` — 422 « Document parent
+    //         introuvable » si inexistant, « Document parent supprimé » si
+    //         soft-deleted (miroir style v1, RIEN écrit). La garde
+    //         anti-cycle défensive, qui exige l'id du NOUVEAU document, est
+    //         posée par fichier juste avant l'INSERT (version_cycle_detected).
+    let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
+        Some(raw) => {
+            let parent_row = sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, String)>(
+                "SELECT deleted_at, type_id FROM documents WHERE id = $1",
+            )
+            .bind(raw)
+            .fetch_optional(&state.pool)
+            .await;
+            let parent_type_id = match parent_row {
+                Ok(Some((None, type_id))) => type_id,
+                Ok(Some((Some(_), _))) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Document parent supprimé".to_string(),
+                    );
+                }
+                Ok(None) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Document parent introuvable".to_string(),
+                    );
+                }
+                Err(err) => return db_error("Upload lecture parent", err),
+            };
+            // Cloisonnement du parent (review finale minor 8) : un parent
+            // hors habilitations ne peut pas servir de racine de version —
+            // 403 « Domaine non habilité » AVANT toute écriture (miroir
+            // download/PUT ; sinon un manager rh chaînerait un avenant sur
+            // un doc médico invisible). La garde prend le TYPE du parent
+            // (même contrat que download/PUT). Les messages 422 distincts
+            // ci-dessus restent (oracle d'existence : Minor, ledgeré).
+            if let Err(response) = ensure_document_allowed(
+                &state.pool,
+                guard.payload(),
+                &state.cfg.app_slug,
+                &parent_type_id,
+            )
+            .await
+            {
+                return response;
+            }
+            Some(raw.clone())
+        }
+        None => None,
+    };
+
+    // ---- 4. Type existe (404 « Type introuvable »).
+    let type_id = match fields.get("type_id") {
+        Some(id) if !id.is_empty() => id.clone(),
+        _ => {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": [{
+                    "type": "missing",
+                    "loc": ["body", "type_id"],
+                    "msg": "Field required",
+                    "input": Value::Null,
+                    "ctx": {},
+                }]})),
+            )
+                .into_response();
+        }
+    };
+    let (type_code, applies_to, type_domain) =
+        match sqlx::query_as::<_, (String, String, String)>(
+            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+        )
+        .bind(&type_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+            Err(err) => return db_error("Upload lecture type", err),
+        };
+
+    // ---- 5. Fiche existe si fournie (404 « Fiche introuvable ») —
+    //         document général sinon (person_id NULL).
+    let person_id = fields.get("person_id").filter(|id| !id.is_empty()).cloned();
+    let person_kind: Option<String> = match &person_id {
+        Some(pid) => match sqlx::query_as::<_, (String,)>(
+            "SELECT kind FROM persons WHERE id = $1",
+        )
+        .bind(pid)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some((kind,))) => Some(kind),
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string()),
+            Err(err) => return db_error("Upload lecture fiche", err),
+        },
+        None => None,
+    };
+
+    // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit).
+    if let Err(response) =
+        check_coherence(&applies_to, &type_code, person_kind.as_deref())
+    {
+        return response;
+    }
+
+    // ---- 6bis. Cloisonnement (Task 3 v2, fail-closed) : le domaine du type
+    //         visé doit être habilité (types « both » visibles par tout
+    //         habilité ; admin/service bypassent). 403 AVANT toute écriture.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if !type_allowed(domains.as_ref(), &type_domain) {
+        return detail_response(
+            StatusCode::FORBIDDEN,
+            "Domaine non habilité".to_string(),
+        );
+    }
+
+    // ---- 6ter. Dédoublonnage sha256 (Task 4 v2) : TOUT le batch est refusé
+    //         (409) si UN hash existe déjà en base (non soft-deleted) —
+    //         vérifié AVANT toute écriture de fichier/INSERT (décision
+    //         contrôleur : jamais de fichiers persistés puis annulés).
+    let hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
+    let duplicates = sqlx::query_as::<_, (String,)>(
+        "SELECT id FROM documents WHERE sha256 = ANY($1) AND deleted_at IS NULL",
+    )
+    .bind(&hashes)
+    .fetch_all(&state.pool)
+    .await;
+    match duplicates {
+        Ok(rows) if !rows.is_empty() => {
+            let existing: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "detail": "Document identique déjà présent",
+                    "existing_document_id": existing,
+                })),
+            )
+                .into_response();
+        }
+        Ok(_) => {}
+        Err(err) => return db_error("Dédoublonnage upload", err),
+    }
+
+    // ---- 7. Écriture finale (chemin serveur confiné, spec §8) + INSERT.
+    //         FIX I-1 : la taille par fichier a DÉJÀ été appliquée pendant
+    //         le streaming (abort early 422) — ici les temporaires (validés,
+    //         empreinte et taille connus) rejoignent leur chemin final par
+    //         rename, PUIS l'INSERT. Arbo UUID pure (spec v2 §4)
+    //         {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ — document
+    //         général : kind="general", person_id="none" (cohérence fixée,
+    //         pinée test).
+    let storage_kind = person_kind.clone().unwrap_or_else(|| "general".to_string());
+    let storage_person = person_id.clone().unwrap_or_else(|| "none".to_string());
+    let base = StdPath::new(&state.cfg.uploads_dir);
+    let titre = fields
+        .get("titre")
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .unwrap_or_default();
+    let notes = fields.get("notes").filter(|n| !n.is_empty()).cloned();
+    let uploaded_by = guard.payload().sub.clone();
+
+    let mut created_ids: Vec<String> = Vec::with_capacity(files.len());
+    for file in files {
+        let doc_id = uuid::Uuid::new_v4().to_string();
+        // Garde anti-cycle défensive (Task 8, spec §8) : le parent visé ne
+        // doit avoir AUCUNE chaîne d'ancêtres contenant l'id du NOUVEAU
+        // document, ni atteindre le cap de profondeur — 422 AVANT toute
+        // écriture de fichier/INSERT.
+        if let Some(pid) = &parent_id {
+            match version_cycle_detected(&state.pool, pid, &doc_id).await {
+                Ok(true) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Cycle de versions détecté".to_string(),
+                    );
+                }
+                Ok(false) => {}
+                Err(err) => return db_error("Garde anti-cycle", err),
+            }
+        }
+        // Nommage UUID pur (spec v2 §4) : nom = id serveur + extension
+        // sûre (le nom original n'entre plus dans le chemin) ; partition
+        // année/mois du dépôt.
+        let ext = storage::safe_extension(&file.filename);
+        let full = match storage::build_stored_path(
+            base,
+            &storage_kind,
+            &storage_person,
+            &type_code,
+            &doc_id,
+            &ext,
+            Utc::now().date_naive(),
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                error!("⛔ Chemin refusé (confinement) : {err}");
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Nom de fichier invalide".to_string(),
+                );
+            }
+        };
+        // Validations passées → le temporaire rejoint son chemin final par
+        // rename (même volume ; la cible n'existe jamais : doc_id uuid v4).
+        // Répertoires parents créés d'abord (miroir write_document : l'arbo
+        // {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ n'existe pas au
+        // premier dépôt).
+        // En cas d'échec, le temporaire est supprimé par le drop de
+        // l'erreur de persistance.
+        if let Some(parent) = full.parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                error!("❌ Création répertoires document ({parent:?}) : {err}");
+                return detail_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Écriture du document impossible".to_string(),
+                );
+            }
+        }
+        if let Err(err) = file.temp.persist(&full) {
+            error!("❌ Persistance document ({full:?}) : {err}");
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Écriture du document impossible".to_string(),
+            );
+        }
+        // stored_path en base = chemin RELATIF sous UPLOADS_DIR (spec §4) ;
+        // le handler re-résout sous UPLOADS_DIR au download (jamais l'inverse).
+        let stored_path = full
+            .strip_prefix(base)
+            .unwrap_or(&full)
+            .to_string_lossy()
+            .to_string();
+        let sha256 = file.sha256;
+        let size_bytes = file.size_bytes as i64;
+        let inserted = sqlx::query(
+            "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+             mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
+             metadata, parent_document_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+        )
+        .bind(&doc_id)
+        .bind(&person_id)
+        .bind(&type_id)
+        // titre défaut : nom de fichier (du dépôt, sinon filename nettoyé).
+        .bind(if titre.is_empty() {
+            &file.filename
+        } else {
+            &titre
+        })
+        .bind(&file.filename)
+        .bind(&stored_path)
+        .bind(&file.mime_type)
+        .bind(size_bytes)
+        .bind(&sha256)
+        .bind(date_debut)
+        .bind(date_fin)
+        .bind(&notes)
+        .bind(&uploaded_by)
+        .bind(&metadata)
+        .bind(&parent_id)
+        .execute(&state.pool)
+        .await;
+        if let Err(err) = inserted {
+            // DB échouée → rollback best-effort du fichier (contrat du plan).
+            error!("❌ INSERT document : {err} — rollback fichier {stored_path}");
+            let _ = storage::delete_document(&full);
+            return db_error("Insertion document", err);
+        }
+        // Hook rétention (Task 5) : chaque doc inséré voit sa date de purge
+        // calculée (type + date_fin/date_debut/created_at). Best-effort :
+        // l'échec est loggé, la ligne reste (retention NULL = jamais purgée).
+        if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
+            error!("❌ Recalcul rétention ({doc_id}) : {err}");
+        }
+        // File d'ingestion (Task 7, spec v2 §6) : chaque dépôt enqueue
+        // l'extraction — le worker la consommera puis enchaînera le sync
+        // Meilisearch. Best-effort : l'échec est loggé, le document reste
+        // en `search_status='pending'` (rattrapable par POST
+        // /api/documents/{id}/reindex).
+        let job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+        )
+        .bind(&job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue job extract ({doc_id}) : {err}");
+        }
+        created_ids.push(doc_id);
+    }
+
+    // ---- 9. 201 = tableau nu des DocumentItem créés (relecture JOIN pour
+    //         person_*/type_*), ordre de dépôt conservé.
+    let rows = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = ANY($1)"
+    ))
+    .bind(&created_ids)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let by_id: HashMap<&str, &DocumentRow> =
+                rows.iter().map(|row| (row.id.as_str(), row)).collect();
+            let items: Vec<Value> = created_ids
+                .iter()
+                .filter_map(|id| by_id.get(id.as_str()).copied())
+                .map(document_item_json)
+                .collect();
+            (StatusCode::CREATED, Json(json!(items))).into_response()
+        }
+        Err(err) => db_error("Relecture documents créés", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents — liste filtrée paginée (user)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    person_id: Option<String>,
+    type_id: Option<String>,
+    status: Option<String>,
+    q: Option<String>,
+    meta: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+const PAGE_SIZE_DEFAULT: i64 = 20;
+const PAGE_SIZE_CAP: i64 = 100;
+
+/// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
+/// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
+/// `from_query` (défaut 20, cap 100 silencieux — contrat du plan).
+#[derive(Debug, Default)]
+pub struct ListParams {
+    pub person_id: Option<String>,
+    pub type_id: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    /// Filtre containment JSONB (v2 Task 4) : `meta=<JSON>` →
+    /// `d.metadata @> <JSON>::jsonb`.
+    pub meta: Option<String>,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+impl ListParams {
+    /// Parse/valide le filtre `meta` (JSON invalide → `Err(422 propre)`,
+    /// jamais panic — miroir Review Focus 3).
+    pub fn meta_filter(&self) -> Result<Option<Value>, Response> {
+        match &self.meta {
+            Some(raw) if !raw.is_empty() => match serde_json::from_str::<Value>(raw) {
+                Ok(value) => Ok(Some(value)),
+                Err(err) => Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("Meta invalide : JSON attendu ({err})"),
+                )),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    pub fn from_query(query: &ListQuery) -> Self {
+        ListParams {
+            person_id: query.person_id.clone(),
+            type_id: query.type_id.clone(),
+            status: query.status.clone(),
+            q: query.q.clone(),
+            meta: query.meta.clone(),
+            page: query.page.filter(|p| *p >= 1).unwrap_or(1),
+            page_size: query
+                .page_size
+                .filter(|s| *s >= 1)
+                .unwrap_or(PAGE_SIZE_DEFAULT)
+                .min(PAGE_SIZE_CAP),
+        }
+    }
+}
+
+/// Requête de liste AVEC filtres — extraite de `list_documents` (Task 3 v2)
+/// pour être réutilisée par le repli dégradé Task 7 (recherche SQL sans
+/// Meilisearch). `domains` = habilitations du porteur du token :
+/// - `None` (admin/service) → aucun filtrage ;
+/// - `Some([])` → liste vide SANS requête (fail-closed) ;
+/// - `Some(liste)` → clause domaine (types `both` toujours visibles,
+///   `$n::text[]` = paramètre positionné entre les filtres et LIMIT).
+/// Retourne `(items, total)` — la shape paginée reste côté appelant.
+pub async fn list_documents_sql(
+    pool: &sqlx::PgPool,
+    params: &ListParams,
+    domains: Option<&Vec<String>>,
+) -> Result<(Vec<Value>, i64), Response> {
+    if let Some(list) = domains {
+        if list.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+    }
+    let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
+    let offset = (params.page - 1) * params.page_size;
+    let meta_filter = params.meta_filter()?;
+    let mut filter = "d.deleted_at IS NULL \
+         AND ($1::text IS NULL OR d.person_id = $1) \
+         AND ($2::text IS NULL OR d.type_id = $2) \
+         AND ($3::text IS NULL OR d.status = $3) \
+         AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
+         OR (p.nom || ' ' || p.prenom) ILIKE $4)"
+        .to_string();
+    // Paramètres positionnels : les clauses optionnelles (meta @> Task 4,
+    // domaine Task 3) se numérotent à la suite, LIMIT/OFFSET en dernier.
+    let mut next_param = 5usize;
+    if meta_filter.is_some() {
+        filter.push_str(&format!(" AND d.metadata @> ${next_param}::jsonb"));
+        next_param += 1;
+    }
+    if domains.is_some() {
+        filter.push_str(&format!(
+            " AND (t.domain = 'both' OR t.domain = ANY(${next_param}::text[]))"
+        ));
+        next_param += 1;
+    }
+    let limit_i = next_param;
+    let offset_i = next_param + 1;
+    let rows = {
+        let rows_sql = format!(
+            "{SELECT_DOCUMENT} WHERE {filter} \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i} OFFSET ${offset_i}"
+        );
+        let mut query = sqlx::query_as::<_, DocumentRow>(&rows_sql)
+            .bind(&params.person_id)
+            .bind(&params.type_id)
+            .bind(&params.status)
+            .bind(&pattern);
+        // Binds dans l'ordre d'apparition des clauses optionnelles.
+        if let Some(meta) = &meta_filter {
+            query = query.bind(meta);
+        }
+        if let Some(list) = domains {
+            query = query.bind(list);
+        }
+        query
+            .bind(params.page_size)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
+    };
+    match rows {
+        Ok(items) => {
+            // Le compte partage le WHERE (JOIN document_types requis par la
+            // clause domaine ; FK 1:1 → aucune multiplication de lignes).
+            let count_sql = format!(
+                "SELECT count(*) FROM documents d \
+                 LEFT JOIN persons p ON p.id = d.person_id \
+                 JOIN document_types t ON t.id = d.type_id WHERE {filter}"
+            );
+            let mut count = sqlx::query_as::<_, (i64,)>(&count_sql)
+                .bind(&params.person_id)
+                .bind(&params.type_id)
+                .bind(&params.status)
+                .bind(&pattern);
+            if let Some(meta) = &meta_filter {
+                count = count.bind(meta);
+            }
+            if let Some(list) = domains {
+                count = count.bind(list);
+            }
+            let total = count.fetch_one(pool).await.unwrap_or((0,));
+            Ok((
+                items.iter().map(document_item_json).collect::<Vec<_>>(),
+                total.0,
+            ))
+        }
+        Err(err) => Err(db_error("Liste documents", err)),
+    }
+}
+
+async fn list_documents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+    guard: RoleGuard,
+) -> Response {
+    let params = ListParams::from_query(&query);
+    // Cloisonnement fail-closed (Task 3 v2) : habilitations en base, bypass
+    // admin/service — `Some([])` → page vide sans requête.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    match list_documents_sql(&state.pool, &params, domains.as_ref()).await {
+        Ok((items, total)) => Json(json!({
+            "items": items,
+            "total": total,
+            "page": params.page,
+            "page_size": params.page_size,
+        }))
+        .into_response(),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id}/download — stream fichier (user)
+// ---------------------------------------------------------------------------
+
+async fn download_document(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+
+    // Cloisonnement (Task 3 v2, décision contrôleur : GET direct hors
+    // domaine → 403, pas 404) — l'id absent reste 404 au-dessus.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // Résolution sous UPLOADS_DIR (stored_path = chemin relatif, généré
+    // serveur) ; fichier absent du volume → 404 (jamais 500, contrat Task 7).
+    let full = StdPath::new(&state.cfg.uploads_dir).join(&row.stored_path);
+    let file = match tokio::fs::File::open(&full).await {
+        Ok(file) => file,
+        Err(err) => {
+            error!("⚠️ Fichier introuvable sur le volume ({full:?}) : {err}");
+            return document_not_found();
+        }
+    };
+
+    let mime = row
+        .mime_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, mime.parse().expect("mime header"));
+    // filename original, échappé pour Content-Disposition ; si non-ASCII,
+    // repli sur le nom stocké (nettoyé, ASCII).
+    let mut disposition_name = row.filename.replace(['"', '\\'], "_");
+    if !disposition_name.is_ascii() {
+        disposition_name = storage::sanitize_filename(&row.filename);
+    }
+    headers.insert(
+        CONTENT_DISPOSITION,
+        format!("attachment; filename=\"{disposition_name}\"")
+            .parse()
+            .expect("disposition header"),
+    );
+
+    // Stream (spec §8 : pas de lecture complète en mémoire).
+    let stream = ReaderStream::new(file);
+    let mut response = Body::from_stream(stream).into_response();
+    *response.headers_mut() = headers;
+    response
+}
+
+fn document_not_found() -> Response {
+    detail_response(StatusCode::NOT_FOUND, "Document introuvable".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// PUT /api/documents/{id} — métadonnées + re-validation cohérence (manager)
+// ---------------------------------------------------------------------------
+
+/// Champs optionnels PUT : absent = inchangé, null = remis à NULL,
+/// valeur = remplacement (shape `{titre?, date_debut?, date_fin?, notes?,
+/// person_id?, type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
+/// `retention_until?` (DATE future libre, manager), `metadata?` (revalidé)).
+#[derive(Debug, Default, Deserialize)]
+struct DocumentUpdate {
+    #[serde(default, deserialize_with = "dual_option")]
+    titre: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    date_debut: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    date_fin: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    notes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    person_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    type_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    status: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    retention_until: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option_json")]
+    metadata: Option<Option<Value>>,
+}
+
+/// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
+fn dual_option<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Variante JSON pour `metadata` (Task 4) : absent → None (inchangé) ;
+/// null → Some(None) (remise à NULL) ; valeur JSON → Some(Some(v)).
+fn dual_option_json<'de, D>(deserializer: D) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Value>::deserialize(deserializer).map(Some)
+}
+
+async fn update_document(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+    Json(input): Json<DocumentUpdate>,
+) -> Response {
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+
+    // Cloisonnement (Task 3 v2) : document hors habilitations → 403
+    // (fail-closed, miroir download), avant toute écriture.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // ---- dates fournies : parse AVANT toute écriture (422 « Date invalide »).
+    let new_date_debut = match &input.date_debut {
+        Some(Some(raw)) => match parse_date("date_debut", raw) {
+            Ok(date) => Some(Some(date)),
+            Err(response) => return response,
+        },
+        Some(None) => Some(None),
+        None => None,
+    };
+    let new_date_fin = match &input.date_fin {
+        Some(Some(raw)) => match parse_date("date_fin", raw) {
+            Ok(date) => Some(Some(date)),
+            Err(response) => return response,
+        },
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    // ---- status (v2 Task 4) : 4 états → 422 sinon (miroir PATCH).
+    if let Some(Some(status)) = &input.status {
+        if !DOCUMENT_STATUSES.contains(&status.as_str()) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": [{
+                    "type": "enum",
+                    "loc": ["body", "status"],
+                    "msg": "Input should be 'brouillon', 'en_attente_signature', 'actif' or 'archive'",
+                    "input": status,
+                    "ctx": {"expected": "'brouillon', 'en_attente_signature', 'actif' or 'archive'"},
+                }]})),
+            )
+                .into_response();
+        }
+    }
+
+    // ---- retention_until (v2 Task 4) : DATE future libre (manager) —
+    //         parse 422 miroir v1, passé → 422 « doit être une date
+    //         future » ; null → prolongation retirée.
+    let new_retention_until = match &input.retention_until {
+        Some(Some(raw)) => match parse_date("retention_until", raw) {
+            Ok(date) if date > Utc::now().date_naive() => Some(Some(date)),
+            Ok(_) => {
+                return detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "retention_until doit être une date future".to_string(),
+                )
+            }
+            Err(response) => return response,
+        },
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    // ---- metadata (v2 Task 4) : REVALIDÉE au PUT (objet, profondeur, clés,
+    //         taille — miroir upload) ; null → remise à NULL.
+    let new_metadata = match &input.metadata {
+        Some(Some(value)) => {
+            let serialized = match serde_json::to_string(value) {
+                Ok(text) => text,
+                Err(err) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("Metadata invalide : sérialisation impossible ({err})"),
+                    )
+                }
+            };
+            match validate_metadata(&serialized, state.cfg.ged_metadata_max_bytes) {
+                Ok(valid) => Some(Some(valid)),
+                Err(message) => return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message),
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+
+    // ---- titre fourni non vide (422 pydantic loc ["body","titre"]).
+    if let Some(Some(titre)) = &input.titre {
+        if titre.is_empty() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"detail": [{
+                    "type": "string_too_short",
+                    "loc": ["body", "titre"],
+                    "msg": "String should have at least 1 character",
+                    "input": "",
+                    "ctx": {"min_length": 1},
+                }]})),
+            )
+                .into_response();
+        }
+    }
+
+    // ---- PAIRE EFFECTIVE (person, type) : fournie sinon existante, puis
+    //         re-validation complète cohérence (contrat du plan Task 7).
+    let new_type_id = match &input.type_id {
+        Some(v) => v.clone().unwrap_or_default(),
+        None => row.type_id.clone(),
+    };
+    let new_person_id = match &input.person_id {
+        Some(v) => v.clone(),
+        None => row.person_id.clone(),
+    };
+
+    let (type_code, applies_to, new_type_domain) =
+        match sqlx::query_as::<_, (String, String, String)>(
+            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+        )
+        .bind(&new_type_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+            Err(err) => return db_error("Édition lecture type", err),
+        };
+    let person_kind: Option<String> = match &new_person_id {
+        Some(pid) => match sqlx::query_as::<_, (String,)>(
+            "SELECT kind FROM persons WHERE id = $1",
+        )
+        .bind(pid)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some((kind,))) => Some(kind),
+            Ok(None) => {
+                return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string())
+            }
+            Err(err) => return db_error("Édition lecture fiche", err),
+        },
+        None => None,
+    };
+    if let Err(response) = check_coherence(&applies_to, &type_code, person_kind.as_deref()) {
+        return response;
+    }
+
+    // Cloisonnement (Task 3 v2) : le type CIBLE doit être habilité (miroir
+    // upload, après check_coherence) — déplacement hors domaine → 403.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if !type_allowed(domains.as_ref(), &new_type_domain) {
+        return detail_response(
+            StatusCode::FORBIDDEN,
+            "Domaine non habilité".to_string(),
+        );
+    }
+
+    // ---- UPDATE ciblé (seuls les champs fournis changent).
+    let titre = input.titre.clone().flatten().unwrap_or(row.titre.clone());
+    let notes = match &input.notes {
+        Some(v) => v.clone(),
+        None => row.notes.clone(),
+    };
+    let date_debut = new_date_debut.unwrap_or(row.date_debut);
+    let date_fin = new_date_fin.unwrap_or(row.date_fin);
+    let status = input.status.clone().flatten().unwrap_or(row.status.clone());
+    let retention_until = new_retention_until.unwrap_or(row.retention_until);
+    let metadata = new_metadata.unwrap_or(row.metadata.clone());
+    let updated = sqlx::query(
+        "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
+         person_id = $6, type_id = $7, status = $8, retention_until = $9, metadata = $10, \
+         updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .bind(&titre)
+    .bind(date_debut)
+    .bind(date_fin)
+    .bind(&notes)
+    .bind(&new_person_id)
+    .bind(&new_type_id)
+    .bind(&status)
+    .bind(retention_until)
+    .bind(&metadata)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = updated {
+        return db_error("Mise à jour document", err);
+    }
+
+    // Hook rétention (Task 5, ruling contrôleur étendu) : recalcule si une
+    // date effective change OU si le type change (la source
+    // `retention_years` du document est alors différente — sans recalcul la
+    // valeur resterait STALE sur l'ancienne durée). Un PUT titre/notes/
+    // metadata/status/retention_until seul n'écrase JAMAIS la prolongation
+    // manuelle.
+    if date_debut != row.date_debut
+        || date_fin != row.date_fin
+        || new_type_id != row.type_id
+    {
+        if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
+            error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
+        }
+    }
+
+    // 200 = DocumentItem à jour (relecture JOIN).
+    match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => Json(document_item_json(&row)).into_response(),
+        Ok(None) => document_not_found(),
+        Err(err) => db_error("Relecture document", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PATCH /api/documents/{id}/status — actif ↔ archive (manager)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct StatusInput {
+    status: String,
+}
+
+async fn patch_status(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+    Json(input): Json<StatusInput>,
+) -> Response {
+    // Validation body (enum, v2 Task 4 : 4 états) → 422 shape pydantic
+    // loc ["body","status"] — miroir v1.
+    if !DOCUMENT_STATUSES.contains(&input.status.as_str()) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"detail": [{
+                "type": "enum",
+                "loc": ["body", "status"],
+                "msg": "Input should be 'brouillon', 'en_attente_signature', 'actif' or 'archive'",
+                "input": input.status,
+                "ctx": {"expected": "'brouillon', 'en_attente_signature', 'actif' or 'archive'"},
+            }]})),
+        )
+            .into_response();
+    }
+
+    // Cloisonnement (Task 3 v2) : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) puis UPDATE ciblé — miroir download/PUT.
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    let updated = sqlx::query(
+        "UPDATE documents SET status = $2, updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .bind(&input.status)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => return document_not_found(),
+        Err(err) => return db_error("Changement statut", err),
+    }
+
+    match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => Json(document_item_json(&row)).into_response(),
+        Ok(None) => document_not_found(),
+        Err(err) => db_error("Relecture document", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DELETE /api/documents/{id} — soft delete, fichier conservé (manager)
+// ---------------------------------------------------------------------------
+
+async fn delete_document(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Cloisonnement (Task 3 v2) : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) avant le soft delete.
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    let done = sqlx::query(
+        "UPDATE documents SET deleted_at = NOW(), updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .execute(&state.pool)
+    .await;
+    match done {
+        Ok(result) if result.rows_affected() == 1 => {
+            // Retrait de l'index Meilisearch best-effort (Task 7, ruling 7 :
+            // cohérent avec la purge du sweep) — l'échec est loggé, JAMAIS
+            // bloquant (le rebuild admin — WIPE de l'index puis re-push,
+            // review finale I2 — réconcilie au pire les entrées orphelines).
+            let client = MeiliClient::from_cfg(&state.cfg);
+            if let Err(err) = client.delete_doc(&doc_id).await {
+                warn!("⚠️ Retrait Meili ({doc_id}) impossible : {err}");
+            }
+            Json(json!({ "message": "Document supprimé" })).into_response()
+        }
+        Ok(_) => document_not_found(),
+        Err(err) => db_error("Suppression document", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/search — recherche Meilisearch à facettes (Task 7,
+// layer USER) : filtre domaine INJECTÉ SERVEUR, repli SQL dégradé
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    type_code: Option<String>,
+    domain: Option<String>,
+    status: Option<String>,
+    person_id: Option<String>,
+    person_kind: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+/// Facettes canoniques de la recherche (spec v2 §5).
+const SEARCH_FACETS: [&str; 3] = ["type_code", "domain", "status"];
+
+/// Échappe une valeur de filtre Meilisearch (chaîne JSON) — une valeur
+/// entrante contenant des guillemets ne peut pas casser la syntaxe du
+/// filtre (miroir du confinement SQL `$n` paramétré).
+fn meili_quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+async fn search_documents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+    guard: RoleGuard,
+) -> Response {
+    // Mêmes défauts/caps que la liste v1 (page 1, page_size 20, cap 100
+    // silencieux).
+    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
+    let page_size = query
+        .page_size
+        .filter(|s| *s >= 1)
+        .unwrap_or(PAGE_SIZE_DEFAULT)
+        .min(PAGE_SIZE_CAP);
+
+    // Cloisonnement fail-closed (Task 3) : habilitations → filtre domaine
+    // INJECTÉ SERVEUR (jamais pris dans la query, clause miroir SQL avec
+    // les types « both » toujours visibles) ; `Some([])` → réponse vide
+    // DIRECTE, sans appel Meili (ruling 5, cohérence fail-closed B).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!({
+                "items": [], "total": 0, "page": page, "page_size": page_size,
+                "facets": {}, "degraded": false,
+            }))
+            .into_response();
+        }
+    }
+
+    // Filtre Meilisearch : habilitations d'abord, puis filtres user
+    // (valeurs échappées — jamais interpolées telles quelles).
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(list) = &domains {
+        let quoted: Vec<String> = list.iter().map(|d| meili_quote(d)).collect();
+        // Miroir de la clause SQL canonique (domain.rs) : les types « both »
+        // restent visibles à tout utilisateur HABILITÉ. Sans ce OR, les
+        // documents de types both (contrat/avenant/justificatif — seedés)
+        // seraient invisibles en recherche pour tout user habilité (gap
+        // adjacent du C1, révélé par la recette in-container).
+        clauses.push(format!(
+            "(domain IN [{}] OR domain = {})",
+            quoted.join(", "),
+            meili_quote("both")
+        ));
+    }
+    if let Some(value) = query.type_code.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("type_code = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.domain.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("domain = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.status.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("status = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.person_id.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("person_id = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("person_kind = {}", meili_quote(value)));
+    }
+    let mut body = json!({
+        "q": query.q.as_deref().unwrap_or_default(),
+        "facets": SEARCH_FACETS,
+        "page": page,
+        "hitsPerPage": page_size,
+    });
+    if !clauses.is_empty() {
+        body["filter"] = json!(clauses.join(" AND "));
+    }
+
+    let client = MeiliClient::from_cfg(&state.cfg);
+    match client.search(body).await {
+        Ok(result) => {
+            // Mapping canonique du contrat : items = hits, total =
+            // totalHits, facets = facetDistribution, degraded = false.
+            let items = result.get("hits").cloned().unwrap_or_else(|| json!([]));
+            let total = result
+                .get("totalHits")
+                .and_then(Value::as_i64)
+                .or_else(|| result.get("estimatedTotalHits").and_then(Value::as_i64))
+                .unwrap_or(0);
+            let facets = result
+                .get("facetDistribution")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Json(json!({
+                "items": items, "total": total, "page": page, "page_size": page_size,
+                "facets": facets, "degraded": false,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            // Panne/timeout Meili → repli [`list_documents_sql`] (q en `q`
+            // param v1, type_code résolu en type_id, domaine appliqué) +
+            // `degraded: true` — JAMAIS de 500 (Review Focus 2).
+            warn!("⚠️ Recherche Meili indisponible — repli SQL dégradé : {err}");
+            let type_id = match query.type_code.as_deref().filter(|c| !c.is_empty()) {
+                Some(code) => {
+                    sqlx::query_as::<_, (String,)>(
+                        "SELECT id FROM document_types WHERE code = $1",
+                    )
+                    .bind(code)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(id,)| id)
+                }
+                None => None,
+            };
+            let params = ListParams {
+                person_id: query.person_id.clone(),
+                type_id,
+                status: query.status.clone(),
+                q: query.q.clone(),
+                meta: None,
+                page,
+                page_size,
+            };
+            match list_documents_sql(&state.pool, &params, domains.as_ref()).await {
+                Ok((items, total)) => Json(json!({
+                    "items": items, "total": total, "page": page, "page_size": page_size,
+                    "facets": {}, "degraded": true,
+                }))
+                .into_response(),
+                Err(response) => response,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id} — détail + aperçu text_content (Task 7, ruling 6 :
+// gap spec §10 — la v1 n'a AUCUNE route détail)
+// ---------------------------------------------------------------------------
+
+/// Longueur de l'aperçu `text_content` (ruling 6 : 10 000 CARACTÈRES — le
+/// texte complet reste en base ET dans Meilisearch).
+const TEXT_PREVIEW_CHARS: usize = 10_000;
+
+async fn document_detail(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    // Cloisonnement (Task 3, miroir download) : hors domaine → 403.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    let mut item = document_item_json(&row);
+    // Aperçu tronqué à 10 000 caractères (`chars().take` — frontière de
+    // caractère sûre, jamais de panic multioctet) ; le texte COMPLET reste
+    // en base (source de vérité, spec v2 §7).
+    let preview: Option<String> =
+        sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT text_content FROM documents WHERE id = $1",
+        )
+        .bind(&doc_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(text,)| text)
+        .map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect());
+    item["text_content"] = json!(preview);
+    Json(item).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id}/versions — chaîne de versioning (Task 8 v2,
+// layer USER) : remontée au root (WITH RECURSIVE ascendant, cap 100) puis
+// descendants, filtrés par habilitations, réponse `{items: [DocumentItem…
+// par created_at ASC], root_id}` (spec §8)
+// ---------------------------------------------------------------------------
+
+async fn document_versions(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Document visé : 404 absent/soft-deleted (miroir download), 403 hors
+    // habilitations (garde ensure_document_allowed, décision contrôleur :
+    // GET direct hors domaine → 403).
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // Cloisonnement fail-closed (Task 3 v2) : Some([]) → chaîne vide SANS
+    // requête (la garde ci-dessus aurait déjà répondu 403 — ceinture).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!({ "items": [], "root_id": Value::Null })).into_response();
+        }
+    }
+
+    // 1. Remontée au ROOT (WITH RECURSIVE ascendant, plafonnée à
+    //    VERSION_CHAIN_CAP — spec §8 : une base altérée ne peut JAMAIS
+    //    provoquer de boucle infinie ; le root est le maillon le plus
+    //    profond de la remontée). Les maillons soft-deleted restent
+    //    traversés (la chaîne ne se casse pas — leur visibilité est traitée
+    //    au filtre final).
+    let root = sqlx::query_as::<_, (String,)>(
+        "WITH RECURSIVE chain AS (\
+             SELECT id, parent_document_id, 1 AS depth \
+             FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d.id, d.parent_document_id, c.depth + 1 \
+             FROM documents d JOIN chain c ON d.id = c.parent_document_id \
+             WHERE c.depth < $2) \
+         SELECT id FROM chain ORDER BY depth DESC LIMIT 1",
+    )
+    .bind(&doc_id)
+    .bind(VERSION_CHAIN_CAP)
+    .fetch_one(&state.pool)
+    .await;
+    let root_id = match root {
+        Ok((id,)) => id,
+        Err(err) => return db_error("Remontée versions", err),
+    };
+
+    // 2. Descendants du root (WITH RECURSIVE descendant, même cap
+    //    défensif) + documents ACTIFS filtrés par habilitations (clause
+    //    canonique : types `both` toujours visibles), tri created_at ASC.
+    let mut sql = format!(
+        "WITH RECURSIVE tree AS (\
+             SELECT id, 1 AS depth FROM documents WHERE id = $1 \
+             UNION ALL \
+             SELECT d2.id, t.depth + 1 FROM documents d2 \
+             JOIN tree t ON d2.parent_document_id = t.id WHERE t.depth < $2) \
+         {SELECT_DOCUMENT} \
+         WHERE d.deleted_at IS NULL AND d.id IN (SELECT id FROM tree)"
+    );
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($3::text[]))");
+    }
+    sql.push_str(" ORDER BY d.created_at ASC, d.id ASC");
+    let mut query = sqlx::query_as::<_, DocumentRow>(&sql)
+        .bind(&root_id)
+        .bind(VERSION_CHAIN_CAP);
+    if let Some(list) = &domains {
+        query = query.bind(list);
+    }
+    match query.fetch_all(&state.pool).await {
+        Ok(rows) => Json(json!({
+            "items": rows.iter().map(document_item_json).collect::<Vec<_>>(),
+            "root_id": root_id,
+        }))
+        .into_response(),
+        Err(err) => db_error("Chaîne de versions", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/documents/{id}/reindex — réextraction planifiée (manager)
+// ---------------------------------------------------------------------------
+
+async fn reindex_document(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Cloisonnement (miroir PUT/PATCH) : ligne lue d'abord (404 absent,
+    // 403 hors habilitations) avant toute écriture.
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // search_status='pending' + INSERT jobs(extract) — le worker
+    // ré-extraira puis enchaînera le sync Meilisearch.
+    let updated = sqlx::query(
+        "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => return document_not_found(),
+        Err(err) => return db_error("Réindexation document", err),
+    }
+    let job_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) = sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+    )
+    .bind(&job_id)
+    .bind(&doc_id)
+    .execute(&state.pool)
+    .await
+    {
+        return db_error("Enqueue réindexation", err);
+    }
+    Json(json!({ "message": "Réindexation planifiée" })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Admin — rebuild complet de l'index (Task 7) + journal des purges RGPD
+// (Task 6), ADMIN en route_layer (byte-exact hub-client)
+// ---------------------------------------------------------------------------
+
+/// Routeur admin recherche/purge-log — fusionné dans [`super::ged_router`].
+pub fn documents_admin_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/admin/search/reindex", post(admin_reindex))
+        .route("/api/admin/purge-log", get(admin_purge_log))
+        .route_layer(Extension(require_role(RoleLevel::ADMIN)))
+        .with_state(state)
+}
+
+/// Taille d'un lot du rebuild (spec v2 §7 : SELECT par lots de 500).
+const REINDEX_BATCH: i64 = 500;
+
+/// Rebuild complet : settings réappliqués (facettes/filtres connus de
+/// Meili), WIPE de l'index (review finale I2, spec v2 §7 : « vide l'index
+/// puis re-push » — les entrées obsolètes, p.ex. soft-deletées pendant une
+/// panne Meili dont le DELETE n'a jamais été délivré, sont éliminées ; le
+/// push seul ne ferait qu'UPSERT les actifs), puis SELECT par lots de 500
+/// (row + text_content) → push. Les documents soft-deleted restent HORS
+/// index.
+async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
+    let client = MeiliClient::from_cfg(&state.cfg);
+    if let Err(err) = client.ensure_settings().await {
+        error!("❌ Rebuild : settings Meili inapplicables : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Recherche indisponible".to_string(),
+        );
+    }
+
+    // WIPE avant le push (I2) : échec → 500 sans push (réindexer sur un
+    // index jamais purgé de ses obsolètes ne réconcilierait rien).
+    if let Err(err) = client.delete_all().await {
+        error!("❌ Rebuild : purge de l'index impossible : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Réindexation impossible".to_string(),
+        );
+    }
+
+    let mut reindexed: i64 = 0;
+    let mut offset: i64 = 0;
+    loop {
+        let rows = match sqlx::query_as::<_, DocumentRow>(&format!(
+            "{SELECT_DOCUMENT} WHERE d.deleted_at IS NULL \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT $1 OFFSET $2"
+        ))
+        .bind(REINDEX_BATCH)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return db_error("Rebuild lecture documents", err),
+        };
+        if rows.is_empty() {
+            break;
+        }
+        // text_content du lot (2e requête, clé = id) — tronqué à
+        // `ged_text_max_bytes` comme le worker (PG reste la source complète).
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let texts: std::collections::HashMap<String, Option<String>> =
+            match sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT id, text_content FROM documents WHERE id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(err) => return db_error("Rebuild lecture textes", err),
+            };
+        let docs: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let truncated = texts
+                    .get(&row.id)
+                    .cloned()
+                    .flatten()
+                    .map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
+                meili_doc_json(row, truncated.as_deref())
+            })
+            .collect();
+        if let Err(err) = client.push(&docs).await {
+            error!("❌ Rebuild : push Meili impossible : {err}");
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Réindexation impossible".to_string(),
+            );
+        }
+        reindexed += docs.len() as i64;
+        offset += REINDEX_BATCH;
+        if (rows.len() as i64) < REINDEX_BATCH {
+            break;
+        }
+    }
+    Json(json!({ "message": format!("{reindexed} documents réindexés") })).into_response()
+}
+
+/// Ligne du journal des purges RGPD (`purge_log` — la ligne documents a
+/// disparu, le journal reste : document_id/titre/filename/person_id/sha256/
+/// retention_until/purged_at/details). `stored_path` volontairement absent.
+#[derive(Debug, sqlx::FromRow)]
+struct PurgeLogRow {
+    id: String,
+    document_id: Option<String>,
+    titre: String,
+    filename: String,
+    person_id: Option<String>,
+    sha256: Option<String>,
+    retention_until: Option<NaiveDate>,
+    purged_at: chrono::DateTime<Utc>,
+    details: Option<Value>,
+}
+
+fn purge_log_json(row: &PurgeLogRow) -> Value {
+    json!({
+        "id": row.id,
+        "document_id": row.document_id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "person_id": row.person_id,
+        "sha256": row.sha256,
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "purged_at": row.purged_at.to_rfc3339(),
+        "details": row.details,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct PurgeLogQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn admin_purge_log(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PurgeLogQuery>,
+    _guard: RoleGuard,
+) -> Response {
+    // Défauts/caps miroir des listes v1 (page 1, page_size 20, cap 100).
+    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
+    let page_size = query
+        .page_size
+        .filter(|s| *s >= 1)
+        .unwrap_or(PAGE_SIZE_DEFAULT)
+        .min(PAGE_SIZE_CAP);
+    let offset = (page - 1) * page_size;
+
+    let rows = sqlx::query_as::<_, PurgeLogRow>(
+        "SELECT id, document_id, titre, filename, person_id, sha256, retention_until, \
+         purged_at, details FROM purge_log ORDER BY purged_at DESC, id DESC \
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let total = sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM purge_log")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or((0,));
+            Json(json!({
+                "items": rows.iter().map(purge_log_json).collect::<Vec<_>>(),
+                "total": total.0,
+                "page": page,
+                "page_size": page_size,
+            }))
+            .into_response()
+        }
+        Err(err) => db_error("Journal des purges", err),
+    }
+}

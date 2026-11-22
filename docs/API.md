@@ -21,10 +21,11 @@ L'API propose une documentation Swagger/OpenAPI interactive :
 4. [Gestion des Rôles](#gestion-des-rôles)
 5. [Items (CRUD)](#items-crud)
 6. [Préférences Utilisateur](#préférences-utilisateur)
-7. [Découverte des Services](#découverte-des-services)
-8. [Machine-to-Machine (M2M)](#machine-to-machine-m2m)
-9. [Tests des Services](#tests-des-services)
-10. [Codes d'erreur](#codes-derreur)
+7. [GED v2 (Documents)](#ged-v2-documents)
+8. [Découverte des Services](#découverte-des-services)
+9. [Machine-to-Machine (M2M)](#machine-to-machine-m2m)
+10. [Tests des Services](#tests-des-services)
+11. [Codes d'erreur](#codes-derreur)
 
 ---
 
@@ -486,6 +487,506 @@ PUT /api/preferences
 | `email_notifications` | bool | true/false | true |
 
 **Réponse** `200 OK` : Préférences mises à jour
+
+---
+
+## 🗂️ GED v2 (Documents)
+
+GED documents clients et salariés (aide à domicile) — backend Rust (axum + sqlx).
+Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
+
+### Concepts v2
+
+| Concept | Détail |
+|---------|--------|
+| **Domaines métier** | Chaque type de document porte `domain` ∈ `rh` \| `medicosocial` \| `both`. Habilitations par utilisateur en base (`user_domains`, table ADMIN). Le cloisonnement est **fail-closed** : aucune ligne en base (ou DB injoignable) → l'utilisateur ne voit **rien** ; les types `both` (ex. contrat) restent visibles à tout utilisateur **habilité** ; tokens service et rôles `admin` bypassent. |
+| **Statuts document** | 4 états : `brouillon`, `en_attente_signature`, `actif`, `archive` (contrainte CHECK en base ; hors liste → 422). |
+| **search_status** | `pending` → `indexed` \| `failed` \| `skipped` — état d'ingestion recherche du worker (extraction texte/OCR puis sync Meilisearch). |
+| **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé, clôture de fiche. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
+| **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères**, sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
+| **Versioning** | Champ `parent_document_id` (upload avenant) : chaîne insert-only. Garde anti-cycle défensive plafonnée à 100 maillons → 422 « Cycle de versions détecté », jamais de boucle infinie. |
+| **Dédoublonnage** | SHA-256 par fichier : tout le batch est refusé **409** si un hash existe déjà en base (hors soft-deleted). |
+| **Pagination** | Listes : `{"items":[…],"total":N,"page":P,"page_size":S}`, `page_size` défaut 20, cap 100 silencieux. |
+| **Recherche** | Meilisearch (réseau interne) ; en cas de panne/timeout → **repli SQL dégradé** `degraded: true`, jamais 500. |
+
+### Shape `DocumentItem`
+
+Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, échéances) —
+`stored_path` jamais exposé :
+
+```json
+{
+  "id": "0d7c2e3a-…",
+  "person_id": "a1b2c3d4-…",
+  "type_id": "e5f6a7b8-…",
+  "titre": "Contrat 2026",
+  "filename": "contrat_martin.pdf",
+  "mime_type": "application/pdf",
+  "size_bytes": 254310,
+  "sha256": "64 caractères hexadécimaux",
+  "status": "actif",
+  "date_debut": "2026-01-15",
+  "date_fin": "2026-12-31",
+  "notes": "Signé le 15/01",
+  "uploaded_by": "j.dupont",
+  "created_at": "2026-11-22T10:30:00+00:00",
+  "updated_at": "2026-11-22T10:30:00+00:00",
+  "search_status": "indexed",
+  "retention_until": "2031-12-31",
+  "metadata": {"numero": "C-2026-042"},
+  "person_nom": "Martin",
+  "person_prenom": "Claire",
+  "type_code": "contrat",
+  "type_libelle": "Contrat"
+}
+```
+
+### Déposer des documents
+
+```http
+POST /api/documents
+```
+
+**Rôle minimum** : `manager` — multipart/form-data.
+
+**Champs du formulaire**
+
+| Champ | Type | Requis | Description |
+|-------|------|--------|-------------|
+| `files` | file | ✅ (1..=10) | Fichiers (≤ `GED_MAX_FILE_SIZE_BYTES`, 50 Mo par défaut) |
+| `type_id` | string | ✅ | Type de document (404 « Type introuvable ») |
+| `person_id` | string | ❌ | Fiche liée ; absent → document **général** (exige un type `applies_to=both`) |
+| `titre` | string | ❌ | Défaut : nom du fichier |
+| `notes` | string | ❌ | Notes libres |
+| `date_debut` | string | ❌ | Date ISO `YYYY-MM-DD` |
+| `date_fin` | string | ❌ | Date ISO `YYYY-MM-DD` |
+| `metadata` | string | ❌ | Objet JSON (règles ci-dessus) |
+| `parent_document_id` | string | ❌ | Parent de version (avenant) |
+
+**Réponse** `201 Created` — tableau nu des `DocumentItem` créés (ordre de dépôt conservé)
+
+```json
+[ { "id": "0d7c2e3a-…", "titre": "Contrat 2026", "search_status": "pending", "…": "…" } ]
+```
+
+**Erreurs possibles**
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
+| `404` | « Type introuvable » / « Fiche introuvable » |
+| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent introuvable », « Document parent supprimé », « Cycle de versions détecté » |
+| `500` | « Écriture du document impossible » (rollback fichier best-effort) |
+
+**Exemple avec cURL**
+
+```bash
+curl -X POST http://localhost:46903/api/documents \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@contrat.pdf;type=application/pdf" \
+  -F "type_id=e5f6a7b8-…" \
+  -F "person_id=a1b2c3d4-…" \
+  -F "titre=Contrat 2026" \
+  -F "date_debut=2026-01-15" \
+  -F 'metadata={"numero":"C-2026-042"}'
+```
+
+### Lister les documents
+
+```http
+GET /api/documents
+```
+
+**Rôle minimum** : `user` — cloisonnement domaine appliqué serveur (200 **vide** si aucune habilitation, jamais 500).
+
+**Paramètres de requête**
+
+| Paramètre | Type | Défaut | Description |
+|-----------|------|--------|-------------|
+| `person_id` | string | — | Documents d'une fiche |
+| `type_id` | string | — | Documents d'un type |
+| `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |
+| `q` | string | — | Contient (ILIKE) sur titre, filename, nom+prénom |
+| `meta` | string | — | JSON de containment : `meta={"numero":"C-2026-042"}` → `metadata @> JSON` (JSON invalide → 422 « Meta invalide ») |
+| `page` | int | 1 | Numéro de page |
+| `page_size` | int | 20 | Par page (cap 100 silencieux) |
+
+**Réponse** `200 OK`
+
+```json
+{
+  "items": [ { "…": "DocumentItem" } ],
+  "total": 42,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+### Rechercher (plein-texte + facettes)
+
+```http
+GET /api/documents/search
+```
+
+**Rôle minimum** : `user` — Meilisearch, filtre domaine **injecté serveur** (jamais pris dans la query).
+
+**Paramètres de requête**
+
+| Paramètre | Type | Description |
+|-----------|------|-------------|
+| `q` | string | Requête plein-texte (titre, filename, nom personne, contenu extrait) |
+| `type_code` | string | Facette type (ex. `contrat`) |
+| `domain` | string | Facette domaine (`rh` \| `medicosocial` — `both` n'est pas une valeur d'index) |
+| `status` | string | Facette statut document |
+| `person_id` | string | Documents d'une fiche |
+| `person_kind` | string | `client` \| `salarie` |
+| `page` / `page_size` | int | Défaut 1 / 20, cap 100 |
+
+**Réponse** `200 OK`
+
+```json
+{
+  "items": [ { "id": "…", "titre": "…", "_formatted": { "…": "…" } } ],
+  "total": 7,
+  "page": 1,
+  "page_size": 20,
+  "facets": {
+    "type_code": { "contrat": 4, "avenant": 3 },
+    "domain": { "rh": 5, "medicosocial": 2 },
+    "status": { "actif": 6, "archive": 1 }
+  },
+  "degraded": false
+}
+```
+
+> **Repli dégradé** : Meilisearch absent/HS/timeout → la même route répond via la
+> requête SQL de liste (mêmes filtres, `q` en ILIKE), `facets: {}` et
+> **`degraded: true`** — jamais de 500.
+
+### Détail d'un document
+
+```http
+GET /api/documents/{id}
+```
+
+**Rôle minimum** : `user`
+
+**Réponse** `200 OK` — `DocumentItem` + aperçu du texte extrait :
+
+```json
+{
+  "…": "DocumentItem",
+  "text_content": "CONTRAT DE TRAVAIL … (aperçu tronqué à 10 000 caractères)"
+}
+```
+
+`text_content` est `null` tant que l'extraction n'a pas tourné ; le texte complet
+reste en base (source de vérité) et dans l'index de recherche.
+
+**Erreurs possibles**
+- `404` : Document introuvable (ou soft-deleted)
+- `403` : Domaine non habilité
+
+### Chaîne de versions
+
+```http
+GET /api/documents/{id}/versions
+```
+
+**Rôle minimum** : `user` — remonte au root de la chaîne puis liste les descendants
+actifs (cloisonnement appliqué), tri `created_at` ASC.
+
+**Réponse** `200 OK`
+
+```json
+{
+  "items": [ { "…": "DocumentItem (root d'abord, versions ensuite)" } ],
+  "root_id": "uuid-du-root"
+}
+```
+
+**Erreurs possibles** : `404` introuvable · `403` hors domaine.
+
+### Télécharger
+
+```http
+GET /api/documents/{id}/download
+```
+
+**Rôle minimum** : `user` — stream (`Content-Type` = mime du document,
+`Content-Disposition: attachment; filename="…"`, jamais de lecture complète en mémoire).
+
+**Erreurs possibles** : `404` document ou fichier introuvable sur le volume ·
+`403` « Domaine non habilité ».
+
+### Modifier un document
+
+```http
+PUT /api/documents/{id}
+```
+
+**Rôle minimum** : `manager` — corps JSON, **tous les champs optionnels** :
+
+| Champ | Sémantique |
+|-------|------------|
+| `titre` | absent = inchangé · `null`/`""` interdit vide (422) |
+| `date_debut`, `date_fin`, `notes`, `person_id`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement |
+| `status` | 4 états (hors liste → 422 shape enum) |
+| `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |
+| `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL |
+
+Un changement de `date_debut`/`date_fin`/`type_id` recalcule automatiquement
+`retention_until` (formulaire canonique) — un PUT metadata/status seul n'écrase
+jamais une prolongation manuelle.
+
+**Réponse** `200 OK` : `DocumentItem` à jour (relecture JOIN).
+
+**Erreurs possibles** : `403` document courant **ou** type cible hors domaine ·
+`404` document/type/fiche introuvable · `422` date invalide, statut hors enum,
+`retention_until` non future, metadata hostile, titre vide, type incohérent avec
+la fiche.
+
+### Changer le statut
+
+```http
+PATCH /api/documents/{id}/status
+```
+
+**Rôle minimum** : `manager`
+
+**Corps de la requête**
+```json
+{ "status": "archive" }
+```
+
+**Réponse** `200 OK` : `DocumentItem` à jour.
+**Erreurs** : `422` hors des 4 états · `404` · `403`.
+
+### Supprimer un document (soft delete)
+
+```http
+DELETE /api/documents/{id}
+```
+
+**Rôle minimum** : `manager` — `deleted_at=NOW()`, fichier conservé (purge RGPD par
+le worker à échéance de `retention_until`) ; retrait de l'index de recherche best-effort.
+
+**Réponse** `200 OK`
+```json
+{ "message": "Document supprimé" }
+```
+
+**Erreurs possibles** : `404` · `403`.
+
+### Réindexer un document
+
+```http
+POST /api/documents/{id}/reindex
+```
+
+**Rôle minimum** : `manager` — repasse `search_status` à `pending` et re-planifie
+l'extraction (utile après un `failed`).
+
+**Réponse** `200 OK`
+```json
+{ "message": "Réindexation planifiée" }
+```
+
+**Erreurs possibles** : `404` · `403`.
+
+### Échéances de contrats
+
+```http
+GET /api/deadlines?days=30
+```
+
+**Rôle minimum** : `user` — documents avec `date_fin` dans la fenêtre (bornes
+**incluses**, dépassées comprises — regroupement « expirés » côté UI). `days` :
+1..365, hors bornes ou non numérique → défaut 30. Cloisonnement domaine appliqué.
+
+**Réponse** `200 OK` : tableau nu de `DocumentItem` trié `date_fin` ASC.
+
+### Types de documents
+
+```http
+GET /api/document-types
+```
+
+**Rôle minimum** : `user` — tableau nu trié `actif DESC, sort_order ASC, code ASC`
+(actifs d'abord pour les sélecteurs d'upload) :
+
+```json
+[
+  {
+    "id": "e5f6a7b8-…",
+    "code": "contrat",
+    "libelle": "Contrat",
+    "applies_to": "both",
+    "sort_order": 10,
+    "actif": true
+  }
+]
+```
+
+> Les colonnes v2 `domain` et `retention_years` ne sont **pas exposées** en
+> lecture : le cloisonnement est appliqué serveur, la durée est visible via
+> `retention_until` des documents.
+
+```http
+PUT /api/document-types/{id}
+```
+
+**Rôle minimum** : `admin` — corps JSON (`code`, `libelle`, `applies_to` requis ;
+`sort_order` optionnel) + champs v2 :
+
+| Champ | Sémantique |
+|-------|------------|
+| `retention_years` | absent = inchangé · `null` = jamais purgée automatiquement · valeur = 1..100 (sinon 422 « retention_years doit être entre 1 et 100 ») |
+
+> `domain` n'est pas modifiable via l'API (géré en base/seed) ; un type est créé
+> avec `domain='both'` et `retention_years` NULL. Un changement de
+> `retention_years` recalcule `retention_until` de **tous** les documents du type.
+
+**Réponse** `200 OK` : type à jour.
+**Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, `applies_to`
+hors enum (« Input should be 'client', 'salarie' or 'both' »), « Code déjà utilisé »,
+`retention_years` hors bornes.
+
+### Partage externe (FileTransfert)
+
+Partage M2M d'un document vers le flux FileTransfert `ged-share` (dépendance
+déclarée `backend/depends.yaml`) — cloisonnement domaine appliqué.
+
+```http
+POST /api/documents/{id}/share-ft      # manager
+GET  /api/ft-shares?document_id=…      # user (historique, récents d'abord)
+GET  /api/ft-shares/{share_id}/refresh # manager (suivi du transfert)
+GET  /api/ft/flux                      # manager (proxy liste des flux FT)
+```
+
+**POST body** : `{"destination_label": "Dépôt NAS ONA"}` → `201`
+
+```json
+{ "share_id": "…", "transfer_id": "…", "status": "queued" }
+```
+
+**GET /api/ft-shares** → tableau nu :
+
+```json
+[
+  {
+    "id": "…",
+    "document_id": "…",
+    "destination_label": "Dépôt NAS ONA",
+    "transfer_id": "…",
+    "status": "queued",
+    "shared_by": "j.dupont",
+    "created_at": "2026-11-22T10:30:00+00:00"
+  }
+]
+```
+
+**GET /api/ft-shares/{share_id}/refresh** → `200 { "share_id": "…", "status": "sent" }`
+(`status` ∈ `queued` \| `sending` \| `sent` \| `dead`, valeur FT).
+
+**Erreurs communes** : `404` document/share introuvable · `403` hors domaine ·
+`503` « FileTransfert injoignable » (découverte, token, réseau ou 4xx/5xx FT —
+**aucune ligne écrite** sur le push, pas de share orpheline).
+
+### Administration
+
+```http
+GET    /api/admin/domains                # liste des habilitations (ADMIN)
+POST   /api/admin/domains                # créer une habilitation (ADMIN)
+DELETE /api/admin/domains/{sub}/{domain} # retirer une habilitation (ADMIN)
+POST   /api/admin/search/reindex         # rebuild complet de l'index (ADMIN)
+GET    /api/admin/purge-log              # journal des purges RGPD (ADMIN)
+```
+
+**GET /api/admin/domains** → tableau nu trié `(sub, domain)` :
+
+```json
+[ { "sub": "j.dupont", "domain": "rh" }, { "sub": "m.robert", "domain": "medicosocial" } ]
+```
+
+**POST /api/admin/domains** — corps `{"sub": "j.dupont", "domain": "rh"}` → `201`
+
+| Code | Body |
+|------|------|
+| `201` | `{ "sub": "j.dupont", "domain": "rh" }` |
+| `409` | « Habilitation déjà présente » (doublon PK) |
+| `422` | « Sub requis : identifiant utilisateur attendu » · « Domaine invalide : rh ou medicosocial attendu » |
+
+**DELETE /api/admin/domains/{sub}/{domain}** → `200 {"message": "Habilitation retirée"}` ·
+`404 « Habilitation introuvable »`.
+
+**POST /api/admin/search/reindex** — réapplique les settings (facettes/filtres) puis
+pousse **tous** les documents actifs par lots de 500 (texte tronqué à
+`GED_TEXT_MAX_BYTES` comme le worker). → `200 {"message": "42 documents réindexés"}` ·
+`500 « Recherche indisponible » / « Réindexation impossible »` (Meili HS — les
+recherches restent en repli SQL dégradé).
+
+**GET /api/admin/purge-log** — `?page=1&page_size=20` (cap 100) :
+
+```json
+{
+  "items": [
+    {
+      "id": "…",
+      "document_id": "…",
+      "titre": "Justificatif 2024",
+      "filename": "justif.pdf",
+      "person_id": "…",
+      "sha256": "…",
+      "retention_until": "2027-01-15",
+      "purged_at": "2027-01-15T03:00:00+00:00",
+      "details": { "reason": "retention_expired" }
+    }
+  ],
+  "total": 3,
+  "page": 1,
+  "page_size": 20
+}
+```
+
+(`stored_path` volontairement absent du journal — la ligne documents a disparu.)
+
+### Codes d'erreur GED v2
+
+| Code | Signification |
+|------|---------------|
+| `401` | Token manquant/invalide (byte-exact hub-client) |
+| `403` | Rôle insuffisant (byte-exact hub-client) **ou** « Domaine non habilité » (cloisonnement) |
+| `404` | Document / type / fiche / share introuvable (soft-deleted inclus) |
+| `409` | Dédoublonnage SHA-256 (`existing_document_id`), habilitation déjà présente, type utilisé par des documents |
+| `422` | Validation : dates, metadata hostile, statut hors enum, `retention_until` non future, cohérence type/fiche, parent/versioning, JSON `meta` invalide |
+| `500` | Erreur serveur (Meili HS sur les routes ADMIN de recherche uniquement — `/search` utilisateur bascule en `degraded`) |
+| `503` | FileTransfert injoignable |
+
+**Exemples avec cURL**
+
+```bash
+# Recherche à facettes (utilisateur habilité RH)
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents/search?q=contrat&domain=rh&page=1"
+
+# Filtrage metadata (containment JSONB)
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents?meta=%7B%22numero%22%3A%22C-2026-042%22%7D"
+
+# Prolonger la rétention (date future stricte)
+curl -X PUT http://localhost:46903/api/documents/$ID \
+  -H "Authorization: Bearer $MANAGER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"retention_until": "2032-01-01"}'
+
+# Déposer un avenant (version chaînée)
+curl -X POST http://localhost:46903/api/documents \
+  -H "Authorization: Bearer $MANAGER_TOKEN" \
+  -F "files=@avenant_v2.pdf" -F "type_id=$AVENANT_ID" \
+  -F "parent_document_id=$CONTRAT_ID"
+```
 
 ---
 

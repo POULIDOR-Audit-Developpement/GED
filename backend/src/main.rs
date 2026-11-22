@@ -7,7 +7,7 @@
 //! 2. `run_lifespan(state, shutdown_rx)` — register en TÂCHE DE FOND, le
 //!    serveur démarre toujours (fix I2) ;
 //! 3. **serve IMMÉDIAT** `axum::serve(listener, create_router(state,
-//!    items_router(state)))` — l'app répond dès le bind, le register
+//!    ged_router(state)))` — l'app répond dès le bind, le register
 //!    continue en arrière-plan ;
 //! 4. à SIGTERM/SIGINT : `shutdown_tx.send(true)` (aborte le register en
 //!    cours) → axum termine les requêtes en vol → `stop_lifespan` (join des
@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use ged_am::items::items_router;
+use ged_am::routes::ged_router;
 use hub_client::app::{create_router, run_lifespan, stop_lifespan};
 use hub_client::config::Config;
 use hub_client::logging::init_logging;
@@ -67,6 +67,14 @@ async fn run() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handles = run_lifespan(state.clone(), shutdown_rx).await;
 
+    // 2bis. Worker GED (Task 6) : file de jobs (extract) + sweep purge
+    //    RGPD, boucle dédiée en fond — no-op si GED_WORKER_ENABLED=0.
+    //    Démarré APRÈS run_lifespan (migrations appliquées : les tables
+    //    jobs/documents existent) et AVANT serve (usage du brief).
+    if state.cfg.ged_worker_enabled {
+        ged_am::worker::spawn(state.clone());
+    }
+
     // 3. Serve IMMÉDIAT (usage piné G4) : le bind précède tout endpoint
     //    bloquant — l'app sert même Hub injoignable.
     let listener = match TcpListener::bind(BIND_ADDR).await {
@@ -76,7 +84,7 @@ async fn run() {
             std::process::exit(1);
         }
     };
-    let router = create_router(state.clone(), items_router(state.clone()));
+    let router = create_router(state.clone(), ged_router(state.clone()));
     info!("🌐 API en écoute sur http://{BIND_ADDR} (serve immédiat)");
 
     if let Err(err) = axum::serve(listener, router)

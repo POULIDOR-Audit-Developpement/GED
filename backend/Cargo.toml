@@ -10,8 +10,22 @@ description = "GED documents clients et salariés (aide à domicile)"
 
 [dependencies]
 hub-client = { path = "hub-client" }
-axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+# multipart : upload de documents (Task 7) — sortant FT inclus (reqwest
+# multipart, même spec que hub-client : rustls, pas de native-tls).
+axum = { version = "0.8", features = ["multipart"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
+# SHA-256 d'intégrité des documents (spec GED §8) — CHAR(64) en base.
+sha2 = "0.10"
+# Stream du download (ReaderStream → axum Body::from_stream) : pas de
+# lecture complète en mémoire (spec GED §8 performance).
+tokio-util = { version = "0.7", features = ["io"] }
+# Isolation panic du worker (fix review C, plan « panique isolée par
+# itération ») : FutureExt::catch_unwind autour du tick claim/process et
+# du sweep RGPD — même spec que hub-client (std, pas de features réseau).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# GED v2 (Task 1) : feature `process` — le worker d'ingestion lance les
+# binaires poppler/tesseract en processus fils (tokio::process::Command).
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
@@ -19,13 +33,31 @@ tracing = "0.1"
 num_cpus = "1"
 # id VARCHAR(36) uuid4 (miroir str(uuid.uuid4()) du template).
 uuid = { version = "1", features = ["v4"] }
+# Upload streaming (FIX I-1) : fichiers multipart écrits au fil des chunks
+# dans un temporaire sous UPLOADS_DIR (rename final, jamais d'octets
+# complets en RAM — limite conteneur 512 Mo). Dispo aussi aux tests.
+tempfile = "3"
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
     "chrono",
     "macros",
+    # JSONB documents.metadata (Task 4 v2 : bind/decode serde_json::Value).
+    "json",
 ] }
+
+[dev-dependencies]
+# Harness des tests d'intégration — recopié du squelette
+# HUBsocle/rust/app-skeleton/Cargo.toml (patterns hub-client : wiremock JWKS,
+# fixtures RSA, oneshot tower, DB PostgreSQL réel jetable).
+wiremock = "0.6"
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+base64 = "0.22"
+jsonwebtoken = "9"
 
 [profile.release]
 lto = "thin"

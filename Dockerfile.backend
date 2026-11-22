@@ -41,6 +41,13 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
+# Extraction embarquée (GED v2 Task 6) : poppler (pdftotext / pdftoppm) +
+# tesseract OCR avec le pack français — lancés par le worker en processus
+# fils (extraction locale, aucun appel réseau, spec v2 §6).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-fra \
+    && rm -rf /var/lib/apt/lists/*
+
 # Version exposée par /api/health (hub_client.config.app_version lit
 # /app/VERSION). APP_VERSION vient de docker-compose : le contexte de
 # build est ./backend, le VERSION de l'app vit à la racine.
@@ -54,6 +61,10 @@ RUN echo "${APP_VERSION}" > VERSION
 COPY hub-client/migrations /app/hub-client-migrations
 ENV HUB_CLIENT_MIGRATIONS_DIR=/app/hub-client-migrations
 COPY migrations /app/migrations
+
+# Dépendances inter-apps déclarées au Hub (hub-client : cherché à la
+# racine /app au runtime — voyagerait aussi avec git, backend/depends.yaml).
+COPY depends.yaml /app/depends.yaml
 
 COPY --from=builder /build/target/release/ged-am /usr/local/bin/ged-am
 

@@ -55,6 +55,46 @@ services:
       - SETGID
       - SETUID
 
+  # === MEILISEARCH (GED v2 Task 7, spec §7 — recherche plein-texte) ===
+  # Réseau INTERNE uniquement (aucun ports) ; volume persistant ; la clé
+  # maître est requise (`.env` : `openssl rand -hex 32`). Source de vérité
+  # du texte : PostgreSQL (`text_content`) — Meili n'est qu'un index.
+  meilisearch:
+    image: getmeili/meilisearch:v1.13.3
+    container_name: ${APP_SLUG:-ged-am}-meilisearch
+    environment:
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:?MEILI_MASTER_KEY requis (openssl rand -hex 32)}
+      - MEILI_NO_ANALYTICS=true
+      # Bornes d'indexation : l'image démarre un worker actix PAR CPU
+      # (16 ici) — sans bornes, les 512 Mo par défaut du parc tuent meili
+      # (OOM 137). 1 Go + threads/mémoire d'indexation bornés.
+      - MEILI_MAX_INDEXING_THREADS=4
+      - MEILI_MAX_INDEXING_MEMORY=256 MB
+    volumes:
+      - meili_data:/meili_data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:7700/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - app-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # === Durcissement (audit sécurité #21, miroir des autres services) ===
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
   # === API BACKEND (Rust — crate ged-am, hub-client embarqué) ===
   api:
     build:
@@ -92,10 +132,22 @@ services:
       # Répertoire ssl/ vu du socle (volume partagé ./ssl:/app/ssl) ;
       # cert_sync hors périmètre v1 de la variante Rust.
       - SSL_DIR=/app/ssl
-      # Métier ged-am — lu au boot via hub_client.config (Config extra).
-      - ITEMS_MAX_NAME_LENGTH=${ITEMS_MAX_NAME_LENGTH:-120}
+      # Recherche plein-texte (GED v2 Task 7, spec §7) — Meilisearch sur le
+      # réseau interne uniquement (aucun ports exposés) ; clé MAÎTRE serveur,
+      # jamais côté front. Panne/timeout → repli SQL dégradé (`degraded:
+      # true`), jamais de 500.
+      - MEILI_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:?MEILI_MASTER_KEY requis (openssl rand -hex 32)}
+      - MEILI_INDEX=${MEILI_INDEX:-documents}
+      - MEILI_TIMEOUT_MS=${MEILI_TIMEOUT_MS:-2000}
+      # Métier ged-am — limites upload GED (spec §5), lues au boot via
+      # hub_client.config (Config extras GED).
+      - GED_MAX_FILE_SIZE_BYTES=${GED_MAX_FILE_SIZE_BYTES:-52428800}
+      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-10}
     volumes:
-      - uploads_data:/app/uploads
+      # Stockage externe — bind mount hôte (spec GED §3) : uid/gid 999 requis
+      # (appuser image Rust)
+      - ${GED_STORAGE_DIR:?GED_STORAGE_DIR requis (ex. /mnt/data2/ged/uploads)}:/app/uploads
       # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
       - ./ssl:/app/ssl
     ports:
@@ -103,6 +155,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      # `service_started` = ordre de démarrage SEUL (PAS de condition:
+      # service_healthy) : Meili est OPTIONNEL au boot — une panne de
+      # l'index de recherche ne doit JAMAIS empêcher l'API de démarrer
+      # (Review Focus 2 : « Meili absent/HS → app démarre », /search
+      # répond en repli SQL `degraded:true`). Le worker boote
+      # gracieusement sans Meili ; un rebuild admin resynchronisera.
+      meilisearch:
+        condition: service_started
     networks:
       - app-network
     # Permet de résoudre host.docker.internal vers l'IP de l'hôte
@@ -198,8 +258,8 @@ services:
 volumes:
   postgres_data:
     name: ${APP_SLUG:-ged-am}-postgres-data
-  uploads_data:
-    name: ${APP_SLUG:-ged-am}-uploads-data
+  meili_data:
+    name: ${APP_SLUG:-ged-am}-meili-data
 
 # === RÉSEAUX ===
 networks:

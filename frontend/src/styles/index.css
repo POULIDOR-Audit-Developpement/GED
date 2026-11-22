@@ -1,3 +1,76 @@
 /* GED Aide à Domicile — styles applicatifs.
    Le design system (HUBCSS) est servi depuis /design-system/current
-   (cf. index.html) : ne pas dupliquer de tokens ici. */
+   (cf. index.html) : ne pas dupliquer de tokens ici. Les règles ci-dessous
+   ne sont que du LAYOUT (grilles) en tokens HUBCSS — aucun composant
+   réinventé, aucune animation décorative (HUBCSS/docs/PERFORMANCE.md). */
+
+/* Dashboard : cartes compteurs */
+.ged-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--hub-space-4);
+}
+
+.ged-stats-grid .hub-stat-card {
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-4);
+}
+
+/* Détail fiche : grille d'informations */
+.ged-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--hub-space-4);
+  margin-top: var(--hub-space-3);
+}
+
+/* Dépôt : zone de drag & drop native (état, pas d'animation) */
+.ged-dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--hub-space-2);
+  padding: var(--hub-space-6) var(--hub-space-4);
+  border: 1px dashed var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+  cursor: pointer;
+  text-align: center;
+}
+
+.ged-dropzone--active {
+  border-color: var(--hub-color-primary);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+}
+
+/* Barre de progression d'upload : état CSS (largeur), aucune animation */
+.ged-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--hub-color-surface-muted);
+  border: 1px solid var(--hub-color-border);
+  overflow: hidden;
+  margin-top: var(--hub-space-2);
+}
+
+.ged-progress > div {
+  height: 100%;
+  background: var(--hub-color-primary);
+}
+
+/* Filtres badges : badge inactif en tons neutres (actif = teinte primaire) */
+.ged-filter-badge[aria-pressed='false'] {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+/* Suivi des envois FileTransfert (spec §7) : badge neutre du statut
+   « queued » — variante locale des classes hub-badge (tokens HUBCSS) ;
+   sending = hub-badge (info), sent = hub-badge-success, dead = hub-badge-danger. */
+.ged-badge-muted {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}

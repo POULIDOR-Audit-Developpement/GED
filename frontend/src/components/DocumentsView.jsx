@@ -1,0 +1,228 @@
+import { useEffect, useState } from 'react'
+import { Search, UploadCloud } from 'lucide-react'
+import { useApiQuery } from '@poulidor/hub-socle'
+import { isRetentionWarning } from '../lib/format.js'
+import { useDocumentActions } from '../hooks/useDocumentActions.js'
+import BadgeFilter from './BadgeFilter.jsx'
+import DocumentActionDialogs from './DocumentActionDialogs.jsx'
+import DocumentUpload from './DocumentUpload.jsx'
+import DocumentsTable from './DocumentsTable.jsx'
+import Pagination from './Pagination.jsx'
+
+// Vue Documents globale (spec §6, cœur d'usage) — DEUX SOURCES selon q :
+// - q vide : liste v1 GET /api/documents (queryKey ['documents', filtres]) ;
+// - q non vide (debounce 300 ms conservé) : recherche v2 Meilisearch
+//   GET /api/documents/search (queryKey ['documents', 'search', filtres] —
+//   ruling 7, shape identique aux listes v1) avec facettes à compteurs et
+//   chip « Recherche dégradée » DISCRÈTE quand le repli SQL est actif
+//   (degraded:true — ruling 1, jamais de bannière pleine largeur).
+// Filtres combinables : type (id canonique, résolu en type_code en mode
+// recherche), statut 4 états, domaine (recherche uniquement), fiche, et
+// « Bientôt purgeables » (liste uniquement, v2 §9/§11 : FILTRE CLIENT sur
+// les items de la page affichée via isRetentionWarning — aucun filtre
+// rétention serveur ; la pagination reste serveur, la limite est documentée
+// en title de la chip).
+// Actions par ligne : télécharger, modifier, archiver/désarchiver,
+// supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
+export default function DocumentsView({ canWrite, searchSeed }) {
+  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, person_id, retention_warning }
+  const [qInput, setQInput] = useState('')
+  const [page, setPage] = useState(1)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const actions = useDocumentActions()
+
+  // Seed (recherche globale dashboard / lien depuis une fiche ou une
+  // échéance) : remplace les filtres et repart à la page 1.
+  useEffect(() => {
+    if (searchSeed?.nonce === undefined) return
+    const seedFilters = searchSeed.filters || {}
+    setFilters(seedFilters)
+    setQInput(seedFilters.q || '')
+    setPage(1)
+  }, [searchSeed?.nonce]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Recherche q avec anti-rebond (300 ms) — pagination serveur préservée,
+  // une requête par saisie stabilisée (perf spec §8).
+  const [debouncedQ, setDebouncedQ] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQ(qInput.trim()), 300)
+    return () => clearTimeout(timer)
+  }, [qInput])
+  useEffect(() => {
+    setFilters((previous) => ({
+      ...previous,
+      q: debouncedQ || undefined,
+      // Le filtre domaine n'existe que côté /search : retiré quand on
+      // repasse en liste v1 (sinon badge actif invisible et état fantôme).
+      domain: debouncedQ ? previous.domain : undefined,
+      // Le filtre « Bientôt purgeables » n'existe qu'en liste (client-side
+      // sur les items de la page) : retiré en mode recherche (même raison).
+      retention_warning: debouncedQ ? undefined : previous.retention_warning,
+    }))
+    setPage(1)
+  }, [debouncedQ])
+
+  const typesQuery = useApiQuery({
+    queryKey: ['document-types'],
+    endpoint: '/api/document-types',
+    auth: true,
+  })
+  const types = Array.isArray(typesQuery.data) ? typesQuery.data : []
+
+  const searchMode = Boolean(filters.q)
+  // Le filtre type reste un id côté UI ; /search filtre sur le CODE.
+  const selectedTypeCode = searchMode
+    ? types.find((type) => type.id === filters.type_id)?.code
+    : undefined
+
+  const listFilters = { ...filters, page }
+  const documentsQuery = useApiQuery({
+    queryKey: searchMode
+      ? ['documents', 'search', { ...listFilters, type_code: selectedTypeCode }]
+      : ['documents', listFilters],
+    endpoint: searchMode ? '/api/documents/search' : '/api/documents',
+    params: searchMode
+      ? {
+          q: listFilters.q,
+          type_code: selectedTypeCode,
+          domain: listFilters.domain,
+          status: listFilters.status,
+          person_id: listFilters.person_id,
+          page,
+          page_size: 20,
+        }
+      : {
+          q: listFilters.q,
+          type_id: listFilters.type_id,
+          status: listFilters.status,
+          person_id: listFilters.person_id,
+          page,
+          page_size: 20,
+        },
+    auth: true,
+  })
+
+  // Facettes servies uniquement en mode recherche (repli dégradé → {} :
+  // les badges restent cliquables, sans compteurs).
+  const facets = searchMode ? documentsQuery.data?.facets ?? null : null
+  const degraded = searchMode && documentsQuery.data?.degraded === true
+
+  // Chip fiche : libellé lisible via le cache partagé ['person', id].
+  const chipPersonQuery = useApiQuery({
+    queryKey: ['person', filters.person_id],
+    endpoint: `/api/persons/${filters.person_id}`,
+    auth: true,
+    enabled: Boolean(filters.person_id),
+  })
+  const personLabel = chipPersonQuery.data
+    ? `${chipPersonQuery.data.nom} ${chipPersonQuery.data.prenom}`
+    : undefined
+
+  const changeFilters = (next) => {
+    setFilters(next)
+    setPage(1)
+  }
+
+  // Les hits Meilisearch portent type_code mais PAS type_id : résolu via la
+  // liste des types pour que le dialogue d'édition pré-sélectionne le BON
+  // type (sinon le select tomberait silencieusement sur la 1re option).
+  const documents = (documentsQuery.data?.items ?? []).map((doc) =>
+    doc.type_id
+      ? doc
+      : { ...doc, type_id: types.find((type) => type.code === doc.type_code)?.id },
+  )
+  // Chip « Bientôt purgeables » (review finale I5) : filtre CLIENT appliqué
+  // aux items de la page affichée uniquement — la pagination et le total
+  // restent serveurs (aucun paramètre rétention côté API) ; la limite est
+  // documentée en title de la chip. Combinable aux autres filtres.
+  const retentionOnly = !searchMode && filters.retention_warning === true
+  const visibleDocuments = retentionOnly
+    ? documents.filter((doc) => isRetentionWarning(doc.retention_until))
+    : documents
+  const total = documentsQuery.data?.total ?? 0
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>
+      <section className="hub-panel hub-panel--padded">
+        <div className="hub-toolbar">
+          <div className="hub-search-input-wrapper" style={{ maxWidth: 380 }}>
+            <span className="hub-search-input-icon" aria-hidden="true">
+              <Search size={16} />
+            </span>
+            <input
+              className="hub-input hub-search-input"
+              value={qInput}
+              onChange={(event) => setQInput(event.target.value)}
+              placeholder="Rechercher (titre, fichier, personne, contenu)…"
+              aria-label="Rechercher un document"
+            />
+          </div>
+          {degraded && (
+            <span
+              className="hub-badge ged-badge-muted"
+              title="Moteur de recherche indisponible — résultats du repli base de données, facettes et plein-texte indisponibles."
+            >
+              Recherche dégradée
+            </span>
+          )}
+          {canWrite && (
+            <button type="button" className="hub-button" onClick={() => setUploadOpen(true)}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                <UploadCloud size={16} /> Déposer
+              </span>
+            </button>
+          )}
+        </div>
+
+        <BadgeFilter
+          filters={filters}
+          onFiltersChange={changeFilters}
+          types={types}
+          personLabel={personLabel}
+          facets={facets}
+          showRetention={!searchMode}
+        />
+
+        {actions.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            {actions.error.message}
+          </div>
+        )}
+        {documentsQuery.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            Impossible de charger les documents : {documentsQuery.error.message}
+          </div>
+        )}
+
+        {documentsQuery.isLoading ? (
+          <p style={{ color: 'var(--hub-color-muted)' }}>Chargement des documents…</p>
+        ) : (
+          <>
+            <DocumentsTable
+              documents={visibleDocuments}
+              canWrite={canWrite}
+              emptyLabel="Aucun document"
+              onDownload={actions.download}
+              onEdit={actions.openEdit}
+              onToggleStatus={actions.toggleStatus}
+              onDelete={actions.askDelete}
+              onShare={actions.share}
+              onReindex={actions.reindex}
+              reindexPending={actions.reindexPending}
+            />
+            <Pagination page={page} pageSize={20} total={total} onPage={setPage} />
+          </>
+        )}
+      </section>
+
+      {uploadOpen && (
+        <DocumentUpload
+          types={types}
+          onClose={() => setUploadOpen(false)}
+        />
+      )}
+
+      <DocumentActionDialogs actions={actions} types={types} />
+    </div>
+  )
+}
