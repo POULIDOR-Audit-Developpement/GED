@@ -626,3 +626,169 @@ async fn admin_and_service_bypass() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// G3 (spec §10) — filtres liste `domain=` / `person_kind=` (intersection
+// habilitation : un user rh demandant domain=medicosocial → vide)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_filters_domain_and_person_kind() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "u-rh", &["rh"]).await;
+    let med_id = insert_type(&ctx, "dossier-med", "medicosocial").await;
+    let rh_id = insert_type(&ctx, "dossier-rh", "rh").await;
+
+    // Fiches (client / salarié) via l'API manager.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            "/api/persons",
+            Some(&ctx.manager),
+            Some(json!({"kind": "client", "nom": "Clientk", "prenom": "Claire"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let client_id = body["id"].as_str().unwrap().to_string();
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            "/api/persons",
+            Some(&ctx.manager),
+            Some(json!({"kind": "salarie", "nom": "Salariel", "prenom": "Simon"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let salarie_id = body["id"].as_str().unwrap().to_string();
+
+    // Seed : contrat (both) sur fiche client, rh sur fiche salarié, médico
+    // sur fiche client — tous déposés par l'ADMIN (bypass cloisonnement au
+    // dépôt, le test cible la LECTURE).
+    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&client_id), SEED_CONTRAT, "both.pdf", b"a").await;
+    assert_eq!(status, 201, "{body}");
+    let both_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&salarie_id), &rh_id, "rh.pdf", b"b").await;
+    assert_eq!(status, 201, "{body}");
+    let rh_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&client_id), &med_id, "med.pdf", b"c").await;
+    assert_eq!(status, 201, "{body}");
+    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+    let rh = ctx.token_for("u-rh", "user");
+
+    // u-rh sans filtre : contrat (both) + rh — le médico reste invisible.
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&rh), None),
+    )
+    .await;
+    assert_eq!(body["total"], 2, "{body}");
+
+    // domain=rh → le doc rh seul ; domain=both → le contrat seul.
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?domain=rh", Some(&rh), None),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], rh_doc_id, "{body}");
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?domain=both", Some(&rh), None),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], both_id, "{body}");
+
+    // domain=medicosocial en user rh → VIDE (habilitation intersectée,
+    // fail-closed) ; en admin (bypass) → le doc médico seul.
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?domain=medicosocial",
+            Some(&rh),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 0, "intersection habilitation : {body}");
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?domain=medicosocial",
+            Some(&ctx.admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
+
+    // person_kind=salarie → le doc de la fiche salarié seul ;
+    // person_kind=client en u-rh → le contrat (le médico est masqué).
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?person_kind=salarie",
+            Some(&rh),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], rh_doc_id, "{body}");
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?person_kind=client",
+            Some(&rh),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], both_id, "{body}");
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?person_kind=client&domain=medicosocial",
+            Some(&ctx.admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "filtres combinés : {body}");
+    assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
+
+    // Valeurs hors enum → 422 (pas de 500 ni de filtre ignoré).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?domain=bogus", Some(&rh), None),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(body["detail"].is_string(), "{body}");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents?person_kind=bogus",
+            Some(&rh),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(body["detail"].is_string(), "{body}");
+
+    ctx.teardown().await;
+}

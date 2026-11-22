@@ -291,7 +291,10 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "filename": row.filename,
         "person_id": row.person_id,
         "person_name": person_name,
-        "person_kind": row.person_kind,
+        // spec v2 §7 : attribut indexé « kind » (G1) — la valeur reste
+        // `row.person_kind` (champ struct inchangé), seul le NOM indexé a
+        // changé ; le param API de recherche reste `person_kind`.
+        "kind": row.person_kind,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
@@ -1025,12 +1028,25 @@ pub struct ListQuery {
     status: Option<String>,
     q: Option<String>,
     meta: Option<String>,
+    /// Filtre domaine métier du type (spec §10, G3) : `rh` | `medicosocial`
+    /// | `both` (422 sinon) — intersecté à l'habilitation.
+    domain: Option<String>,
+    /// Filtre kind de la fiche liée (spec §10, G3) : `client` | `salarie`
+    /// (422 sinon) — les documents généraux (sans fiche) sortent du filtre.
+    person_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
 
 const PAGE_SIZE_DEFAULT: i64 = 20;
 const PAGE_SIZE_CAP: i64 = 100;
+
+/// Domaines métier filtrables (`document_types.domain`, CHECK migration
+/// 002) — « both » reste une valeur de filtre légitime (« types des deux
+/// domaines »).
+const LIST_DOMAINS: [&str; 3] = ["rh", "medicosocial", "both"];
+/// Kinds de fiche filtrables (contrainte `persons.kind`, miroir persons.rs).
+const LIST_PERSON_KINDS: [&str; 2] = ["client", "salarie"];
 
 /// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
 /// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
@@ -1044,6 +1060,11 @@ pub struct ListParams {
     /// Filtre containment JSONB (v2 Task 4) : `meta=<JSON>` →
     /// `d.metadata @> <JSON>::jsonb`.
     pub meta: Option<String>,
+    /// Filtre domaine métier du type (spec §10, G3) — enum validé côté
+    /// [`list_documents_sql`] (422), intersecté à l'habilitation.
+    pub domain: Option<String>,
+    /// Filtre kind de la fiche liée (spec §10, G3) — enum validé (422).
+    pub person_kind: Option<String>,
     pub page: i64,
     pub page_size: i64,
 }
@@ -1064,6 +1085,28 @@ impl ListParams {
         }
     }
 
+    /// Valide les filtres enum G3 (`domain`, `person_kind`) — hors enum →
+    /// `Err(422 {"detail": "…"})` (jamais de filtre ignoré silencieusement).
+    fn validate_enums(&self) -> Result<(), Response> {
+        if let Some(domain) = self.domain.as_deref().filter(|d| !d.is_empty()) {
+            if !LIST_DOMAINS.contains(&domain) {
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Domaine invalide : rh, medicosocial ou both attendu".to_string(),
+                ));
+            }
+        }
+        if let Some(kind) = self.person_kind.as_deref().filter(|k| !k.is_empty()) {
+            if !LIST_PERSON_KINDS.contains(&kind) {
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Kind invalide : client ou salarie attendu".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
             person_id: query.person_id.clone(),
@@ -1071,6 +1114,8 @@ impl ListParams {
             status: query.status.clone(),
             q: query.q.clone(),
             meta: query.meta.clone(),
+            domain: query.domain.clone(),
+            person_kind: query.person_kind.clone(),
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -1102,6 +1147,9 @@ pub async fn list_documents_sql(
     let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
     let meta_filter = params.meta_filter()?;
+    // G3 : filtres enum `domain` / `person_kind` (422 hors enum, avant
+    // toute requête).
+    params.validate_enums()?;
     let mut filter = "d.deleted_at IS NULL \
          AND ($1::text IS NULL OR d.person_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
@@ -1114,6 +1162,19 @@ pub async fn list_documents_sql(
     let mut next_param = 5usize;
     if meta_filter.is_some() {
         filter.push_str(&format!(" AND d.metadata @> ${next_param}::jsonb"));
+        next_param += 1;
+    }
+    // Filtre utilisateur domain= (spec §10, G3) : égalité stricte sur le
+    // domaine du type — l'INTERSECTION avec l'habilitation est garantie par
+    // la clause qui suit (un user rh demandant domain=medicosocial → vide).
+    if params.domain.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND t.domain = ${next_param}"));
+        next_param += 1;
+    }
+    // Filtre utilisateur person_kind= (spec §10, G3) : kind de la fiche
+    // liée (LEFT JOIN) — les documents généraux (person_id NULL) sortent.
+    if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND p.kind = ${next_param}"));
         next_param += 1;
     }
     if domains.is_some() {
@@ -1137,6 +1198,12 @@ pub async fn list_documents_sql(
         // Binds dans l'ordre d'apparition des clauses optionnelles.
         if let Some(meta) = &meta_filter {
             query = query.bind(meta);
+        }
+        if params.domain.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.domain.as_deref().unwrap_or_default());
+        }
+        if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.person_kind.as_deref().unwrap_or_default());
         }
         if let Some(list) = domains {
             query = query.bind(list);
@@ -1163,6 +1230,12 @@ pub async fn list_documents_sql(
                 .bind(&pattern);
             if let Some(meta) = &meta_filter {
                 count = count.bind(meta);
+            }
+            if params.domain.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.domain.as_deref().unwrap_or_default());
+            }
+            if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.person_kind.as_deref().unwrap_or_default());
             }
             if let Some(list) = domains {
                 count = count.bind(list);
@@ -1785,11 +1858,34 @@ async fn search_documents(
         clauses.push(format!("person_id = {}", meili_quote(value)));
     }
     if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
-        clauses.push(format!("person_kind = {}", meili_quote(value)));
+        // G1 (spec v2 §7) : le param API reste `person_kind`, mais le
+        // filtre Meili cible l'attribut indexé renommé `kind`.
+        clauses.push(format!("kind = {}", meili_quote(value)));
     }
+    // G2 : attributesToRetrieve — les hits n'embarquent JAMAIS
+    // text_content (jusqu'à 2 Mo/doc × 20 hits pour un front qui ne
+    // l'affiche pas) ; le texte reste en base (source de vérité) et sert
+    // au MATCHING Meili sans être rapatrié.
+    const SEARCH_ATTRIBUTES_TO_RETRIEVE: [&str; 14] = [
+        "id",
+        "titre",
+        "filename",
+        "person_id",
+        "person_name",
+        "kind",
+        "type_code",
+        "type_libelle",
+        "domain",
+        "status",
+        "date_debut",
+        "date_fin",
+        "retention_until",
+        "created_at",
+    ];
     let mut body = json!({
         "q": query.q.as_deref().unwrap_or_default(),
         "facets": SEARCH_FACETS,
+        "attributesToRetrieve": SEARCH_ATTRIBUTES_TO_RETRIEVE,
         "page": page,
         "hitsPerPage": page_size,
     });
@@ -1843,6 +1939,11 @@ async fn search_documents(
                 status: query.status.clone(),
                 q: query.q.clone(),
                 meta: None,
+                // G3 : le repli dégradé applique les MÊMES filtres que la
+                // liste v1 (domain intersecté à l'habilitation, kind de la
+                // fiche) — validation enum 422 incluse.
+                domain: query.domain.clone(),
+                person_kind: query.person_kind.clone(),
                 page,
                 page_size,
             };

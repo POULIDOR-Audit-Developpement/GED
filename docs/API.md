@@ -609,6 +609,8 @@ GET /api/documents
 | `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |
 | `q` | string | — | Contient (ILIKE) sur titre, filename, nom+prénom |
 | `meta` | string | — | JSON de containment : `meta={"numero":"C-2026-042"}` → `metadata @> JSON` (JSON invalide → 422 « Meta invalide ») |
+| `domain` | string | — | Domaine métier du type : `rh` \| `medicosocial` \| `both` (422 sinon) — **intersecté à l'habilitation** : un user rh demandant `domain=medicosocial` obtient une liste vide |
+| `person_kind` | string | — | Kind de la fiche liée : `client` \| `salarie` (422 sinon) — les documents généraux (sans fiche) sortent du filtre |
 | `page` | int | 1 | Numéro de page |
 | `page_size` | int | 20 | Par page (cap 100 silencieux) |
 
@@ -640,8 +642,15 @@ GET /api/documents/search
 | `domain` | string | Facette domaine (`rh` \| `medicosocial` — `both` n'est pas une valeur d'index) |
 | `status` | string | Facette statut document |
 | `person_id` | string | Documents d'une fiche |
-| `person_kind` | string | `client` \| `salarie` |
+| `person_kind` | string | `client` \| `salarie` — le **param API** reste `person_kind` ; l'attribut **indexé** Meili correspondant est `kind` (conformité spec v2 §7 : filtre envoyé à l'index sous `kind = "…"`) |
 | `page` / `page_size` | int | Défaut 1 / 20, cap 100 |
+
+> **`attributesToRetrieve`** : la recherche ne rapatrie JAMAIS `text_content`
+> (liste fixe : `id`, `titre`, `filename`, `person_id`, `person_name`, `kind`,
+> `type_code`, `type_libelle`, `domain`, `status`, `date_debut`, `date_fin`,
+> `retention_until`, `created_at`) — le texte sert au matching mais reste en
+> base (source de vérité), évitant jusqu'à 2 Mo/doc × 20 hits de transfert
+> inutile.
 
 **Réponse** `200 OK`
 
@@ -661,7 +670,8 @@ GET /api/documents/search
 ```
 
 > **Repli dégradé** : Meilisearch absent/HS/timeout → la même route répond via la
-> requête SQL de liste (mêmes filtres, `q` en ILIKE), `facets: {}` et
+> requête SQL de liste (mêmes filtres — `domain` et `person_kind` compris,
+> `q` en ILIKE), `facets: {}` et
 > **`degraded: true`** — jamais de 500.
 
 ### Détail d'un document

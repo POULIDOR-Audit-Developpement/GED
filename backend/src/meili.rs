@@ -35,13 +35,15 @@ use hub_client::config::Config;
 /// document poussé par [`crate::routes::documents::meili_doc_json`],
 /// sinon Meili accepte la requête mais ne matche JAMAIS rien (recherche
 /// vide pour tout utilisateur habilité, sans aucune erreur — review finale
-/// C1).
+/// C1). spec v2 §7 : l'attribut de fiche est `kind` (renommé v2.1 depuis
+/// `person_kind` ; le PARAM API `person_kind` reste inchangé — seul le NOM
+/// indexé change).
 pub const FILTERABLE_ATTRIBUTES: &[&str] = &[
     "type_code",
     "domain",
     "status",
     "person_id",
-    "person_kind",
+    "kind",
 ];
 
 /// Client Meilisearch (url, clé maître, index, timeout) — requêtes JSON
@@ -95,7 +97,12 @@ impl MeiliClient {
     /// Meilisearch v1.13 (image épinglée compose) a retiré PUT
     /// /indexes/{uid}/settings (405) — PATCH est la route canonique ;
     /// tous les attributs étant envoyés, la sémantique partielle est
-    /// couverte. Erreur → `Err(String)` avec le statut.
+    /// couverte. G8 : POST /indexes et PATCH settings sont des tâches
+    /// ASYNCHRONES de la file INTERNE de Meilisearch, traitées en FIFO —
+    /// l'ordre index-avant-settings est donc garanti (comportement validé
+    /// in-container sur l'image v1.13.3 épinglée) ; on ne poll PAS les
+    /// taskUid (l'app n'attend pas la fin des tâches, Meili converge).
+    /// Erreur → `Err(String)` avec le statut.
     pub async fn ensure_settings(&self) -> Result<(), String> {
         let create_path = format!("/indexes");
         let response = self
