@@ -2,13 +2,16 @@ import { useState } from 'react'
 import { useApiMutation, useAuth } from '@poulidor/hub-socle'
 import { downloadDocumentFile } from '../lib/download.js'
 
-// Actions par ligne sur un document (Task 11) : télécharger, archiver/
-// désarchiver, supprimer (soft), ouvrir la boîte d'édition / (Task 12) de
-// partage. Hook partagé par DocumentsView et PersonDetail (une seule
-// implémentation des mutations, invalidation identique).
+// Actions par ligne sur un document : télécharger, archiver/désarchiver,
+// supprimer (soft), réessayer l'indexation (v2 Task 9 — POST /reindex sur
+// les documents search_status='failed', manager+ : bouton gated canWrite
+// côté vues), ouvrir la boîte d'édition / (Task 12) de partage. Hook partagé
+// par DocumentsView et PersonDetail (une seule implémentation des mutations,
+// invalidation identique).
 //
-// Invalidation : ['documents'] (listes + compteurs dashboard, préfixe) et
-// ['person'] (documents de la fiche). État immuable partout.
+// Invalidation : ['documents'] (listes v1 + recherche v2 ['documents',
+// 'search', …] — préfixe commun) et ['person'] (documents de la fiche).
+// État immuable partout.
 export function useDocumentActions({ onInfo } = {}) {
   const { authFetch } = useAuth()
   const [editDoc, setEditDoc] = useState(null)
@@ -24,6 +27,11 @@ export function useDocumentActions({ onInfo } = {}) {
   const deleteMutation = useApiMutation({
     endpoint: ({ id }) => `/api/documents/${id}`,
     method: 'DELETE',
+    invalidateKeys: [['documents'], ['person']],
+  })
+  const reindexMutation = useApiMutation({
+    endpoint: ({ id }) => `/api/documents/${id}/reindex`,
+    method: 'POST',
     invalidateKeys: [['documents'], ['person']],
   })
 
@@ -52,6 +60,14 @@ export function useDocumentActions({ onInfo } = {}) {
     )
   }
 
+  // Réessai d'indexation d'un document 'failed' (v2 Task 9) — le worker
+  // re-planifie extract+sync ; le badge repasse par « Indexation… » au
+  // refetch, aucune modale (ruling 4).
+  const reindex = (doc) => {
+    setActionError(null)
+    reindexMutation.mutate({ id: doc.id })
+  }
+
   // Task 12 branchera ShareFtDialog sur shareDoc ; en attendant on peut
   // fournir onInfo pour afficher un message « bientôt disponible ».
   const share = (doc) => {
@@ -72,9 +88,11 @@ export function useDocumentActions({ onInfo } = {}) {
     download,
     toggleStatus,
     remove,
+    reindex,
+    reindexPending: reindexMutation.isPending,
     share,
     pending: statusMutation.isPending || deleteMutation.isPending,
-    error: actionError || statusMutation.error || deleteMutation.error,
+    error: actionError || statusMutation.error || deleteMutation.error || reindexMutation.error,
     clearError: () => setActionError(null),
   }
 }

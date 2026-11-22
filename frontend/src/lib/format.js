@@ -58,3 +58,12 @@ export function isOverdue(dateISO) {
   const days = daysUntil(dateISO)
   return days !== null && days < 0
 }
+
+/// Rétention « bientôt purgeable » (v2) — calcul CÔTÉ CLIENT (défaut
+/// GED_RETENTION_WARNING_DAYS=30 côté backend) : true si `retention_until`
+/// est à ≤ `days` jours (dates DÉJÀ PASSÉES comprises — le sweep RGPD
+/// purge `retention_until < today`, ce sont les plus urgentes).
+export function isRetentionWarning(dateISO, days = 30) {
+  const remaining = daysUntil(dateISO)
+  return remaining !== null && remaining <= days
+}

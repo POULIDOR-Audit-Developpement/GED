@@ -1,15 +1,19 @@
-import { Archive, Download, Eye, FileText, Pencil, Send, Trash2 } from 'lucide-react'
-import { formatBytes, formatDate, daysUntil, isOverdue } from '../lib/format.js'
+import { Archive, Download, Eye, FileText, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 
-// Tableau des documents — shape DocumentItem unique du backend (16 champs,
-// person_*/type_* déjà résolus par le JOIN serveur ; stored_path jamais
-// exposé). Réutilisée par PersonDetail (tri date_fin ASC NULLS LAST imposé
-// par l'API), DocumentsView et DeadlinesView.
+// Tableau des documents — shape DocumentItem du backend (person_*/type_*
+// déjà résolus par le JOIN serveur ; stored_path jamais exposé). Réutilisée
+// par PersonDetail (tri date_fin ASC NULLS LAST imposé par l'API),
+// DocumentsView (liste v1 OU hits /documents/search) et DeadlinesView.
 //
-// Task 10 : colonne actions en PLACEHOLDER (handlers absents → boutons
-// désactivés « Bientôt disponible ») ; branchée Task 11 : téléchargement,
-// édition métadonnées, archivage, suppression ; Task 12 : partage FT et
-// ouverture depuis les échéances (onOpen → Documents pré-filtré).
+// v2 (Task 9) : colonne « Rétention » (date + badge warning « bientôt
+// purgeable », calcul CLIENT via isRetentionWarning, ruling 2) et colonne
+// « Indexation » (search_status : pending « Indexation… » neutre, failed
+// rouge + bouton « réessayer » manager+ → POST /api/documents/{id}/reindex,
+// skipped « Non texte », indexed rien — ruling 4). Les hits Meilisearch
+// n'embarquent pas tous les champs v1 (person_name concaténé, pas
+// size_bytes/uploaded_by/type_id) : affichage et actions tolérants — le
+// type_id manquant est résolu côté vue avant ouverture du dialogue d'édition.
 export default function DocumentsTable({
   documents,
   canWrite = false,
@@ -20,6 +24,8 @@ export default function DocumentsTable({
   onToggleStatus,
   onDelete,
   onShare,
+  onReindex,
+  reindexPending = false,
 }) {
   const items = Array.isArray(documents) ? documents : []
   if (items.length === 0) {
@@ -49,7 +55,9 @@ export default function DocumentsTable({
             <th>Document</th>
             <th>Type</th>
             <th>Échéance</th>
+            <th>Rétention</th>
             <th>Statut</th>
+            <th>Indexation</th>
             <th>Taille</th>
             <th>Déposé</th>
             <th>Actions</th>
@@ -59,14 +67,15 @@ export default function DocumentsTable({
           {items.map((doc) => {
             const overdue = isOverdue(doc.date_fin)
             const days = daysUntil(doc.date_fin)
+            const personLabel =
+              [doc.person_nom, doc.person_prenom].filter(Boolean).join(' ').trim() ||
+              (doc.person_name || '').trim()
             return (
               <tr key={doc.id}>
                 <td>
                   <div style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
                   <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
-                    {doc.person_nom
-                      ? `${doc.person_nom} ${doc.person_prenom ?? ''}`.trim()
-                      : 'Document général'}
+                    {personLabel || 'Document général'}
                     {' · '}
                     {doc.filename}
                   </div>
@@ -90,15 +99,67 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td>
+                  {doc.retention_until ? (
+                    <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
+                      {formatDate(doc.retention_until)}
+                      {isRetentionWarning(doc.retention_until) && (
+                        <span
+                          className="hub-badge hub-badge-warning"
+                          title="Purge RGPD automatique programmée (≤ 30 jours)"
+                        >
+                          Bientôt purgeable
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    '—'
+                  )}
+                </td>
+                <td>
                   {doc.status === 'actif' ? (
                     <span className="hub-badge hub-badge-success">Actif</span>
+                  ) : doc.status === 'en_attente_signature' ? (
+                    <span className="hub-badge">En attente de signature</span>
+                  ) : doc.status === 'brouillon' ? (
+                    <span className="hub-badge ged-badge-muted">Brouillon</span>
                   ) : (
                     <span className="hub-badge">Archivé</span>
                   )}
                 </td>
+                <td>
+                  {doc.search_status === 'pending' && (
+                    <span className="hub-badge ged-badge-muted" title="Extraction du texte en cours">
+                      Indexation…
+                    </span>
+                  )}
+                  {doc.search_status === 'skipped' && (
+                    <span className="hub-badge ged-badge-muted" title="Format sans texte extractible (ex. scan sans OCR exploitable)">
+                      Non texte
+                    </span>
+                  )}
+                  {doc.search_status === 'failed' && (
+                    <span style={{ display: 'inline-flex', gap: 'var(--hub-space-1)', alignItems: 'center' }}>
+                      <span className="hub-badge hub-badge-danger" title="Extraction du texte impossible">
+                        Échec
+                      </span>
+                      {canWrite && onReindex && (
+                        <button
+                          type="button"
+                          className="hub-button hub-button-secondary hub-button--sm"
+                          aria-label={`Réessayer l'indexation de ${doc.titre}`}
+                          title="Réessayer l'extraction (réindexation)"
+                          onClick={() => onReindex(doc)}
+                          disabled={reindexPending}
+                        >
+                          <RotateCw size={14} />
+                        </button>
+                      )}
+                    </span>
+                  )}
+                </td>
                 <td>{formatBytes(doc.size_bytes)}</td>
                 <td>
-                  <div>{doc.uploaded_by}</div>
+                  <div>{doc.uploaded_by || '—'}</div>
                   <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
                     {formatDate(doc.created_at)}
                   </div>
