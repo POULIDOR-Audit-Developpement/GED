@@ -81,6 +81,11 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const [personId, setPersonId] = useState(doc.person_id ?? '')
   const [status, setStatus] = useState(doc.status ?? 'actif')
   const [retentionUntil, setRetentionUntil] = useState(doc.retention_until ?? '')
+  // Backend PUT strict-future (422 « doit être une date future ») : la clé
+  // n'est envoyée QUE si l'utilisateur a édité le champ / utilisé
+  // « Prolonger » — sinon omise, la valeur existante reste inchangée même
+  // si déjà dépassée (sinon tout edit d'un doc préavisé serait bloqué).
+  const [retentionDirty, setRetentionDirty] = useState(false)
   const [metaRows, setMetaRows] = useState(() => toMetadataRows(doc.metadata))
   // Mini-picker de fiche (liste paginée serveur → recherche q, 20 premiers).
   const [personSearch, setPersonSearch] = useState('')
@@ -192,8 +197,10 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
         date_fin: dateFin || null,
         notes: notes.trim() || null,
         status,
-        retention_until: retentionUntil || null,
         metadata: buildMetadata(metaRows),
+        // retention_until : conditionnelle — voir commentaire sur
+        // retentionDirty (backend 422 sur toute valeur fournie passée).
+        ...(retentionDirty ? { retention_until: retentionUntil || null } : {}),
       },
     })
   }
@@ -324,13 +331,19 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
                   type="date"
                   className="hub-input"
                   value={retentionUntil}
-                  onChange={(event) => setRetentionUntil(event.target.value)}
+                  onChange={(event) => {
+                    setRetentionDirty(true)
+                    setRetentionUntil(event.target.value)
+                  }}
                   aria-label="Fin de conservation"
                 />
                 <button
                   type="button"
                   className="hub-button hub-button-secondary"
-                  onClick={() => setRetentionUntil(plusOneYearISO(retentionUntil))}
+                  onClick={() => {
+                    setRetentionDirty(true)
+                    setRetentionUntil(plusOneYearISO(retentionUntil))
+                  }}
                   title="Préremplit la date de conservation à aujourd'hui + 1 an (à enregistrer ensuite)"
                 >
                   Prolonger d'un an

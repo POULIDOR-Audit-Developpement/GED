@@ -22,6 +22,12 @@ export function useDocumentUpload({ invalidateKeys = [] } = {}) {
   const [uploading, setUploading] = useState(false)
   const [progress, setProgress] = useState(0)
 
+  // Review E : les clés de détail/chaîne versions v2 (['document', id],
+  // ['document-versions', id]) ne matchent aucun préfixe appelant — un
+  // panneau Versions ouvert pendant un dépôt d'avenant restait périmé.
+  // Toujours invalidées en plus des clés de l'appelant.
+  const allInvalidateKeys = [...invalidateKeys, ['document'], ['document-versions']]
+
   const upload = useCallback(
     async ({ files, fields = {} }) => {
       if (!Array.isArray(files) || files.length === 0) {
@@ -84,7 +90,7 @@ export function useDocumentUpload({ invalidateKeys = [] } = {}) {
 
         // 201 = tableau nu de DocumentItem (1..n fichiers créés).
         const created = Array.isArray(body) ? body : body ? [body] : []
-        for (const key of invalidateKeys) {
+        for (const key of allInvalidateKeys) {
           queryClient.invalidateQueries({ queryKey: key })
         }
         return created
@@ -93,7 +99,7 @@ export function useDocumentUpload({ invalidateKeys = [] } = {}) {
         setProgress(0)
       }
     },
-    [config.apiUrl, config.storageKeys?.accessToken, invalidateKeys, queryClient, refreshAccessToken, token],
+    [config.apiUrl, config.storageKeys?.accessToken, allInvalidateKeys, queryClient, refreshAccessToken, token],
   )
 
   return { upload, uploading, progress }

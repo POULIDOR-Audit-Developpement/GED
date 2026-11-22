@@ -10,8 +10,12 @@ import { downloadDocumentFile } from '../lib/download.js'
 // invalidation identique).
 //
 // Invalidation : ['documents'] (listes v1 + recherche v2 ['documents',
-// 'search', …] — préfixe commun) et ['person'] (documents de la fiche).
-// État immuable partout.
+// 'search', …] — préfixe commun), ['person'] (documents de la fiche), et
+// ['document'] / ['document-versions'] (détail + chaîne de versions v2 —
+// Review E : ces clés ne matchent AUCUN préfixe précédent, le panneau
+// Versions ouvert restait périmé après mutation). État immuable partout.
+const INVALIDATE_KEYS = [['documents'], ['person'], ['document'], ['document-versions']]
+
 export function useDocumentActions({ onInfo } = {}) {
   const { authFetch } = useAuth()
   const [editDoc, setEditDoc] = useState(null)
@@ -22,17 +26,17 @@ export function useDocumentActions({ onInfo } = {}) {
   const statusMutation = useApiMutation({
     endpoint: ({ id, status }) => `/api/documents/${id}/status`,
     method: 'PATCH',
-    invalidateKeys: [['documents'], ['person']],
+    invalidateKeys: INVALIDATE_KEYS,
   })
   const deleteMutation = useApiMutation({
     endpoint: ({ id }) => `/api/documents/${id}`,
     method: 'DELETE',
-    invalidateKeys: [['documents'], ['person']],
+    invalidateKeys: INVALIDATE_KEYS,
   })
   const reindexMutation = useApiMutation({
     endpoint: ({ id }) => `/api/documents/${id}/reindex`,
     method: 'POST',
-    invalidateKeys: [['documents'], ['person']],
+    invalidateKeys: INVALIDATE_KEYS,
   })
 
   const download = async (doc) => {
