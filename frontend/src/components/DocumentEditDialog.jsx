@@ -1,19 +1,75 @@
 import { useMemo, useState } from 'react'
+import { Plus, X } from 'lucide-react'
 import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
-import { formatDateTime } from '../lib/format.js'
+import { formatDate, formatDateTime, todayISO } from '../lib/format.js'
 
-// Édition des métadonnées d'un document (Task 11) — PUT /api/documents/{id}
-// {titre?, date_debut?, date_fin?, notes?, person_id?, type_id?}.
+// Édition des métadonnées d'un document — PUT /api/documents/{id}
+// {titre?, date_debut?, date_fin?, notes?, person_id?, type_id?,
+//  status?, retention_until?, metadata?} (v2 Task 10).
 //
 // Sémantique backend (dual_option) : champ ABSENT = inchangé, null = remis à
-// NULL. Le formulaire envoie donc null (jamais "") pour les dates/fiche vides.
-// Cohérence type/kind re-validée côté serveur ; le sélecteur de type est déjà
-// filtré par le kind de la fiche (rechargée via ['person', id] — cache partagé
-// avec PersonDetail) pour prévenir l'erreur 422 « Type incohérent ».
-// Historique des partages FileTransfert (Task 11) : GET /api/ft-shares?document_id=
-// affiché en lecture seule si le document a déjà été partagé ; l'ENVOI arrive
-// en Task 12 (ShareFtDialog).
+// NULL. Le formulaire envoie donc null (jamais "") pour les dates/fiche
+// vides. Cohérence type/kind re-validée côté serveur ; le sélecteur de type
+// est déjà filtré par le kind de la fiche (rechargée via ['person', id] —
+// cache partagé avec PersonDetail) pour prévenir l'erreur 422 « Type
+// incohérent ». Historique des partages FileTransfert (Task 11) : GET
+// /api/ft-shares?document_id= affiché en lecture seule si le document a déjà
+// été partagé ; l'ENVOI arrive en Task 12 (ShareFtDialog).
+//
+// v2 (Task 10) :
+// - statut de cycle de vie à 4 états (brouillon / en_attente_signature /
+//   actif / archive — ruling 8) ;
+// - `retention_until` : champ date + bouton « Prolonger d'un an » (calcule
+//   max(valeur actuelle, aujourd'hui) + 1 an dans le champ ; la PERSISTANCE
+//   reste l'« Enregistrer » — le serveur exige une date FUTURE, 422 sinon) ;
+// - éditeur metadata en paires clé/valeur STRINGS uniquement (ruling 5 — le
+//   backend accepte plus, l'UI reste simple) ; aucune paire → null (remise
+//   à NULL) ;
+// - chaîne de versions en lecture seule (GET /api/documents/{id}/versions)
+//   affichée seulement si le document est lié (> 1 maillon — ruling 6).
 const KIND_LABELS = { client: 'clients', salarie: 'salariés' }
+
+// Statuts de cycle de vie v2 (contrainte `documents_status_check`,
+// ruling 8 — libellés français).
+const STATUS_OPTIONS = [
+  { value: 'brouillon', label: 'Brouillon' },
+  { value: 'en_attente_signature', label: 'En attente de signature' },
+  { value: 'actif', label: 'Actif' },
+  { value: 'archive', label: 'Archivé' },
+]
+
+/// Paires metadata existantes → lignes d'édition (valeurs non-string
+/// sérialisées JSON pour affichage ; la sauvegarde en fait des STRINGS,
+/// ruling 5). IDs stables (jamais l'index : insertion/suppression).
+let metadataRowSeq = 0
+const toMetadataRows = (metadata) => {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return []
+  return Object.entries(metadata).map(([key, value]) => ({
+    id: `meta-${++metadataRowSeq}`,
+    key,
+    value: typeof value === 'string' ? value : JSON.stringify(value),
+  }))
+}
+
+/// Lignes d'édition → objet metadata (paires à clé vide ignorées) ; aucune
+/// paire → null (remise à NULL côté backend).
+const buildMetadata = (rows) => {
+  const pairs = rows
+    .map((row) => [row.key.trim(), typeof row.value === 'string' ? row.value.trim() : row.value])
+    .filter(([key]) => key.length > 0)
+  return pairs.length > 0 ? Object.fromEntries(pairs) : null
+}
+
+/// Aujourd'hui (ou la date de base) + 1 an en « YYYY-MM-DD » — même
+/// construction locale que todayISO() (toISOString serait décalé d'un jour
+/// en fuseau UTC+X pour les dates limites).
+const plusOneYearISO = (baseISO) => {
+  const base = baseISO && baseISO > todayISO() ? new Date(`${baseISO}T00:00:00`) : new Date()
+  base.setFullYear(base.getFullYear() + 1)
+  const month = String(base.getMonth() + 1).padStart(2, '0')
+  const day = String(base.getDate()).padStart(2, '0')
+  return `${base.getFullYear()}-${month}-${day}`
+}
 
 export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const { authFetch } = useAuth()
@@ -23,6 +79,9 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const [notes, setNotes] = useState(doc.notes ?? '')
   const [typeId, setTypeId] = useState(doc.type_id)
   const [personId, setPersonId] = useState(doc.person_id ?? '')
+  const [status, setStatus] = useState(doc.status ?? 'actif')
+  const [retentionUntil, setRetentionUntil] = useState(doc.retention_until ?? '')
+  const [metaRows, setMetaRows] = useState(() => toMetadataRows(doc.metadata))
   // Mini-picker de fiche (liste paginée serveur → recherche q, 20 premiers).
   const [personSearch, setPersonSearch] = useState('')
   const [personOptions, setPersonOptions] = useState([])
@@ -47,6 +106,15 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
     auth: true,
   })
   const ftShares = Array.isArray(ftSharesQuery.data) ? ftSharesQuery.data : []
+
+  // Chaîne de versions (v2 Task 10, ruling 6) : affichée en lecture seule
+  // SEULEMENT si le document est lié (> 1 maillon).
+  const versionsQuery = useApiQuery({
+    queryKey: ['document-versions', doc.id],
+    endpoint: `/api/documents/${doc.id}/versions`,
+    auth: true,
+  })
+  const versionItems = Array.isArray(versionsQuery.data?.items) ? versionsQuery.data.items : []
 
   // Kind EFFECTIF de la paire choisie : fiche actuelle (cache ['person', id]),
   // fiche trouvée par la recherche (kind connu), ou null si détachée.
@@ -123,6 +191,9 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
         date_debut: dateDebut || null,
         date_fin: dateFin || null,
         notes: notes.trim() || null,
+        status,
+        retention_until: retentionUntil || null,
+        metadata: buildMetadata(metaRows),
       },
     })
   }
@@ -229,10 +300,144 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
               <input type="date" className="hub-input" value={dateFin} onChange={(event) => setDateFin(event.target.value)} />
             </label>
           </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
+            <label className="hub-field">
+              <span className="hub-label">Statut</span>
+              <select
+                className="hub-select"
+                value={status}
+                onChange={(event) => setStatus(event.target.value)}
+                aria-label="Statut du document"
+              >
+                {STATUS_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div className="hub-field">
+              <span className="hub-label">Fin de conservation (purge RGPD)</span>
+              <div style={{ display: 'flex', gap: 'var(--hub-space-2)' }}>
+                <input
+                  type="date"
+                  className="hub-input"
+                  value={retentionUntil}
+                  onChange={(event) => setRetentionUntil(event.target.value)}
+                  aria-label="Fin de conservation"
+                />
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary"
+                  onClick={() => setRetentionUntil(plusOneYearISO(retentionUntil))}
+                  title="Préremplit la date de conservation à aujourd'hui + 1 an (à enregistrer ensuite)"
+                >
+                  Prolonger d'un an
+                </button>
+              </div>
+              <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                {retentionUntil
+                  ? `Purge automatique après le ${formatDate(retentionUntil)} (doit être future).`
+                  : 'Vide : plus de date de purge (conservation indéfinie).'}
+              </p>
+            </div>
+          </div>
+
+          <div className="hub-field">
+            <span className="hub-label">Métadonnées (paires clé/valeur)</span>
+            {metaRows.map((row) => (
+              <div
+                key={row.id}
+                style={{ display: 'flex', gap: 'var(--hub-space-2)', marginBottom: 'var(--hub-space-2)' }}
+              >
+                <input
+                  className="hub-input"
+                  value={row.key}
+                  placeholder="clé"
+                  aria-label="Clé de métadonnée"
+                  maxLength={64}
+                  onChange={(event) =>
+                    setMetaRows((previous) =>
+                      previous.map((item) => (item.id === row.id ? { ...item, key: event.target.value } : item)),
+                    )
+                  }
+                />
+                <input
+                  className="hub-input"
+                  value={row.value}
+                  placeholder="valeur"
+                  aria-label="Valeur de métadonnée"
+                  onChange={(event) =>
+                    setMetaRows((previous) =>
+                      previous.map((item) => (item.id === row.id ? { ...item, value: event.target.value } : item)),
+                    )
+                  }
+                />
+                <button
+                  type="button"
+                  className="hub-icon-button"
+                  aria-label="Retirer cette paire"
+                  title="Retirer cette paire"
+                  onClick={() => setMetaRows((previous) => previous.filter((item) => item.id !== row.id))}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="hub-button hub-button-secondary hub-button--sm"
+              onClick={() =>
+                setMetaRows((previous) => [...previous, { id: `meta-${++metadataRowSeq}`, key: '', value: '' }])
+              }
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                <Plus size={14} /> Ajouter une paire
+              </span>
+            </button>
+            <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              Paires clé/valeur texte (clé ≤ 64 caractères). Sans paire, les métadonnées sont effacées.
+            </p>
+          </div>
+
           <label className="hub-field">
             <span className="hub-label">Notes</span>
             <textarea className="hub-input" rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} />
           </label>
+
+          {versionItems.length > 1 && (
+            <div style={{ marginTop: 'var(--hub-space-3)' }}>
+              <p className="hub-stat-card-label">
+                Chaîne de versions ({versionItems.length} documents, du plus ancien au plus récent)
+              </p>
+              <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                {versionItems.map((item) => (
+                  <li
+                    key={item.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 'var(--hub-space-2)',
+                      padding: 'var(--hub-space-2) 0',
+                      borderBottom: '1px solid var(--hub-color-border)',
+                    }}
+                  >
+                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {item.titre}
+                      <span style={{ color: 'var(--hub-color-muted)', marginLeft: 8, fontSize: 'var(--hub-font-size-xs)' }}>
+                        {item.filename} · {formatDateTime(item.created_at)}
+                      </span>
+                    </span>
+                    {item.id === doc.id && (
+                      <span className="hub-badge hub-badge--pill">Cette version</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {ftShares.length > 0 && (
             <div style={{ marginTop: 'var(--hub-space-3)' }}>

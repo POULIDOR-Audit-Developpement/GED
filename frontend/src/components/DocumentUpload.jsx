@@ -13,17 +13,19 @@ import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 // 10, GED_MAX_FILE_SIZE_BYTES 50 Mo) — le serveur reste l'arbitre et ses 422
 // (« Fichier trop volumineux : … », « Type incohérent : … », « Trop de
 // fichiers : … ») sont affichées telles quelles.
+//
+// v2 (Task 10) : prop `parentDocument` — mode « version/avenant » (ruling 6) :
+// titre dédié, type du parent pré-sélectionné, part `parent_document_id`
+// envoyée à l'upload (la fiche liée du parent est réutilisée si aucune
+// fiche n'est passée). La saisie metadata reste dans le dialogue d'édition
+// (ruling 5) ; le hook transporte `metadata` si un jour nécessaire.
 const MAX_FILES = 10
 const MAX_SIZE_BYTES = 50 * 1024 * 1024
 const sizeLabel = `${Math.round(MAX_SIZE_BYTES / (1024 * 1024))} Mo`
 
-export default function DocumentUpload({ person = null, types = [], onClose, onUploaded }) {
+export default function DocumentUpload({ person = null, parentDocument = null, types = [], onClose, onUploaded }) {
   const [files, setFiles] = useState([])
   const [dragActive, setDragActive] = useState(false)
-  const [typeId, setTypeId] = useState('')
-  const [dateDebut, setDateDebut] = useState('')
-  const [dateFin, setDateFin] = useState('')
-  const [notes, setNotes] = useState('')
   const [localError, setLocalError] = useState(null)
   const inputRef = useRef(null)
 
@@ -40,6 +42,19 @@ export default function DocumentUpload({ person = null, types = [], onClose, onU
       ),
     [types, person],
   )
+
+  // Avenant/version (v2 Task 10, ruling 6) : parent prérempli → type du
+  // document d'origine pré-sélectionné (s'il est encore proposé) et part
+  // `parent_document_id` envoyée telle quelle (422 serveur si parent
+  // supprimé — le serveur reste l'arbitre).
+  const [typeId, setTypeId] = useState(() =>
+    parentDocument?.type_id && allowedTypes.some((type) => type.id === parentDocument.type_id)
+      ? parentDocument.type_id
+      : '',
+  )
+  const [dateDebut, setDateDebut] = useState('')
+  const [dateFin, setDateFin] = useState('')
+  const [notes, setNotes] = useState('')
 
   const addFiles = (fileList) => {
     setLocalError(null)
@@ -88,10 +103,11 @@ export default function DocumentUpload({ person = null, types = [], onClose, onU
         files,
         fields: {
           type_id: typeId,
-          person_id: person?.id,
+          person_id: person?.id ?? parentDocument?.person_id,
           date_debut: dateDebut,
           date_fin: dateFin,
           notes: notes.trim(),
+          parent_document_id: parentDocument?.id,
         },
       })
       onUploaded?.(created)
@@ -112,12 +128,20 @@ export default function DocumentUpload({ person = null, types = [], onClose, onU
       >
         <div className="hub-modal-header">
           <h2 className="hub-modal-title">
-            {person
-              ? `Déposer des documents — ${person.nom} ${person.prenom}`
-              : 'Déposer des documents'}
+            {parentDocument
+              ? `Ajouter une version — ${parentDocument.titre}`
+              : person
+                ? `Déposer des documents — ${person.nom} ${person.prenom}`
+                : 'Déposer des documents'}
           </h2>
         </div>
         <div className="hub-modal-body">
+          {parentDocument && (
+            <p style={{ margin: '0 0 var(--hub-space-3)', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              Nouvelle version de « {parentDocument.titre} » ({parentDocument.filename}) —
+              elle sera chaînée après ce document (chaîne visible via l'icône Versions).
+            </p>
+          )}
           {localError && (
             <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
               {localError.message}

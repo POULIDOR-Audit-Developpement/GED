@@ -1,4 +1,4 @@
-import { Archive, Download, Eye, FileText, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 
 // Tableau des documents — shape DocumentItem du backend (person_*/type_*
@@ -14,11 +14,14 @@ import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } fro
 // n'embarquent pas tous les champs v1 (person_name concaténé, pas
 // size_bytes/uploaded_by/type_id) : affichage et actions tolérants — le
 // type_id manquant est résolu côté vue avant ouverture du dialogue d'édition.
+// v2 (Task 10) : action `onVersions` (icône History) — ouvre le bloc
+// « Versions » de PersonDetail (chaîne ASC + avenant prérempli).
 export default function DocumentsTable({
   documents,
   canWrite = false,
   emptyLabel = 'Aucun document',
   onOpen,
+  onVersions,
   onDownload,
   onEdit,
   onToggleStatus,
@@ -175,6 +178,17 @@ export default function DocumentsTable({
                         onClick={() => onOpen(doc)}
                       >
                         <Eye size={14} />
+                      </button>
+                    )}
+                    {onVersions && (
+                      <button
+                        type="button"
+                        className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Voir les versions de ${doc.titre}`}
+                        title="Versions / avenants"
+                        onClick={() => onVersions(doc)}
+                      >
+                        <History size={14} />
                       </button>
                     )}
                     <button

@@ -30,13 +30,15 @@ export function useDocumentUpload({ invalidateKeys = [] } = {}) {
       if (!token) throw new Error('Connexion requise.')
 
       // Parties nommées `files` (contrat backend Task 7) + champs texte ;
-      // les valeurs vides sont omises (dates/notes optionnelles).
+      // les valeurs vides sont omises (dates/notes optionnelles). v2
+      // (Task 10) : `parent_document_id` (chaînage de version) et
+      // `metadata` (objet → part JSON string, validée côté serveur) — le
+      // multipart transporte TOUT en texte, un objet est sérialisé.
       const formData = new FormData()
       for (const file of files) formData.append('files', file)
       for (const [key, value] of Object.entries(fields)) {
-        if (value !== undefined && value !== null && value !== '') {
-          formData.append(key, value)
-        }
+        if (value === undefined || value === null || value === '') continue
+        formData.append(key, typeof value === 'object' ? JSON.stringify(value) : value)
       }
 
       const send = (bearer) =>
