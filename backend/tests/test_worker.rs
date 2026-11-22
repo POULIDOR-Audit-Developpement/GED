@@ -30,14 +30,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{
-    apply_app_migrations, fresh_pool, has_bin, minimal_pdf, setup_test_db, state_with_jwks,
-    teardown_db, test_config,
+    apply_app_migrations, fresh_pool, has_bin, minimal_pdf, mount_meili, setup_test_db,
+    state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
 use ged_am::worker::{claim_job, run_once, sweep_retention};
 use hub_client::state::AppState;
 use serde_json::Value;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
@@ -45,6 +46,7 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 /// Contexte de test : state (pool + config UPLOADS_DIR en tempdir) + DB.
 struct Ctx {
     state: Arc<AppState>,
+    server: MockServer,
     uploads: tempfile::TempDir,
     db_name: String,
 }
@@ -52,6 +54,7 @@ struct Ctx {
 async fn mount() -> Option<Ctx> {
     let db = setup_test_db().await?;
     let server = MockServer::start().await;
+    mount_meili(&server).await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
@@ -61,9 +64,13 @@ async fn mount() -> Option<Ctx> {
         "UPLOADS_DIR".to_string(),
         uploads.path().to_string_lossy().to_string(),
     );
+    // Meili simulé : consommé par les jobs sync (pin « sync sans toucher
+    // search_status »).
+    cfg.insert("MEILI_URL".to_string(), server.uri());
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     Some(Ctx {
         state,
+        server,
         uploads,
         db_name: db.name,
     })
@@ -246,6 +253,78 @@ async fn extract_failure_after_3_attempts() {
 
     // Review Focus 1 : le worker ne crash jamais — la boucle continue
     // (aucun job eligible → run_once renvoie false sans paniquer).
+    assert!(!run_once(&ctx.state).await);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Sync en échec — retry 3 comme extract SANS toucher search_status (fix review C)
+// ---------------------------------------------------------------------------
+
+/// Route du push documents de l'index par défaut des tests.
+const MEILI_DOCS_ROUTE: &str = "/indexes/documents/documents";
+
+#[tokio::test]
+async fn sync_failure_keeps_search_status_intact() {
+    let Some(ctx) = mount().await else { return };
+    // Document DÉJÀ correctement extrait (état posé par le job extract) :
+    // `indexed` + texte en base. Une panne Meili prolongée ne doit JAMAIS
+    // le faire basculer en `failed` (le brief : « sync → retry 3 comme
+    // extract SANS toucher search_status ») — sinon l'UI lirait « échec
+    // d'extraction » pour un texte extrait avec succès (Review Focus 1).
+    let doc = insert_document(&ctx, "sync/panne.pdf").await;
+    sqlx::query(
+        "UPDATE documents SET search_status = 'indexed', \
+         text_content = 'texte extrait avec succès' WHERE id = $1",
+    )
+    .bind(&doc)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("état indexed + texte");
+    let job = insert_job(&ctx, &doc, "sync", 0).await;
+
+    // Meili en panne PERSISTANTE (500 sur chaque push).
+    Mock::given(method("POST"))
+        .and(path(MEILI_DOCS_ROUTE))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&ctx.server)
+        .await;
+
+    // 3 tentatives simulées (replay manuel du backoff, miroir du brief).
+    for tour in 1..=3 {
+        reset_pending(&ctx, &job).await;
+        assert!(run_once(&ctx.state).await, "tour {tour} : job sync claimé");
+        let (state, attempts, last_error) = job_row(&ctx, &job).await;
+        if tour < 3 {
+            assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
+            assert_eq!(attempts, tour as i32);
+        } else {
+            assert_eq!(state, "error", "tour 3 : échec définitif du sync");
+            assert_eq!(attempts, 3);
+            assert!(last_error.is_some(), "last_error tracé (diagnostic)");
+        }
+    }
+
+    // Le document reste INDEXÉ avec son texte : le sync en échec ne
+    // touche JAMAIS search_status/text_content.
+    let (search_status, text): (String, Option<String>) =
+        sqlx::query_as("SELECT search_status, text_content FROM documents WHERE id = $1")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
+    assert_eq!(
+        search_status, "indexed",
+        "panne Meili ≠ échec d'extraction : {search_status}"
+    );
+    assert_eq!(
+        text.as_deref(),
+        Some("texte extrait avec succès"),
+        "text_content intact"
+    );
+
+    // Le worker ne crash pas (boucle continue, aucun job eligible).
     assert!(!run_once(&ctx.state).await);
 
     ctx.teardown().await;

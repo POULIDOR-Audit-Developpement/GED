@@ -28,11 +28,14 @@
 //! (exclusivité du claim, run « manuel de la boucle » des tests) — en
 //! production seul [`spawn`] est appelé (main.rs).
 
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::Path as StdPath;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
+use futures_util::FutureExt;
 use serde_json::json;
 use tracing::{error, info, warn};
 
@@ -58,10 +61,33 @@ pub fn spawn(state: Arc<AppState>) {
     tokio::spawn(async move { worker_loop(state).await });
 }
 
+/// Exécute un tick du worker en ISOLANT une éventuelle panic (plan :
+/// « panique worker isolée par itération ») — la boucle est panic-free
+/// par construction (tout est `Err(String)`), mais l'isolation est
+/// structurelle : une panic future (régression, dépendance) ne tuerait
+/// ni l'ingestion ni le sweep RGPD. Sur panic : log + `None` (le job
+/// `running` courant sera repris au boot par l'orphan-reset ; le sweep
+/// repartira au prochain tick 24 h) et la boucle CONTINUE.
+async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Option<T> {
+    match future.catch_unwind().await {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|message| (*message).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic sans message".to_string());
+            error!("💥 Panic isolée dans le worker — boucle poursuivie : {message}");
+            None
+        }
+    }
+}
+
 /// Boucle infinie du worker : boot (orphelins + sweep), puis claim /
 /// traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché toutes les
-/// 24 h. Aucun retour en erreur ne sort de la boucle : le worker ne crash
-/// jamais (chaque incident est loggé et le cycle reprend).
+/// 24 h. Chaque tick (claim/process ET sweep) est isolé par
+/// [`isolated`] : aucun incident — erreur loggée OU panic — ne sort de
+/// la boucle (le worker ne crash jamais).
 async fn worker_loop(state: Arc<AppState>) {
     info!("worker GED démarré");
 
@@ -93,10 +119,14 @@ async fn worker_loop(state: Arc<AppState>) {
     }
 
     loop {
-        run_once(&state).await;
+        // Tick claim/process — panic isolée par itération (plan) : log +
+        // reprise, le job 'running' courant sera repris au boot.
+        let _ = isolated(AssertUnwindSafe(run_once(&state))).await;
         tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
         if last_sweep.elapsed() >= SWEEP_INTERVAL {
-            run_sweep(&state).await;
+            // Tick sweep RGPD — même isolation (une panic ici ne doit pas
+            // tuer l'ingestion ; reprise au prochain passage 24 h).
+            let _ = isolated(AssertUnwindSafe(run_sweep(&state))).await;
             last_sweep = Instant::now();
         }
     }
@@ -189,6 +219,7 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
                 document_id,
                 attempts,
                 &format!("lecture document : {err}"),
+                true,
             )
             .await;
             return;
@@ -213,6 +244,7 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
                     document_id,
                     attempts,
                     &format!("écriture text_content : {err}"),
+                    true,
                 )
                 .await;
                 return;
@@ -266,7 +298,7 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
             }
             info!("📄 Document {document_id} ignoré (mime non extractible) — sync planifié");
         }
-        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err).await,
+        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err, true).await,
     }
 }
 
@@ -300,6 +332,7 @@ async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, at
                 document_id,
                 attempts,
                 &format!("lecture document : {err}"),
+                false,
             )
             .await;
             return;
@@ -324,7 +357,12 @@ async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, at
             let _ = complete_job(&state.pool, job_id).await;
             info!("🔎 Document {document_id} poussé vers Meilisearch");
         }
-        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err).await,
+        // Retry 3 identiques à extract, SANS toucher search_status (le
+        // texte est déjà extrait et en base — une panne Meili n'est pas
+        // un échec d'extraction ; le rebuild admin resynchronisera).
+        Err(err) => {
+            fail_job(&state.pool, job_id, document_id, attempts, &err, false).await
+        }
     }
 }
 
@@ -340,9 +378,20 @@ async fn complete_job(pool: &sqlx::PgPool, job_id: &str) -> Result<(), sqlx::Err
 /// Échec de traitement : `attempts+1` ; en-deçà de [`MAX_ATTEMPTS`] →
 /// re-queue 'pending' (le backoff `attempts * 10 s` est porté par
 /// `updated_at` + le filtre du claim), sinon `state='error'` +
-/// `last_error` + document `search_status='failed'`. Jamais de panic :
-/// une DB injoignable est loggée, la boucle continue.
-async fn fail_job(pool: &sqlx::PgPool, job_id: &str, document_id: &str, attempts: i32, err: &str) {
+/// `last_error`. `touch_search_status` : seul le job `extract` peut
+/// basculer le document en `search_status='failed'` (échec D'EXTRACTION,
+/// Review Focus 1) — le job `sync` en échec (panne Meili) ne touche
+/// JAMAIS l'état de recherche (le texte reste extrait et en base, le
+/// rebuild admin resynchronisera, spec v2 §6). Jamais de panic : une DB
+/// injoignable est loggée, la boucle continue.
+async fn fail_job(
+    pool: &sqlx::PgPool,
+    job_id: &str,
+    document_id: &str,
+    attempts: i32,
+    err: &str,
+    touch_search_status: bool,
+) {
     let new_attempts = attempts + 1;
     if new_attempts >= MAX_ATTEMPTS {
         if let Err(db_err) = sqlx::query(
@@ -357,13 +406,15 @@ async fn fail_job(pool: &sqlx::PgPool, job_id: &str, document_id: &str, attempts
         {
             error!("❌ Job {job_id} : écriture état 'error' impossible : {db_err}");
         }
-        if let Err(db_err) =
-            sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
-                .bind(document_id)
-                .execute(pool)
-                .await
-        {
-            error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+        if touch_search_status {
+            if let Err(db_err) =
+                sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                    .bind(document_id)
+                    .execute(pool)
+                    .await
+            {
+                error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+            }
         }
         error!(
             "❌ Job {job_id} (document {document_id}) : échec définitif après \
@@ -465,4 +516,38 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
         }
     }
     purged
+}
+
+// ---------------------------------------------------------------------------
+// Tests unitaires internes — isolation panic (fix review C, plan)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une panic dans un tick est ABSORBÉE (pas propagée à la boucle) et
+    /// loggée ; un tick sain passe tel quel. Pin structurel de l'isolation
+    /// « par itération » exigée par le plan : même si la boucle est
+    /// panic-free par construction, une panic future ne tue ni l'ingestion
+    /// ni le sweep RGPD.
+    #[tokio::test]
+    async fn isolated_absorbs_panic_and_passes_values() {
+        // Silence du hook de panic pour un output de test propre (la panic
+        // EST attendue et capturée par catch_unwind).
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+
+        let panicked = isolated(AssertUnwindSafe(async {
+            panic!("boom ingestion");
+        }))
+        .await;
+        let healthy = isolated(AssertUnwindSafe(async { 42u8 })).await;
+
+        // Restaure le hook AVANT tout assert (les asserts peuvent paniquer).
+        std::panic::set_hook(default_hook);
+
+        assert!(panicked.is_none(), "panic absorbée : None, jamais propagée");
+        assert_eq!(healthy, Some(42), "tick sain transmis intact");
+    }
 }

@@ -155,10 +155,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      # Meili attendu SAIN avant l'API : le worker applique les settings au
-      # boot (best-effort — une panne reste non bloquante côté app).
+      # `service_started` = ordre de démarrage SEUL (PAS de condition:
+      # service_healthy) : Meili est OPTIONNEL au boot — une panne de
+      # l'index de recherche ne doit JAMAIS empêcher l'API de démarrer
+      # (Review Focus 2 : « Meili absent/HS → app démarre », /search
+      # répond en repli SQL `degraded:true`). Le worker boote
+      # gracieusement sans Meili ; un rebuild admin resynchronisera.
       meilisearch:
-        condition: service_healthy
+        condition: service_started
     networks:
       - app-network
     # Permet de résoudre host.docker.internal vers l'IP de l'hôte

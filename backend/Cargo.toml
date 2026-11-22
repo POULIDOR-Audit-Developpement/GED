@@ -19,6 +19,10 @@ sha2 = "0.10"
 # Stream du download (ReaderStream → axum Body::from_stream) : pas de
 # lecture complète en mémoire (spec GED §8 performance).
 tokio-util = { version = "0.7", features = ["io"] }
+# Isolation panic du worker (fix review C, plan « panique isolée par
+# itération ») : FutureExt::catch_unwind autour du tick claim/process et
+# du sweep RGPD — même spec que hub-client (std, pas de features réseau).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # GED v2 (Task 1) : feature `process` — le worker d'ingestion lance les
 # binaires poppler/tesseract en processus fils (tokio::process::Command).
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "process"] }
