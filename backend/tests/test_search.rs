@@ -6,9 +6,10 @@
 //!
 //! Pinés (wiremock simule Meili — base commune via `mount_meili`) :
 //! - `search_injects_domain_filter` : habilitations INJECTÉES serveur dans
-//!   le filtre (`domain IN ["rh"]`), filtres user + facets transmis, réponse
-//!   mappée (items = hits, total = totalHits, facets = facetDistribution,
-//!   degraded = false) ;
+//!   le filtre (`(domain IN ["rh"] OR domain = "both")` — types both
+//!   toujours visibles, clause miroir SQL), filtres user + facets transmis,
+//!   réponse mappée (items = hits, total = totalHits, facets =
+//!   facetDistribution, degraded = false) ;
 //! - fail-closed `Some([])` (ruling 5) : réponse vide DIRECTE sans appel
 //!   Meili ;
 //! - `search_degraded_fallback` : Meili 500 → 200 en repli SQL
@@ -36,7 +37,10 @@ use common::{
     mount_meili, multipart_request, received_count, received_json, request, serve, setup_test_db,
     state_with_jwks, teardown_db, test_config, text_part,
 };
+use ged_am::meili::FILTERABLE_ATTRIBUTES;
+use ged_am::routes::documents::{meili_doc_json, DocumentRow};
 use ged_am::worker::run_once;
+use chrono::{NaiveDate, Utc};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -208,6 +212,14 @@ async fn search_injects_domain_filter() {
         filter.contains("domain IN [\"rh\"]"),
         "habilitations injectées serveur : {filter}"
     );
+    // Types « both » toujours visibles à tout utilisateur HABILITÉ (clause
+    // canonique SQL miroir — gap adjacent C1 révélé par la recette réelle :
+    // sans ce OR, contrat/avenant/justificatif (domain=both, seedés) sont
+    // invisibles en /search pour tout user habilité).
+    assert!(
+        filter.contains("domain = \"both\""),
+        "clause both toujours visible : {filter}"
+    );
     assert!(
         filter.contains("type_code = \"contrat\""),
         "filtre user transmis : {filter}"
@@ -336,7 +348,10 @@ async fn sync_pushes_meili_doc() {
     assert_eq!(pushed["id"], doc_id, "{pushed}");
     assert_eq!(pushed["titre"], "Contrat Dupont", "{pushed}");
     assert_eq!(pushed["type_code"], "contrat", "{pushed}");
-    assert_eq!(pushed["type_domain"], "both", "{pushed}");
+    // Champ d'habilitation indexé sous « domain » (C1) : c'est le nom
+    // attendu par le filtre serveur (`domain IN [...]`) et la facette front
+    // (`facets?.domain`) — « type_domain » n'existe plus dans l'index.
+    assert_eq!(pushed["domain"], "both", "{pushed}");
     assert_eq!(pushed["status"], "actif", "{pushed}");
     assert_eq!(pushed["person_kind"], Value::Null, "{pushed}");
     assert_eq!(pushed["person_name"], "", "{pushed}");
@@ -608,4 +623,62 @@ async fn purge_log_endpoint_paginates() {
     assert_eq!(status, 403);
 
     ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Pin d'intégration C1 (review finale) — attributs filtrables présents
+// dans le document poussé
+// ---------------------------------------------------------------------------
+
+/// Le document poussé vers Meili ([`meili_doc_json`]) doit porter CHAQUE
+/// attribut déclaré filtrable ([`FILTERABLE_ATTRIBUTES`] — source partagée
+/// avec `ensure_settings`). Sinon Meili accepte la recherche (200) mais le
+/// filtre d'habilitation `domain` et les facettes `type_code`/`status`
+/// n'ont AUCUNE valeur à matcher → réponse vide pour tout utilisateur
+/// habilité, sans erreur (le Critical C1 de la review finale : couture
+/// inter-modules settings ↔ shape du document). Test pur (doc construit en
+/// mémoire) : aucune DB/Meili requis, jamais skip.
+#[test]
+fn pushed_doc_exposes_all_filterable_attributes() {
+    let row = DocumentRow {
+        id: "d1".to_string(),
+        person_id: Some("p1".to_string()),
+        type_id: "t1".to_string(),
+        titre: "Titre".to_string(),
+        filename: "fichier.pdf".to_string(),
+        stored_path: "client/p1/contrat/2026/11/d1.pdf".to_string(),
+        mime_type: Some("application/pdf".to_string()),
+        size_bytes: 12,
+        sha256: "0".repeat(64),
+        status: "actif".to_string(),
+        date_debut: NaiveDate::from_ymd_opt(2026, 1, 1),
+        date_fin: NaiveDate::from_ymd_opt(2026, 12, 31),
+        notes: None,
+        uploaded_by: "chef".to_string(),
+        deleted_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        search_status: "indexed".to_string(),
+        retention_until: NaiveDate::from_ymd_opt(2031, 1, 1),
+        metadata: None,
+        person_nom: Some("Dupont".to_string()),
+        person_prenom: Some("Jean".to_string()),
+        person_kind: Some("client".to_string()),
+        type_code: "contrat".to_string(),
+        type_libelle: "Contrat".to_string(),
+        type_domain: "rh".to_string(),
+    };
+    let doc = meili_doc_json(&row, Some("texte extrait"));
+    for attribute in FILTERABLE_ATTRIBUTES {
+        assert!(
+            doc.get(*attribute).is_some(),
+            "attribut filtrable « {attribute} » absent du doc poussé — le filtre/facette ne matchera jamais rien (C1) : {doc}"
+        );
+    }
+    // Chaque attribut filtrable est alimenté avec sa valeur attendue :
+    assert_eq!(doc["domain"], "rh", "habilitation portée par « domain » : {doc}");
+    assert_eq!(doc["type_code"], "contrat", "{doc}");
+    assert_eq!(doc["status"], "actif", "{doc}");
+    assert_eq!(doc["person_id"], "p1", "{doc}");
+    assert_eq!(doc["person_kind"], "client", "{doc}");
 }

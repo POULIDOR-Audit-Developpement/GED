@@ -265,8 +265,14 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
 }
 
 /// Shape du DOCUMENT Meilisearch (Task 7, spec v2 §7) — id = id SQL
-/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `type_domain`
-/// portant le cloisonnement, `text_content` pour le plein-texte.
+/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `domain`
+/// portant le cloisonnement (champ indexé attendu par le filtre serveur
+/// `domain IN [...]`, la facette `domain` et le front `facets?.domain` —
+/// review finale C1 : un nom « type_domain » n'était ciblé par AUCUN
+/// filterableAttribute → recherche vide pour tout utilisateur habilité),
+/// `text_content` pour le plein-texte. Chaque attribut de
+/// [`crate::meili::FILTERABLE_ATTRIBUTES`] doit exister ici (pin
+/// `pushed_doc_exposes_all_filterable_attributes`).
 /// `text_content` doit être PRÉ-TRONQUÉ par l'appelant à
 /// `ged_text_max_bytes` ([`crate::extraction::truncate_text`] — la
 /// fonction reste sans cfg pour miroir la signature du plan ; le texte
@@ -288,7 +294,7 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "person_kind": row.person_kind,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
-        "type_domain": row.type_domain,
+        "domain": row.type_domain,
         "status": row.status,
         "date_debut": row.date_debut.map(|d| d.to_string()),
         "date_fin": row.date_fin.map(|d| d.to_string()),
@@ -1714,8 +1720,9 @@ async fn search_documents(
         .min(PAGE_SIZE_CAP);
 
     // Cloisonnement fail-closed (Task 3) : habilitations → filtre domaine
-    // INJECTÉ SERVEUR (jamais pris dans la query) ; `Some([])` → réponse
-    // vide DIRECTE, sans appel Meili (ruling 5, cohérence fail-closed B).
+    // INJECTÉ SERVEUR (jamais pris dans la query, clause miroir SQL avec
+    // les types « both » toujours visibles) ; `Some([])` → réponse vide
+    // DIRECTE, sans appel Meili (ruling 5, cohérence fail-closed B).
     let domains =
         allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
@@ -1733,7 +1740,16 @@ async fn search_documents(
     let mut clauses: Vec<String> = Vec::new();
     if let Some(list) = &domains {
         let quoted: Vec<String> = list.iter().map(|d| meili_quote(d)).collect();
-        clauses.push(format!("domain IN [{}]", quoted.join(", ")));
+        // Miroir de la clause SQL canonique (domain.rs) : les types « both »
+        // restent visibles à tout utilisateur HABILITÉ. Sans ce OR, les
+        // documents de types both (contrat/avenant/justificatif — seedés)
+        // seraient invisibles en recherche pour tout user habilité (gap
+        // adjacent du C1, révélé par la recette in-container).
+        clauses.push(format!(
+            "(domain IN [{}] OR domain = {})",
+            quoted.join(", "),
+            meili_quote("both")
+        ));
     }
     if let Some(value) = query.type_code.as_deref().filter(|v| !v.is_empty()) {
         clauses.push(format!("type_code = {}", meili_quote(value)));

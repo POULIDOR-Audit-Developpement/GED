@@ -27,6 +27,23 @@ use tracing::error;
 
 use hub_client::config::Config;
 
+/// Attributs filtrables de l'index (facettes du front + filtres serveur,
+/// dont `domain` = cloisonnement des habilitations) — SOURCE UNIQUE
+/// référencée par [`MeiliClient::ensure_settings`] (PATCH settings) ET par
+/// le pin d'intégration de test_search (`pushed_doc_exposes_all_
+/// filterable_attributes`) : tout attribut listé ici DOIT exister dans le
+/// document poussé par [`crate::routes::documents::meili_doc_json`],
+/// sinon Meili accepte la requête mais ne matche JAMAIS rien (recherche
+/// vide pour tout utilisateur habilité, sans aucune erreur — review finale
+/// C1).
+pub const FILTERABLE_ATTRIBUTES: &[&str] = &[
+    "type_code",
+    "domain",
+    "status",
+    "person_id",
+    "person_kind",
+];
+
 /// Client Meilisearch (url, clé maître, index, timeout) — requêtes JSON
 /// via reqwest (rustls, même spec que le socle).
 pub struct MeiliClient {
@@ -100,7 +117,7 @@ impl MeiliClient {
             .request(reqwest::Method::PATCH, &settings_path)
             .json(&json!({
                 "searchableAttributes": ["titre", "filename", "person_name", "text_content"],
-                "filterableAttributes": ["type_code", "domain", "status", "person_id", "person_kind"],
+                "filterableAttributes": FILTERABLE_ATTRIBUTES,
                 "sortableAttributes": ["created_at", "date_fin"],
             }))
             .send()
