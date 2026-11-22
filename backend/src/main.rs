@@ -67,6 +67,14 @@ async fn run() {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let handles = run_lifespan(state.clone(), shutdown_rx).await;
 
+    // 2bis. Worker GED (Task 6) : file de jobs (extract) + sweep purge
+    //    RGPD, boucle dédiée en fond — no-op si GED_WORKER_ENABLED=0.
+    //    Démarré APRÈS run_lifespan (migrations appliquées : les tables
+    //    jobs/documents existent) et AVANT serve (usage du brief).
+    if state.cfg.ged_worker_enabled {
+        ged_am::worker::spawn(state.clone());
+    }
+
     // 3. Serve IMMÉDIAT (usage piné G4) : le bind précède tout endpoint
     //    bloquant — l'app sert même Hub injoignable.
     let listener = match TcpListener::bind(BIND_ADDR).await {

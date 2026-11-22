@@ -8,5 +8,7 @@
 //! immédiat). App fine générée par INITIALISE v2 `--backend rust` (copie
 //! tokenisée du squelette, tests recopiés au fil des tâches).
 
+pub mod extraction;
 pub mod routes;
 pub mod storage;
+pub mod worker;

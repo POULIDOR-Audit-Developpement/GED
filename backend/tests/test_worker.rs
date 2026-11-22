@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests worker GED (Task 6, plan 2026-11-22-ged-am-v2) — file de jobs,
+//! sweep purge RGPD et extraction embarquée.
+//!
+//! Pinés :
+//! - claim : 2 jobs pending, 2 claims → ids DIFFÉRENTS (un job 'running'
+//!   n'est plus claimable), ordre created_at (le plus ancien d'abord) ;
+//!   `attempts` est incrémenté par le TRAITEMENT des échecs (re-queue) et
+//!   le backoff `attempts * 10 s` empêche le re-claim immédiat ;
+//! - extract sur fichier inexistant : après 3 tentatives → job
+//!   state='error' + last_error + document `search_status='failed'`
+//!   (Review Focus 1 : le worker ne crash jamais, la boucle continue) ;
+//! - sweep purge : `retention_until` hier → purge_log (traçabilité RGPD
+//!   AVANT suppression, détails reason=retention_expired), fichier
+//!   supprimé du volume, ligne supprimée (jobs CASCADE) ;
+//! - sweep garde : `retention_until` = today (strictement `<
+//!   today` requis) ou today+1 → ligne, fichier et purge_log intacts ;
+//! - extraction réelle : pdftotext sur un PDF minimal VALIDE → texte
+//!   extrait ; mime non PDF/image → `Skipped`. Skip gracieux si
+//!   `pdftotext` absent de l'hôte (rejeu in-container via verify-feature,
+//!   poppler/tesseract installés par le Dockerfile).
+//!
+//! PostgreSQL réel jetable, skip gracieux sans `HUB_TEST_DATABASE_URL`.
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{
+    apply_app_migrations, fresh_pool, setup_test_db, state_with_jwks, teardown_db, test_config,
+};
+use ged_am::extraction::{extract_text, ExtractOutcome};
+use ged_am::worker::{claim_job, run_once, sweep_retention};
+use hub_client::state::AppState;
+use serde_json::Value;
+use wiremock::MockServer;
+
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+
+/// Contexte de test : state (pool + config UPLOADS_DIR en tempdir) + DB.
+struct Ctx {
+    state: Arc<AppState>,
+    uploads: tempfile::TempDir,
+    db_name: String,
+}
+
+async fn mount() -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
+    let mut cfg = test_config(&server);
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    Some(Ctx {
+        state,
+        uploads,
+        db_name: db.name,
+    })
+}
+
+impl Ctx {
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
+}
+
+/// INSERT direct d'un document actif (stored_path RELATIF sous
+/// UPLOADS_DIR) — retourne son id.
+async fn insert_document(ctx: &Ctx, stored_path: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by) \
+         VALUES ($1, $2, 'Document test', 'test.pdf', $3, 'application/pdf', 10, $4, 'tester')",
+    )
+    .bind(&id)
+    .bind(SEED_CONTRAT)
+    .bind(stored_path)
+    .bind("0".repeat(64))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document");
+    id
+}
+
+/// INSERT direct d'un job (state='pending', attempts=0) — `backdate_hours`
+/// fixe l'ordre du claim (ORDER BY created_at doit être déterministe).
+async fn insert_job(ctx: &Ctx, document_id: &str, job_type: &str, backdate_hours: i64) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type, created_at, updated_at) \
+         VALUES ($1, $2, $3, NOW() - make_interval(hours => $4::int), \
+         NOW() - make_interval(hours => $4::int))",
+    )
+    .bind(&id)
+    .bind(document_id)
+    .bind(job_type)
+    .bind(backdate_hours)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct job");
+    id
+}
+
+/// Remet un job en 'pending' avec updated_at backdaté (simulation de replay
+/// — contourne le backoff attempts*10 s pour la tentative suivante).
+async fn reset_pending(ctx: &Ctx, job_id: &str) {
+    sqlx::query("UPDATE jobs SET state='pending', updated_at = NOW() - interval '1 hour' WHERE id = $1")
+        .bind(job_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset job pending");
+}
+
+/// (state, attempts, last_error) d'un job — lecture EN BASE.
+async fn job_row(ctx: &Ctx, job_id: &str) -> (String, i32, Option<String>) {
+    sqlx::query_as::<_, (String, i32, Option<String>)>(
+        "SELECT state, attempts, last_error FROM jobs WHERE id = $1",
+    )
+    .bind(job_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture job")
+}
+
+async fn search_status_of(ctx: &Ctx, document_id: &str) -> String {
+    sqlx::query_as::<_, (String,)>(
+        "SELECT search_status FROM documents WHERE id = $1",
+    )
+    .bind(document_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture search_status")
+    .0
+}
+
+async fn scalar_count(ctx: &Ctx, sql: &str) -> i64 {
+    sqlx::query_as::<_, (i64,)>(sql)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count")
+        .0
+}
+
+// ---------------------------------------------------------------------------
+// Claim — exclusivité, ordre created_at, attempts par traitement d'échec
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn claim_is_exclusive_and_ordered() {
+    let Some(ctx) = mount().await else { return };
+    let doc1 = insert_document(&ctx, "missing/one.pdf").await;
+    let doc2 = insert_document(&ctx, "missing/two.pdf").await;
+    // job_a le PLUS ANCIEN (2 h), job_b « maintenant ».
+    let job_a = insert_job(&ctx, &doc1, "extract", 2).await;
+    let job_b = insert_job(&ctx, &doc2, "extract", 0).await;
+
+    // 1. Ordre : le plus ancien sort en premier, shape complète retournée.
+    let (id_a, doc_a, kind_a, attempts_a) = claim_job(&ctx.state.pool).await.expect("1er claim");
+    assert_eq!(id_a, job_a, "ORDER BY created_at : le plus ancien d'abord");
+    assert_eq!(doc_a, doc1);
+    assert_eq!(kind_a, "extract");
+    assert_eq!(attempts_a, 0, "attempts initial (porté par le re-queue, pas le claim)");
+
+    // 2. Exclusivité : job_a est passé 'running' → le 2e claim renvoie
+    //    job_b, jamais job_a.
+    let (id_b, doc_b, _, _) = claim_job(&ctx.state.pool).await.expect("2e claim");
+    assert_eq!(id_b, job_b, "job_a 'running' non re-claimable");
+    assert_eq!(doc_b, doc2);
+    assert_ne!(id_a, id_b);
+
+    // 3. Puis plus rien : les deux sont 'running'.
+    assert!(
+        claim_job(&ctx.state.pool).await.is_none(),
+        "exclusivité : aucun pending restant"
+    );
+
+    // 4. attempts incrémentés par le TRAITEMENT des échecs : remise en
+    //    pending backdatée (simulation de replay), deux passages boucle →
+    //    chaque job échoue UNE fois (fichier inexistant) → attempts 0 → 1.
+    reset_pending(&ctx, &job_a).await;
+    reset_pending(&ctx, &job_b).await;
+    assert!(run_once(&ctx.state).await, "1re itération : un job traité");
+    assert!(run_once(&ctx.state).await, "2e itération : l'AUTRE job traité");
+    assert!(
+        !run_once(&ctx.state).await,
+        "backoff attempts*10 s : les deux échecs viennent d'être re-queués"
+    );
+    let (state_a, attempts_a, _) = job_row(&ctx, &job_a).await;
+    let (state_b, attempts_b, _) = job_row(&ctx, &job_b).await;
+    assert_eq!(attempts_a, 1, "attempts incrémenté par l'échec");
+    assert_eq!(attempts_b, 1);
+    assert_eq!(state_a, "pending", "re-queue tant que attempts < 3");
+    assert_eq!(state_b, "pending");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Extract en échec — 3 tentatives puis error + search_status='failed'
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn extract_failure_after_3_attempts() {
+    let Some(ctx) = mount().await else { return };
+    // Fichier inexistant sur le volume → chaque extraction échoue.
+    let doc = insert_document(&ctx, "missing/inexistant.pdf").await;
+    let job = insert_job(&ctx, &doc, "extract", 0).await;
+
+    // 3 tentatives simulées : chaque tour est réarmé en pending backdaté
+    // (UPDATE manuel du champ attempts — miroir du brief : le backoff réel
+    // attend attempts*10 s).
+    for tour in 1..=3 {
+        reset_pending(&ctx, &job).await;
+        assert!(run_once(&ctx.state).await, "tour {tour} : job claimé et traité");
+        let (state, attempts, last_error) = job_row(&ctx, &job).await;
+        if tour < 3 {
+            assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
+            assert_eq!(attempts, tour as i32, "tour {tour} : attempts incrémenté");
+        } else {
+            assert_eq!(state, "error", "tour 3 : échec définitif");
+            assert_eq!(attempts, 3);
+            assert!(
+                last_error.is_some(),
+                "last_error tracé pour diagnostic"
+            );
+        }
+        assert_eq!(
+            search_status_of(&ctx, &doc).await,
+            if tour < 3 { "pending" } else { "failed" },
+            "search_status ne bascule qu'à l'échec DÉFINITIF"
+        );
+    }
+
+    // Review Focus 1 : le worker ne crash jamais — la boucle continue
+    // (aucun job eligible → run_once renvoie false sans paniquer).
+    assert!(!run_once(&ctx.state).await);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Sweep rétention — purge RGPD (purge_log AVANT, fichier, ligne+CASCADE)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sweep_purges_expired() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "expired/doc.pdf").await;
+    // Fichier ÉCRIT sur le volume : la purge doit le supprimer.
+    let full = ctx.uploads.path().join("expired/doc.pdf");
+    tokio::fs::create_dir_all(full.parent().expect("parent"))
+        .await
+        .expect("mkdir expired/");
+    tokio::fs::write(&full, b"%PDF-1.4 expire").await.expect("write fichier");
+    // Rétention échue hier + un job lié (doit disparaître par CASCADE).
+    sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE - 1 WHERE id = $1")
+        .bind(&doc)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("backdate retention");
+    let _job = insert_job(&ctx, &doc, "extract", 0).await;
+
+    let today = chrono::Utc::now().date_naive();
+    let purged = sweep_retention(&ctx.state, today).await;
+    assert_eq!(purged, 1, "exactement un document purgé");
+
+    assert!(!full.exists(), "fichier supprimé du volume");
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM documents").await,
+        0,
+        "ligne document supprimée"
+    );
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM jobs").await,
+        0,
+        "job lié supprimé par CASCADE"
+    );
+
+    // purge_log : traçabilité RGPD avec les colonnes exactes (la ligne
+    // documents a disparu, le journal reste).
+    let (log_document_id, log_titre, log_filename, log_person, log_sha, log_retention, log_details): (
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<chrono::NaiveDate>,
+        Value,
+    ) = sqlx::query_as(
+        "SELECT document_id, titre, filename, person_id, sha256, retention_until, details \
+         FROM purge_log",
+    )
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("purge_log écrit AVANT la suppression");
+    assert_eq!(log_document_id.as_deref(), Some(doc.as_str()), "document_id");
+    assert_eq!(log_titre, "Document test", "titre");
+    assert_eq!(log_filename, "test.pdf", "filename");
+    assert_eq!(log_person, None, "person_id (document général)");
+    assert_eq!(log_sha.as_deref(), Some("0".repeat(64).as_str()), "sha256");
+    assert_eq!(
+        log_retention.map(|d| d.to_string()),
+        Some((today - chrono::Duration::days(1)).to_string()),
+        "retention_until échue"
+    );
+    assert_eq!(
+        log_details["reason"], "retention_expired",
+        "details canoniques : {log_details}"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn sweep_keeps_not_expired() {
+    let Some(ctx) = mount().await else { return };
+    let doc_today = insert_document(&ctx, "kept/today.pdf").await;
+    let doc_future = insert_document(&ctx, "kept/future.pdf").await;
+    for relative in ["kept/today.pdf", "kept/future.pdf"] {
+        let full = ctx.uploads.path().join(relative);
+        tokio::fs::create_dir_all(full.parent().expect("parent"))
+            .await
+            .expect("mkdir kept/");
+        tokio::fs::write(&full, b"%PDF-1.4 garde").await.expect("write fichier");
+    }
+    // retention_until = today : strictement `< today` requis → conservé ;
+    // today+1 → conservé.
+    sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE WHERE id = $1")
+        .bind(&doc_today)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("retention today");
+    sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE + 1 WHERE id = $1")
+        .bind(&doc_future)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("retention tomorrow");
+
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(sweep_retention(&ctx.state, today).await, 0, "rien à purger");
+
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM documents").await,
+        2,
+        "lignes conservées"
+    );
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM purge_log").await,
+        0,
+        "aucune trace de purge"
+    );
+    assert!(
+        ctx.uploads.path().join("kept/today.pdf").exists()
+            && ctx.uploads.path().join("kept/future.pdf").exists(),
+        "fichiers conservés"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Extraction réelle — pdftotext (skip gracieux si binaire absent)
+// ---------------------------------------------------------------------------
+
+/// Binaire présent sur l'hôte ? (les tests réels sautent sinon — le rejeu
+/// complet a lieu in-container, poppler/tesseract installés par le
+/// Dockerfile.)
+fn has_bin(bin: &str) -> bool {
+    std::process::Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// PDF minimal VALIDE (catalog, page, contenu texte, Helvetica, xref avec
+/// offsets calculés) — suffisant pour pdftotext (texte ASCII dans un
+/// objet /Contents).
+fn minimal_pdf(text: &str) -> Vec<u8> {
+    let stream = format!("BT /F1 18 Tf 72 720 Td ({text}) Tj ET\n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref_pos = out.len();
+    out.extend(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend(b"0000000000 65535 f \n");
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[tokio::test]
+async fn extraction_reads_pdf_text() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP extraction réelle : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount().await else { return };
+    let path = ctx.uploads.path().join("sample.pdf");
+    std::fs::write(
+        &path,
+        minimal_pdf("Contrat de maintenance Dupont ref GEDTEST2026"),
+    )
+    .expect("écriture PDF");
+    let outcome = extract_text(Path::new(&path), "application/pdf", &ctx.state.cfg)
+        .await
+        .expect("extraction PDF sans erreur");
+    match outcome {
+        ExtractOutcome::Text(text) => {
+            assert!(
+                text.contains("GEDTEST2026"),
+                "texte du PDF extrait : {text:?}"
+            );
+        }
+        ExtractOutcome::Skipped => {
+            panic!("un PDF textuel (> 20 caractères) ne doit pas être Skipped")
+        }
+    }
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn extraction_skips_unsupported_mime() {
+    // Aucune DB requise : la logique mime est pure (défauts de config).
+    let cfg = hub_client::config::Config::from_map(&common::map(&[]));
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let path = dir.path().join("rapport.docx");
+    std::fs::write(&path, b"quelques octets").expect("écriture fichier");
+    let outcome = extract_text(Path::new(&path), "application/msword", &cfg)
+        .await
+        .expect("extraction sans erreur");
+    assert!(
+        matches!(outcome, ExtractOutcome::Skipped),
+        "mime non PDF/image → Skipped"
+    );
+}
