@@ -148,7 +148,10 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const updateDoc = useApiMutation({
     endpoint: ({ id, body }) => `/api/documents/${id}`,
     method: 'PUT',
-    invalidateKeys: [['documents'], ['person']],
+    // Review E round 2 : + ['document'] / ['document-versions'] — même
+    // famille que le fix des hooks (clés v2 sans préfixe commun, sinon le
+    // panneau Versions ouvert affiche metadata/statut/rétention périmés).
+    invalidateKeys: [['documents'], ['person'], ['document'], ['document-versions']],
     mutationOptions: { onSuccess: onClose },
   })
 
