@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::error;
 
-use hub_client::auth::{require_role, RoleGuard, RoleLevel};
+use hub_client::auth::{require_role, RoleLevel};
 use hub_client::state::AppState;
 
 use super::documents::{document_item_json, DocumentRow, SELECT_DOCUMENT};

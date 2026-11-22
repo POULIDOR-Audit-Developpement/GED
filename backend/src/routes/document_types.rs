@@ -37,6 +37,7 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use super::domain::allowed_domains;
+use crate::routes::documents::recompute_for_type;
 
 // ---------------------------------------------------------------------------
 // Routeur — GET gated USER, écritures gated ADMIN (sous-router)
@@ -125,6 +126,18 @@ struct TypeInput {
     libelle: String,
     applies_to: String,
     sort_order: Option<i32>,
+    /// Durée de conservation (v2 Task 5) : absent = inchangé, null = NULL
+    /// (jamais purgée automatiquement), valeur = 1..=100 (contrainte CHECK).
+    #[serde(default, deserialize_with = "dual_option_i32")]
+    retention_years: Option<Option<i32>>,
+}
+
+/// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
+fn dual_option_i32<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i32>::deserialize(deserializer).map(Some)
 }
 
 /// code/libellé non vides (Field min_length=1) et applies_to ∈
@@ -253,20 +266,58 @@ async fn update_document_type(
     if let Err(response) = validate_input(&input) {
         return response;
     }
+    // Rétention (v2 Task 5) : 1..=100 sinon 422 (miroir de la contrainte
+    // CHECK `retention_years BETWEEN 1 AND 100`).
+    if let Some(Some(years)) = &input.retention_years {
+        if !(1..=100).contains(years) {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "retention_years doit être entre 1 et 100".to_string(),
+            );
+        }
+    }
+    // Durée actuelle (pour détecter le CHANGEMENT → hook recompute) et
+    // valeur effective (absent = inchangé).
+    let current_retention: Option<i32> = match sqlx::query_as::<_, (Option<i32>,)>(
+        "SELECT retention_years FROM document_types WHERE id = $1 AND actif = true",
+    )
+    .bind(&type_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some((years,))) => years,
+        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => return db_error("Édition lecture type", err),
+    };
+    let new_retention = input.retention_years.unwrap_or(current_retention);
+    let retention_changed = input.retention_years.is_some() && new_retention != current_retention;
+
     let sort_order = input.sort_order.unwrap_or(0);
-    let updated = sqlx::query_as::<_, DocumentType>(&format!(
+    let updated = sqlx::query_as::<_, DocumentType>(
         "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
-         sort_order = $5 WHERE id = $1 AND actif = true RETURNING {TYPE_COLUMNS}"
-    ))
+         sort_order = $5, retention_years = $6 WHERE id = $1 AND actif = true \
+         RETURNING id, code, libelle, applies_to, sort_order, actif",
+    )
     .bind(&type_id)
     .bind(&input.code)
     .bind(&input.libelle)
     .bind(&input.applies_to)
     .bind(sort_order)
+    .bind(new_retention)
     .fetch_optional(&state.pool)
     .await;
     match updated {
-        Ok(Some(t)) => Json(type_json(&t)).into_response(),
+        Ok(Some(t)) => {
+            // Hook rétention (Task 5) : `retention_years` changé → tous les
+            // documents du type sont recalculés. Best-effort (loggé) : le
+            // PUT reste la source de vérité du type.
+            if retention_changed {
+                if let Err(err) = recompute_for_type(&state.pool, &type_id).await {
+                    error!("❌ Recalcul rétention type ({type_id}) : {err}");
+                }
+            }
+            Json(type_json(&t)).into_response()
+        }
         Ok(None) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
         Err(err) => write_error("Mise à jour type", err),
     }

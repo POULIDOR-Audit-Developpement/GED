@@ -62,6 +62,72 @@ use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::storage;
 
 // ---------------------------------------------------------------------------
+// Rétention — recalculateurs (Task 5 v2, spec v2)
+// ---------------------------------------------------------------------------
+
+/// Formule canonique de rétention (spéc v2) :
+/// `retention_until = (COALESCE(date_fin, date_debut, created_at::date) +
+/// make_interval(years => t.retention_years))::date`.
+///
+/// La « date du document » du plan est portée par la colonne `date_debut`
+/// du schéma v1 (la migration 002 appliquée ne définit pas de colonne
+/// `document_date`). `retention_years NULL` → `make_interval(years =>
+/// NULL)` propage NULL : un type sans durée n'est JAMAIS purgé
+/// automatiquement (aucun filtre supplémentaire nécessaire).
+const RETENTION_FORMULA: &str = "(COALESCE(d.date_fin, d.date_debut, d.created_at::date) + \
+     make_interval(years => t.retention_years))::date";
+
+/// Recalcule `retention_until` d'UN document (hook upload / PUT dates
+/// changées). Best-effort côté hooks : l'écriture primaire reste la source
+/// de vérité, l'échec est loggé (rétention NULL = jamais purgée = sûr).
+pub async fn recompute_for_document(
+    pool: &sqlx::PgPool,
+    document_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE documents d SET retention_until = {RETENTION_FORMULA} \
+         FROM document_types t WHERE d.type_id = t.id AND d.id = $1"
+    ))
+    .bind(document_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Recalcule les documents SANS dates d'une fiche à sa CLÔTURE (soft
+/// delete `actif=false`) : base = date de clôture (`NOW()::date`) — SQL
+/// canonique du plan (Task 5), `document_date` portée par `date_debut`.
+pub async fn recompute_for_person_closure(
+    pool: &sqlx::PgPool,
+    person_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE documents SET retention_until = \
+         (NOW()::date + make_interval(years => t.retention_years))::date \
+         FROM document_types t \
+         WHERE documents.type_id = t.id AND documents.person_id = $1 \
+         AND documents.date_fin IS NULL AND documents.date_debut IS NULL",
+    )
+    .bind(person_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Recalcule TOUS les documents d'un type (hook PUT type : `retention_years`
+/// changé) — la formule canonique s'applique à chaque ligne du type.
+pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!(
+        "UPDATE documents d SET retention_until = {RETENTION_FORMULA} \
+         FROM document_types t WHERE d.type_id = t.id AND t.id = $1"
+    ))
+    .bind(type_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+// ---------------------------------------------------------------------------
 // Routeur — GET/download gated USER, écritures gated MANAGER (sous-router)
 // ---------------------------------------------------------------------------
 
@@ -726,6 +792,12 @@ async fn upload_documents(
             let _ = storage::delete_document(&full);
             return db_error("Insertion document", err);
         }
+        // Hook rétention (Task 5) : chaque doc inséré voit sa date de purge
+        // calculée (type + date_fin/date_debut/created_at). Best-effort :
+        // l'échec est loggé, la ligne reste (retention NULL = jamais purgée).
+        if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
+            error!("❌ Recalcul rétention ({doc_id}) : {err}");
+        }
         created_ids.push(doc_id);
     }
 
@@ -757,7 +829,7 @@ async fn upload_documents(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
-struct ListQuery {
+pub struct ListQuery {
     person_id: Option<String>,
     type_id: Option<String>,
     status: Option<String>,
@@ -1267,6 +1339,15 @@ async fn update_document(
     .await;
     if let Err(err) = updated {
         return db_error("Mise à jour document", err);
+    }
+
+    // Hook rétention (Task 5, décision contrôleur) : recalcule SEULEMENT si
+    // une date effective change (protection de la prolongation manuelle —
+    // un PUT titre/notes/metadata n'écrase PAS `retention_until`).
+    if date_debut != row.date_debut || date_fin != row.date_fin {
+        if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
+            error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
+        }
     }
 
     // 200 = DocumentItem à jour (relecture JOIN).

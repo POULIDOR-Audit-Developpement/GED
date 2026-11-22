@@ -45,7 +45,9 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use super::domain::allowed_domains;
-use crate::routes::documents::{document_item_json, documents_for_person};
+use crate::routes::documents::{
+    document_item_json, documents_for_person, recompute_for_person_closure,
+};
 
 // ---------------------------------------------------------------------------
 // Routeur — GET gated USER, écritures gated MANAGER (par route)
@@ -401,7 +403,17 @@ async fn delete_person(
             .map(|_| json!({ "message": "Fiche supprimée" }))
     };
     match done {
-        Ok(body) => Json(body).into_response(),
+        Ok(body) => {
+            // Hook rétention (Task 5) : la clôture (soft delete) rebase les
+            // documents SANS dates sur la date de clôture. Best-effort :
+            // l'échec est loggé, l'archivage reste la source de vérité.
+            if has_documents {
+                if let Err(err) = recompute_for_person_closure(&state.pool, &person_id).await {
+                    error!("❌ Recalcul rétention clôture fiche ({person_id}) : {err}");
+                }
+            }
+            Json(body).into_response()
+        }
         Err(err) => db_error("Suppression fiche", err),
     }
 }
