@@ -20,8 +20,10 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config};
+use common::{
+    app_router, apply_app_migrations, fresh_pool, grant_domains, request, serve, setup_test_db,
+    state_with_jwks, teardown_db, test_config,
+};
 use hub_client::state::AppState;
 use serde_json::Value;
 use wiremock::MockServer;
@@ -48,6 +50,10 @@ async fn mount() -> Option<Ctx> {
     apply_app_migrations(&pool).await;
     let cfg = test_config(&server);
     let state = state_with_jwks(&server, pool, &key, cfg).await;
+    // Cloisonnement v2 (Task 3) : fixtures v1 en visibilité complète
+    // (habilitations en BASE) pour manager « chef » et user « alice ».
+    grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
     Some(Ctx {

@@ -44,6 +44,7 @@ use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
+use super::domain::allowed_domains;
 use crate::routes::documents::{document_item_json, documents_for_person};
 
 // ---------------------------------------------------------------------------
@@ -293,7 +294,7 @@ async fn list_persons(
 async fn get_person(
     State(state): State<Arc<AppState>>,
     Path(person_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
     let found = sqlx::query_as::<_, Person>(&format!(
         "SELECT {PERSON_COLUMNS} FROM persons WHERE id = $1"
@@ -305,8 +306,18 @@ async fn get_person(
         Ok(Some(person)) => {
             // Documents ACTIFS de la fiche (branché Task 7) — tri
             // date_fin ASC NULLS LAST puis created_at DESC, DocumentItem
-            // (shape unique, deleted_at IS NULL).
-            let documents = match documents_for_person(&state.pool, &person.id).await {
+            // (shape unique, deleted_at IS NULL). Cloisonnement v2 (Task 3)
+            // : habilitations du porteur du token (fail-closed — un user
+            // sans domaine voit des documents VIDES, pas 500).
+            let domains =
+                allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+            let documents = match documents_for_person(
+                &state.pool,
+                &person.id,
+                domains.as_ref(),
+            )
+            .await
+            {
                 Ok(docs) => docs.iter().map(document_item_json).collect::<Vec<_>>(),
                 Err(err) => return db_error("Documents fiche", err),
             };

@@ -50,6 +50,7 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use super::documents::{DocumentRow, SELECT_DOCUMENT};
+use super::domain::ensure_document_allowed;
 
 /// Slug EXACT du service cible (registre Hub, dépendance spec §7).
 const FT_SLUG: &str = "file-transfert";
@@ -169,6 +170,20 @@ async fn share_document(
         Ok(None) => return document_not_found(),
         Err(err) => return db_error("Lecture document (partage)", err),
     };
+
+    // ---- 1bis. Cloisonnement (Task 3 v2) : partager un document hors
+    //         habilitations → 403 « Domaine non habilité » (fail-closed,
+    //         avant la lecture du fichier et tout appel FT).
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
 
     // ---- 2. Octets du fichier (chemin relatif serveur re-résolu sous
     //         UPLOADS_DIR — jamais l'inverse, spec §8). Fichier manquant →

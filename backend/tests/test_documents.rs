@@ -25,8 +25,9 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, multipart_request, request, serve,
-    serve_raw, setup_test_db, state_with_jwks, teardown_db, test_config, text_part, MpPart,
+    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, multipart_request,
+    request, serve, serve_raw, setup_test_db, state_with_jwks, teardown_db, test_config,
+    text_part, MpPart,
 };
 use hub_client::state::AppState;
 use serde_json::{json, Value};
@@ -102,6 +103,11 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
         cfg.insert(key.to_string(), value.clone());
     }
     let state = state_with_jwks(&server, pool, &key, cfg).await;
+    // Cloisonnement v2 (Task 3) : les fixtures v1 attendent une visibilité
+    // complète (habilitations en BASE) — grants rh + medicosocial pour les
+    // subs manager/user ; tokens admin/service inchangés (bypass).
+    grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
     Some(Ctx {

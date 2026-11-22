@@ -366,6 +366,25 @@ pub fn base_url() -> String {
         .unwrap_or_default()
 }
 
+/// Habilitations domaines d'un sub (cloisonnement RH / médico-social v2,
+/// Task 3) — INSERT `user_domains` (idempotent). Les tokens admin/service
+/// restent en bypass : aucune ligne à leur sub. Les tests v1 dont les
+/// fixtures attendent une visibilité complète passent par
+/// `grant_domains(pool, sub, &["rh", "medicosocial"])`.
+pub async fn grant_domains(pool: &PgPool, sub: &str, domains: &[&str]) {
+    for domain in domains {
+        sqlx::query(
+            "INSERT INTO user_domains (sub, domain) VALUES ($1, $2) \
+             ON CONFLICT (sub, domain) DO NOTHING",
+        )
+        .bind(sub)
+        .bind(domain)
+        .execute(pool)
+        .await
+        .expect("INSERT user_domains");
+    }
+}
+
 /// Base PostgreSQL jetable ; `None` → skip gracieux (DB absente/injoignable).
 pub async fn setup_test_db() -> Option<TestDb> {
     let base = base_url();

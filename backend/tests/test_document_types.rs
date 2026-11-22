@@ -18,7 +18,8 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db, state_with_jwks,
+    app_router, apply_app_migrations, fresh_pool, grant_domains, request, serve, setup_test_db,
+    state_with_jwks,
     teardown_db, test_config,
 };
 use serde_json::json;
@@ -41,6 +42,10 @@ async fn list_document_types_seeds_ordered() {
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    // Cloisonnement v2 (Task 3) : la liste des types est filtrée par les
+    // habilitations — les fixtures v1 attendent la visibilité complète
+    // (grants rh + medicosocial pour le user « alice » ; admin bypass).
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let router = app_router(state.clone());
 
     // Lecture ouverte au rôle user (viewer → 403, cf. test gates plus bas).
@@ -203,6 +208,8 @@ async fn create_type_validation_422_pydantic_shape() {
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    // Cloisonnement v2 (Task 3) : visibilité complète pour la relecture.
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let router = app_router(state.clone());
     let admin = common::token_for(&key, "root", "admin");
 
@@ -572,6 +579,8 @@ async fn toggle_then_list() {
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    // Cloisonnement v2 (Task 3) : visibilité complète pour les fixtures v1.
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let router = app_router(state.clone());
     let admin = common::token_for(&key, "root", "admin");
     let user = common::token_for(&key, "alice", "user");

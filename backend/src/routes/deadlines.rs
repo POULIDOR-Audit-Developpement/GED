@@ -27,10 +27,11 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::error;
 
-use hub_client::auth::{require_role, RoleLevel};
+use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::documents::{document_item_json, DocumentRow, SELECT_DOCUMENT};
+use super::domain::allowed_domains;
 use super::detail_response;
 
 /// Routeur deadlines — fusionné dans [`super::ged_router`] (lecture seule).
@@ -68,21 +69,37 @@ fn effective_days(raw: Option<&str>) -> i64 {
 async fn list_deadlines(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DeadlinesQuery>,
-    _guard: hub_client::auth::RoleGuard,
+    guard: hub_client::auth::RoleGuard,
 ) -> Response {
     let days = effective_days(query.days.as_deref());
     let horizon = Utc::now().date_naive() + chrono::Duration::days(days);
 
+    // Cloisonnement fail-closed (Task 3 v2) : habilitations en base —
+    // `Some([])` → aucune échéance SANS requête (liste 200 vide).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!([])).into_response();
+        }
+    }
+
     // UNE seule requête JOIN (projection commune, tri croissant — les
-    // dépassées remontent en tête, Review Focus 5).
-    let rows = sqlx::query_as::<_, DocumentRow>(&format!(
+    // dépassées remontent en tête, Review Focus 5) + clause domaine v2 :
+    // $2 = habilitations (types `both` toujours visibles).
+    let mut sql = format!(
         "{SELECT_DOCUMENT} \
-         WHERE d.deleted_at IS NULL AND d.date_fin IS NOT NULL AND d.date_fin <= $1 \
-         ORDER BY d.date_fin ASC, d.id DESC"
-    ))
-    .bind(horizon)
-    .fetch_all(&state.pool)
-    .await;
+         WHERE d.deleted_at IS NULL AND d.date_fin IS NOT NULL AND d.date_fin <= $1"
+    );
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+    }
+    sql.push_str(" ORDER BY d.date_fin ASC, d.id DESC");
+    let mut rows_q = sqlx::query_as::<_, DocumentRow>(&sql).bind(horizon);
+    if let Some(list) = &domains {
+        rows_q = rows_q.bind(list);
+    }
+    let rows = rows_q.fetch_all(&state.pool).await;
 
     match rows {
         Ok(rows) => {

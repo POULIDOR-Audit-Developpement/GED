@@ -19,6 +19,7 @@ use hub_client::state::AppState;
 use serde_json::json;
 
 pub mod deadlines;
+pub mod domain;
 pub mod document_types;
 pub mod documents;
 pub mod ft_shares;
@@ -32,12 +33,14 @@ pub fn detail_response(status: StatusCode, detail: String) -> Response {
     (status, Json(json!({ "detail": detail }))).into_response()
 }
 
-/// Routeur métier GED — fusion des modules métier (Tasks 5-9 : persons,
-/// document_types, documents, deadlines, ft_shares).
+// Routeur métier GED — fusion des modules métier (Tasks 5-9 : persons,
+// document_types, documents, deadlines, ft_shares) + admin habilitations
+// domaines (Task 3 v2 : cloisonnement RH / médico-social).
 pub fn ged_router(state: Arc<AppState>) -> Router {
     persons::persons_router(state.clone())
         .merge(document_types::document_types_router(state.clone()))
         .merge(documents::documents_router(state.clone()))
         .merge(deadlines::deadlines_router(state.clone()))
-        .merge(ft_shares::ft_shares_router(state))
+        .merge(ft_shares::ft_shares_router(state.clone()))
+        .merge(domain::admin_domains_router(state))
 }

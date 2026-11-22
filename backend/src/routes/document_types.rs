@@ -36,6 +36,7 @@ use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
+use super::domain::allowed_domains;
 
 // ---------------------------------------------------------------------------
 // Routeur — GET gated USER, écritures gated ADMIN (sous-router)
@@ -182,17 +183,34 @@ fn write_error(context: &str, err: sqlx::Error) -> Response {
 
 async fn list_document_types(
     State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
+    // Cloisonnement (Task 3 v2, même habilitation que les documents) :
+    // admin/service (bypass) → tout ; habilitations → types « both » +
+    // domaines accordés ; aucune → liste vide SANS requête (fail-closed).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!([])).into_response();
+        }
+    }
+
     // Actifs d'abord (sélecteurs d'upload), puis sort_order croissant ;
     // les désactivés restent visibles en fin de liste (admin, spec §6).
     // `code` en tiebreaker pour un ordre déterministe à sort_order égal.
-    let rows = sqlx::query_as::<_, DocumentType>(&format!(
-        "SELECT {TYPE_COLUMNS} FROM document_types \
-         ORDER BY actif DESC, sort_order ASC, code ASC"
-    ))
-    .fetch_all(&state.pool)
-    .await;
+    let mut sql = "SELECT id, code, libelle, applies_to, sort_order, actif \
+          FROM document_types"
+        .to_string();
+    if domains.is_some() {
+        sql.push_str(" WHERE domain = 'both' OR domain = ANY($1::text[])");
+    }
+    sql.push_str(" ORDER BY actif DESC, sort_order ASC, code ASC");
+    let mut query = sqlx::query_as::<_, DocumentType>(&sql);
+    if let Some(list) = &domains {
+        query = query.bind(list);
+    }
+    let rows = query.fetch_all(&state.pool).await;
     match rows {
         Ok(types) => Json(json!(types.iter().map(type_json).collect::<Vec<_>>())).into_response(),
         Err(err) => db_error("Liste types", err),

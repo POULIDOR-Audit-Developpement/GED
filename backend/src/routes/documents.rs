@@ -58,6 +58,7 @@ use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
+use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::storage;
 
 // ---------------------------------------------------------------------------
@@ -169,17 +170,32 @@ fn db_error(context: &str, err: sqlx::Error) -> Response {
 
 /// Documents ACTIFS d'une fiche (branchement GET /api/persons/{id}) — tri
 /// date_fin ASC NULLS LAST puis created_at DESC (contrat du plan Task 7).
+/// Cloisonnement v2 (Task 3) : `domains` = habilitations du porteur du
+/// token (`allowed_domains`) — `Some([])` → aucune ligne (fail-closed,
+/// sans requête), sinon clause domaine (types `both` toujours visibles).
 pub async fn documents_for_person(
     pool: &sqlx::PgPool,
     person_id: &str,
+    domains: Option<&Vec<String>>,
 ) -> Result<Vec<DocumentRow>, sqlx::Error> {
-    sqlx::query_as::<_, DocumentRow>(&format!(
-        "{SELECT_DOCUMENT} WHERE d.person_id = $1 AND d.deleted_at IS NULL \
-         ORDER BY d.date_fin ASC NULLS LAST, d.created_at DESC, d.id DESC"
-    ))
-    .bind(person_id)
-    .fetch_all(pool)
-    .await
+    if let Some(list) = domains {
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+    }
+    // $2 = habilitations (la requête JOIN déjà `t` via SELECT_DOCUMENT).
+    let mut sql = format!(
+        "{SELECT_DOCUMENT} WHERE d.person_id = $1 AND d.deleted_at IS NULL"
+    );
+    if domains.is_some() {
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+    }
+    sql.push_str(" ORDER BY d.date_fin ASC NULLS LAST, d.created_at DESC, d.id DESC");
+    let mut query = sqlx::query_as::<_, DocumentRow>(&sql).bind(person_id);
+    if let Some(list) = domains {
+        query = query.bind(list);
+    }
+    query.fetch_all(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -432,17 +448,18 @@ async fn upload_documents(
                 .into_response();
         }
     };
-    let (type_code, applies_to) = match sqlx::query_as::<_, (String, String)>(
-        "SELECT code, applies_to FROM document_types WHERE id = $1",
-    )
-    .bind(&type_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
-        Err(err) => return db_error("Upload lecture type", err),
-    };
+    let (type_code, applies_to, type_domain) =
+        match sqlx::query_as::<_, (String, String, String)>(
+            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+        )
+        .bind(&type_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+            Err(err) => return db_error("Upload lecture type", err),
+        };
 
     // ---- 5. Fiche existe si fournie (404 « Fiche introuvable ») —
     //         document général sinon (person_id NULL).
@@ -467,6 +484,18 @@ async fn upload_documents(
         check_coherence(&applies_to, &type_code, person_kind.as_deref())
     {
         return response;
+    }
+
+    // ---- 6bis. Cloisonnement (Task 3 v2, fail-closed) : le domaine du type
+    //         visé doit être habilité (types « both » visibles par tout
+    //         habilité ; admin/service bypassent). 403 AVANT toute écriture.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if !type_allowed(domains.as_ref(), &type_domain) {
+        return detail_response(
+            StatusCode::FORBIDDEN,
+            "Domaine non habilité".to_string(),
+        );
     }
 
     // ---- 7. Écriture finale (chemin serveur confiné, spec §8) + INSERT.
@@ -619,62 +648,135 @@ struct ListQuery {
 const PAGE_SIZE_DEFAULT: i64 = 20;
 const PAGE_SIZE_CAP: i64 = 100;
 
-async fn list_documents(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<ListQuery>,
-    _guard: RoleGuard,
-) -> Response {
-    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
-    let page_size = query
-        .page_size
-        .filter(|s| *s >= 1)
-        .unwrap_or(PAGE_SIZE_DEFAULT)
-        .min(PAGE_SIZE_CAP);
-    let offset = (page - 1) * page_size;
+/// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
+/// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
+/// `from_query` (défaut 20, cap 100 silencieux — contrat du plan).
+#[derive(Debug, Default)]
+pub struct ListParams {
+    pub person_id: Option<String>,
+    pub type_id: Option<String>,
+    pub status: Option<String>,
+    pub q: Option<String>,
+    pub page: i64,
+    pub page_size: i64,
+}
 
-    // q : ILIKE titre/filename/nom complet personne (badges combinables).
-    let pattern = query.q.as_deref().map(|q| format!("%{q}%"));
-    let filter = "d.deleted_at IS NULL \
+impl ListParams {
+    pub fn from_query(query: &ListQuery) -> Self {
+        ListParams {
+            person_id: query.person_id.clone(),
+            type_id: query.type_id.clone(),
+            status: query.status.clone(),
+            q: query.q.clone(),
+            page: query.page.filter(|p| *p >= 1).unwrap_or(1),
+            page_size: query
+                .page_size
+                .filter(|s| *s >= 1)
+                .unwrap_or(PAGE_SIZE_DEFAULT)
+                .min(PAGE_SIZE_CAP),
+        }
+    }
+}
+
+/// Requête de liste AVEC filtres — extraite de `list_documents` (Task 3 v2)
+/// pour être réutilisée par le repli dégradé Task 7 (recherche SQL sans
+/// Meilisearch). `domains` = habilitations du porteur du token :
+/// - `None` (admin/service) → aucun filtrage ;
+/// - `Some([])` → liste vide SANS requête (fail-closed) ;
+/// - `Some(liste)` → clause domaine (types `both` toujours visibles,
+///   `$n::text[]` = paramètre positionné entre les filtres et LIMIT).
+/// Retourne `(items, total)` — la shape paginée reste côté appelant.
+pub async fn list_documents_sql(
+    pool: &sqlx::PgPool,
+    params: &ListParams,
+    domains: Option<&Vec<String>>,
+) -> Result<(Vec<Value>, i64), Response> {
+    if let Some(list) = domains {
+        if list.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+    }
+    let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
+    let offset = (params.page - 1) * params.page_size;
+    let mut filter = "d.deleted_at IS NULL \
          AND ($1::text IS NULL OR d.person_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
          AND ($3::text IS NULL OR d.status = $3) \
          AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
-         OR (p.nom || ' ' || p.prenom) ILIKE $4)";
-    let rows = sqlx::query_as::<_, DocumentRow>(&format!(
-        "{SELECT_DOCUMENT} WHERE {filter} \
-         ORDER BY d.created_at DESC, d.id DESC LIMIT $5 OFFSET $6"
-    ))
-    .bind(&query.person_id)
-    .bind(&query.type_id)
-    .bind(&query.status)
-    .bind(&pattern)
-    .bind(page_size)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await;
-
+         OR (p.nom || ' ' || p.prenom) ILIKE $4)"
+        .to_string();
+    // Clause domaine : $5 = habilitations — LIMIT/OFFSET se décalent d'autant.
+    let (limit_i, offset_i) = if domains.is_some() {
+        filter.push_str(" AND (t.domain = 'both' OR t.domain = ANY($5::text[]))");
+        (6, 7)
+    } else {
+        (5, 6)
+    };
+    let rows = {
+        let rows_sql = format!(
+            "{SELECT_DOCUMENT} WHERE {filter} \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i} OFFSET ${offset_i}"
+        );
+        let mut query = sqlx::query_as::<_, DocumentRow>(&rows_sql)
+            .bind(&params.person_id)
+            .bind(&params.type_id)
+            .bind(&params.status)
+            .bind(&pattern);
+        if let Some(list) = domains {
+            query = query.bind(list);
+        }
+        query
+            .bind(params.page_size)
+            .bind(offset)
+            .fetch_all(pool)
+            .await
+    };
     match rows {
         Ok(items) => {
-            let total: (i64,) = sqlx::query_as(&format!(
+            // Le compte partage le WHERE (JOIN document_types requis par la
+            // clause domaine ; FK 1:1 → aucune multiplication de lignes).
+            let count_sql = format!(
                 "SELECT count(*) FROM documents d \
-                 LEFT JOIN persons p ON p.id = d.person_id WHERE {filter}"
+                 LEFT JOIN persons p ON p.id = d.person_id \
+                 JOIN document_types t ON t.id = d.type_id WHERE {filter}"
+            );
+            let mut count = sqlx::query_as::<_, (i64,)>(&count_sql)
+                .bind(&params.person_id)
+                .bind(&params.type_id)
+                .bind(&params.status)
+                .bind(&pattern);
+            if let Some(list) = domains {
+                count = count.bind(list);
+            }
+            let total = count.fetch_one(pool).await.unwrap_or((0,));
+            Ok((
+                items.iter().map(document_item_json).collect::<Vec<_>>(),
+                total.0,
             ))
-            .bind(&query.person_id)
-            .bind(&query.type_id)
-            .bind(&query.status)
-            .bind(&pattern)
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or((0,));
-            Json(json!({
-                "items": items.iter().map(document_item_json).collect::<Vec<_>>(),
-                "total": total.0,
-                "page": page,
-                "page_size": page_size,
-            }))
-            .into_response()
         }
-        Err(err) => db_error("Liste documents", err),
+        Err(err) => Err(db_error("Liste documents", err)),
+    }
+}
+
+async fn list_documents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+    guard: RoleGuard,
+) -> Response {
+    let params = ListParams::from_query(&query);
+    // Cloisonnement fail-closed (Task 3 v2) : habilitations en base, bypass
+    // admin/service — `Some([])` → page vide sans requête.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    match list_documents_sql(&state.pool, &params, domains.as_ref()).await {
+        Ok((items, total)) => Json(json!({
+            "items": items,
+            "total": total,
+            "page": params.page,
+            "page_size": params.page_size,
+        }))
+        .into_response(),
+        Err(response) => response,
     }
 }
 
@@ -685,7 +787,7 @@ async fn list_documents(
 async fn download_document(
     State(state): State<Arc<AppState>>,
     Path(doc_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
     let found = sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
@@ -698,6 +800,19 @@ async fn download_document(
         Ok(None) => return document_not_found(),
         Err(err) => return db_error("Lecture document", err),
     };
+
+    // Cloisonnement (Task 3 v2, décision contrôleur : GET direct hors
+    // domaine → 403, pas 404) — l'id absent reste 404 au-dessus.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
 
     // Résolution sous UPLOADS_DIR (stored_path = chemin relatif, généré
     // serveur) ; fichier absent du volume → 404 (jamais 500, contrat Task 7).
@@ -774,7 +889,7 @@ where
 async fn update_document(
     State(state): State<Arc<AppState>>,
     Path(doc_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
     Json(input): Json<DocumentUpdate>,
 ) -> Response {
     let row = match sqlx::query_as::<_, DocumentRow>(&format!(
@@ -788,6 +903,19 @@ async fn update_document(
         Ok(None) => return document_not_found(),
         Err(err) => return db_error("Lecture document", err),
     };
+
+    // Cloisonnement (Task 3 v2) : document hors habilitations → 403
+    // (fail-closed, miroir download), avant toute écriture.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
 
     // ---- dates fournies : parse AVANT toute écriture (422 « Date invalide »).
     let new_date_debut = match &input.date_debut {
@@ -835,17 +963,18 @@ async fn update_document(
         None => row.person_id.clone(),
     };
 
-    let (type_code, applies_to) = match sqlx::query_as::<_, (String, String)>(
-        "SELECT code, applies_to FROM document_types WHERE id = $1",
-    )
-    .bind(&new_type_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
-        Err(err) => return db_error("Édition lecture type", err),
-    };
+    let (type_code, applies_to, new_type_domain) =
+        match sqlx::query_as::<_, (String, String, String)>(
+            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+        )
+        .bind(&new_type_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+            Err(err) => return db_error("Édition lecture type", err),
+        };
     let person_kind: Option<String> = match &new_person_id {
         Some(pid) => match sqlx::query_as::<_, (String,)>(
             "SELECT kind FROM persons WHERE id = $1",
@@ -864,6 +993,17 @@ async fn update_document(
     };
     if let Err(response) = check_coherence(&applies_to, &type_code, person_kind.as_deref()) {
         return response;
+    }
+
+    // Cloisonnement (Task 3 v2) : le type CIBLE doit être habilité (miroir
+    // upload, après check_coherence) — déplacement hors domaine → 403.
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if !type_allowed(domains.as_ref(), &new_type_domain) {
+        return detail_response(
+            StatusCode::FORBIDDEN,
+            "Domaine non habilité".to_string(),
+        );
     }
 
     // ---- UPDATE ciblé (seuls les champs fournis changent).
@@ -918,10 +1058,11 @@ struct StatusInput {
 async fn patch_status(
     State(state): State<Arc<AppState>>,
     Path(doc_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
     Json(input): Json<StatusInput>,
 ) -> Response {
     // Validation body (enum) → 422 shape pydantic loc ["body","status"].
+    // (v1 : actif|archive — l'extension 4 états est la Task 4.)
     if input.status != "actif" && input.status != "archive" {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -934,6 +1075,30 @@ async fn patch_status(
             }]})),
         )
             .into_response();
+    }
+
+    // Cloisonnement (Task 3 v2) : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) puis UPDATE ciblé — miroir download/PUT.
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
     }
 
     let updated = sqlx::query(
@@ -970,8 +1135,32 @@ async fn patch_status(
 async fn delete_document(
     State(state): State<Arc<AppState>>,
     Path(doc_id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
+    // Cloisonnement (Task 3 v2) : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) avant le soft delete.
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
     let done = sqlx::query(
         "UPDATE documents SET deleted_at = NOW(), updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
