@@ -16,13 +16,13 @@
 //!
 //! Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path`),
 //! extraction embarquée ([`crate::extraction`]) puis `text_content` +
-//! `search_status='indexed'` (ou `'skipped'` pour un mime non extractible).
-//! Erreur → re-queue avec `attempts+1` ; à 3 tentatives → job
-//! `state='error'` + `last_error` + document `search_status='failed'`
-//! (Review Focus 1 : le worker ne crash jamais, la boucle continue).
-//!
-//! T6 est extract-only : PAS d'enqueue `sync` — la Task 7 (Meilisearch)
-//! ajoutera l'INSERT jobs(sync) à l'endroit commenté et la branche 'sync'.
+//! `search_status='indexed'` (ou `'skipped'` pour un mime non extractible)
+//! et ENQUEUE un job `sync` en fin d'extraction réussie. Erreur → re-queue
+//! avec `attempts+1` ; à 3 tentatives → job `state='error'` +
+//! `last_error` + document `search_status='failed'` (Review Focus 1 : le
+//! worker ne crash jamais, la boucle continue). Job `sync` (Task 7) :
+//! push du document vers Meilisearch (retry 3 identiques, `search_status`
+//! intact).
 //!
 //! `claim_job` / `run_once` sont `pub` pour le harness d'intégration
 //! (exclusivité du claim, run « manuel de la boucle » des tests) — en
@@ -38,7 +38,9 @@ use tracing::{error, info, warn};
 
 use hub_client::state::AppState;
 
-use crate::extraction::{extract_text, ExtractOutcome};
+use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
+use crate::meili::MeiliClient;
+use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
 use crate::storage;
 
 /// Tentatives maximum d'un job avant `state='error'` (spec v2 §6).
@@ -76,6 +78,19 @@ async fn worker_loop(state: Arc<AppState>) {
     // Premier passage immédiat (ruling 2), puis toutes les 24 h.
     let mut last_sweep = Instant::now();
     run_sweep(&state).await;
+
+    // Meilisearch (Task 7) : settings appliqués au boot si joignable —
+    // best-effort : panne → recherche en repli SQL dégradé (Review Focus 2,
+    // jamais bloquant ; un rebuild admin réconciliera au besoin).
+    let client = MeiliClient::from_cfg(&state.cfg);
+    if client.healthy().await {
+        match client.ensure_settings().await {
+            Ok(()) => info!("🔎 Meilisearch prêt (index + settings appliqués)"),
+            Err(err) => warn!("⚠️ Meilisearch settings au boot : {err}"),
+        }
+    } else {
+        warn!("⚠️ Meilisearch injoignable au boot — recherche en repli SQL dégradé");
+    }
 
     loop {
         run_once(&state).await;
@@ -140,7 +155,7 @@ async fn process_job(
 ) {
     match job_type {
         "extract" => process_extract(state, job_id, document_id, attempts).await,
-        // Task 7 ajoutera la branche 'sync' ici (push Meilisearch).
+        "sync" => process_sync(state, job_id, document_id, attempts).await,
         other => {
             warn!("⚠️ Job {job_id} : type inconnu « {other} » — abandonné");
             let _ = complete_job(&state.pool, job_id).await;
@@ -203,7 +218,21 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
                 return;
             }
             let _ = complete_job(&state.pool, job_id).await;
-            // Task 7 : INSERT jobs(sync) à cet endroit précis.
+            // Enqueue du sync Meilisearch (Task 7, ruling 1 : l'INSERT est
+            // ajouté EN FIN d'extraction réussie, indexed comme skipped) —
+            // le texte est déjà en base (source de vérité) : une panne
+            // Meili ne fait que retarder le push (retry/backoff du sync).
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) = sqlx::query(
+                "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+            )
+            .bind(&sync_job_id)
+            .bind(document_id)
+            .execute(&state.pool)
+            .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
             info!(
                 "📄 Document {document_id} indexé ({} octets de texte extrait)",
                 text.len()
@@ -222,7 +251,78 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
                 error!("❌ Document {document_id} : search_status='skipped' impossible : {err}");
             }
             let _ = complete_job(&state.pool, job_id).await;
-            info!("📄 Document {document_id} ignoré (mime non extractible)");
+            // Fin d'extract réussi (indexed OU skipped) → sync (spec v2 §6 :
+            // un doc skipped reste indexable par titre/filename/personne).
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) = sqlx::query(
+                "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+            )
+            .bind(&sync_job_id)
+            .bind(document_id)
+            .execute(&state.pool)
+            .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            info!("📄 Document {document_id} ignoré (mime non extractible) — sync planifié");
+        }
+        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err).await,
+    }
+}
+
+/// Job `sync` (Task 7) : push du document vers Meilisearch — UNE ligne SQL
+/// = un doc ([`meili_doc_json`], texte tronqué `ged_text_max_bytes`).
+/// Retry/backoff identiques à `extract` (3 tentatives) mais SANS toucher
+/// `search_status` : le texte extrait reste la vérité même si Meili est
+/// en panne (rebuild admin pour rattraper). Document supprimé/purgé
+/// entre-temps → job terminé (le DELETE handler et la purge ont déjà
+/// retiré l'index).
+async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, attempts: i32) {
+    let row = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(document_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            warn!(
+                "⚠️ Job {job_id} : document {document_id} supprimé — sync annulé (index à jour)"
+            );
+            let _ = complete_job(&state.pool, job_id).await;
+            return;
+        }
+        Err(err) => {
+            fail_job(
+                &state.pool,
+                job_id,
+                document_id,
+                attempts,
+                &format!("lecture document : {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+
+    let text: Option<String> =
+        sqlx::query_as::<_, (Option<String>,)>("SELECT text_content FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(text,)| text);
+    let truncated =
+        text.map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
+    let doc = meili_doc_json(&row, truncated.as_deref());
+
+    let client = MeiliClient::from_cfg(&state.cfg);
+    match client.push(std::slice::from_ref(&doc)).await {
+        Ok(()) => {
+            let _ = complete_job(&state.pool, job_id).await;
+            info!("🔎 Document {document_id} poussé vers Meilisearch");
         }
         Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err).await,
     }
@@ -315,6 +415,9 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
     };
 
     let mut purged = 0usize;
+    // Client construit UNE fois par passage (Task 7 : retrait de l'index
+    // best-effort, l'échec est loggé, JAMAIS bloquant — ruling 2).
+    let meili = MeiliClient::from_cfg(&state.cfg);
     for (id, stored_path, titre, filename, person_id, sha256, retention_until) in rows {
         // 1. purge_log AVANT (colonne document_id encore valide).
         let logged = sqlx::query(
@@ -347,6 +450,10 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
             .await
         {
             Ok(_) => {
+                // 3bis. Retrait de l'index Meilisearch (best-effort).
+                if let Err(err) = meili.delete_doc(&id).await {
+                    warn!("⚠️ Purge {id} : retrait Meili impossible : {err}");
+                }
                 info!(
                     "🗑️ Purge RGPD : document {id} (« {titre} », fichier {stored_path}, \
                      rétention échue {:?})",

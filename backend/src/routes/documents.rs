@@ -52,13 +52,15 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
-use tracing::error;
+use tracing::{error, warn};
 
 use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
 use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
+use crate::extraction::truncate_text;
+use crate::meili::MeiliClient;
 use crate::storage;
 
 // ---------------------------------------------------------------------------
@@ -135,15 +137,22 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 
 /// Routeur documents — fusionné dans [`super::ged_router`].
 pub fn documents_router(state: Arc<AppState>) -> Router {
-    // Lecture (user) : liste, filtres badges, download.
+    // Lecture (user) : liste, RECHERCHE à facettes (Task 7, route statique
+    // — matchit la priorise sur `/{id}`), détail, download.
     let read = Router::new()
         .route("/api/documents", get(list_documents))
+        .route("/api/documents/search", get(search_documents))
+        .route("/api/documents/{id}", get(document_detail))
         .route("/api/documents/{id}/download", get(download_document))
         .route_layer(Extension(require_role(RoleLevel::USER)));
-    // Écriture (manager) : dépôt et cycle de vie.
+    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire.
     let write = Router::new()
         .route("/api/documents", post(upload_documents))
-        .route("/api/documents/{id}", put(update_document).delete(delete_document))
+        .route(
+            "/api/documents/{id}",
+            put(update_document).delete(delete_document),
+        )
+        .route("/api/documents/{id}/reindex", post(reindex_document))
         .route("/api/documents/{id}/status", patch(patch_status))
         .route_layer(Extension(require_role(RoleLevel::MANAGER)))
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
@@ -188,8 +197,14 @@ pub struct DocumentRow {
     pub metadata: Option<Value>,
     pub person_nom: Option<String>,
     pub person_prenom: Option<String>,
+    /// `kind` de la fiche liée (LEFT JOIN — NULL pour un document général).
+    /// v2 Task 7 : projeté par SELECT_DOCUMENT, consommé par le doc Meili.
+    pub person_kind: Option<String>,
     pub type_code: String,
     pub type_libelle: String,
+    /// Domaine métier du type (`rh` | `medicosocial` | `both`) — v2 Task 7,
+    /// consommé par le doc Meili (facet `domain`).
+    pub type_domain: String,
 }
 
 /// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
@@ -202,8 +217,8 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre,
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, \
-     p.nom AS person_nom, p.prenom AS person_prenom, \
-     t.code AS type_code, t.libelle AS type_libelle \
+     p.nom AS person_nom, p.prenom AS person_prenom, p.kind AS person_kind, \
+     t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
      LEFT JOIN persons p ON p.id = d.person_id \
      JOIN document_types t ON t.id = d.type_id";
@@ -235,6 +250,40 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "person_prenom": row.person_prenom,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
+    })
+}
+
+/// Shape du DOCUMENT Meilisearch (Task 7, spec v2 §7) — id = id SQL
+/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `type_domain`
+/// portant le cloisonnement, `text_content` pour le plein-texte.
+/// `text_content` doit être PRÉ-TRONQUÉ par l'appelant à
+/// `ged_text_max_bytes` ([`crate::extraction::truncate_text`] — la
+/// fonction reste sans cfg pour miroir la signature du plan ; le texte
+/// complet reste en base, source de vérité).
+pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
+    let person_name = format!(
+        "{} {}",
+        row.person_nom.as_deref().unwrap_or_default(),
+        row.person_prenom.as_deref().unwrap_or_default(),
+    )
+    .trim()
+    .to_string();
+    json!({
+        "id": row.id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "person_id": row.person_id,
+        "person_name": person_name,
+        "person_kind": row.person_kind,
+        "type_code": row.type_code,
+        "type_libelle": row.type_libelle,
+        "type_domain": row.type_domain,
+        "status": row.status,
+        "date_debut": row.date_debut.map(|d| d.to_string()),
+        "date_fin": row.date_fin.map(|d| d.to_string()),
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "created_at": row.created_at.to_rfc3339(),
+        "text_content": text_content,
     })
 }
 
@@ -799,6 +848,22 @@ async fn upload_documents(
         // l'échec est loggé, la ligne reste (retention NULL = jamais purgée).
         if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
             error!("❌ Recalcul rétention ({doc_id}) : {err}");
+        }
+        // File d'ingestion (Task 7, spec v2 §6) : chaque dépôt enqueue
+        // l'extraction — le worker la consommera puis enchaînera le sync
+        // Meilisearch. Best-effort : l'échec est loggé, le document reste
+        // en `search_status='pending'` (rattrapable par POST
+        // /api/documents/{id}/reindex).
+        let job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+        )
+        .bind(&job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue job extract ({doc_id}) : {err}");
         }
         created_ids.push(doc_id);
     }
@@ -1496,9 +1561,449 @@ async fn delete_document(
     .await;
     match done {
         Ok(result) if result.rows_affected() == 1 => {
+            // Retrait de l'index Meilisearch best-effort (Task 7, ruling 7 :
+            // cohérent avec la purge du sweep) — l'échec est loggé, JAMAIS
+            // bloquant (le rebuild admin réconcilie l'index au pire).
+            let client = MeiliClient::from_cfg(&state.cfg);
+            if let Err(err) = client.delete_doc(&doc_id).await {
+                warn!("⚠️ Retrait Meili ({doc_id}) impossible : {err}");
+            }
             Json(json!({ "message": "Document supprimé" })).into_response()
         }
         Ok(_) => document_not_found(),
         Err(err) => db_error("Suppression document", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/search — recherche Meilisearch à facettes (Task 7,
+// layer USER) : filtre domaine INJECTÉ SERVEUR, repli SQL dégradé
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    type_code: Option<String>,
+    domain: Option<String>,
+    status: Option<String>,
+    person_id: Option<String>,
+    person_kind: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+/// Facettes canoniques de la recherche (spec v2 §5).
+const SEARCH_FACETS: [&str; 3] = ["type_code", "domain", "status"];
+
+/// Échappe une valeur de filtre Meilisearch (chaîne JSON) — une valeur
+/// entrante contenant des guillemets ne peut pas casser la syntaxe du
+/// filtre (miroir du confinement SQL `$n` paramétré).
+fn meili_quote(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+async fn search_documents(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+    guard: RoleGuard,
+) -> Response {
+    // Mêmes défauts/caps que la liste v1 (page 1, page_size 20, cap 100
+    // silencieux).
+    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
+    let page_size = query
+        .page_size
+        .filter(|s| *s >= 1)
+        .unwrap_or(PAGE_SIZE_DEFAULT)
+        .min(PAGE_SIZE_CAP);
+
+    // Cloisonnement fail-closed (Task 3) : habilitations → filtre domaine
+    // INJECTÉ SERVEUR (jamais pris dans la query) ; `Some([])` → réponse
+    // vide DIRECTE, sans appel Meili (ruling 5, cohérence fail-closed B).
+    let domains =
+        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = &domains {
+        if list.is_empty() {
+            return Json(json!({
+                "items": [], "total": 0, "page": page, "page_size": page_size,
+                "facets": {}, "degraded": false,
+            }))
+            .into_response();
+        }
+    }
+
+    // Filtre Meilisearch : habilitations d'abord, puis filtres user
+    // (valeurs échappées — jamais interpolées telles quelles).
+    let mut clauses: Vec<String> = Vec::new();
+    if let Some(list) = &domains {
+        let quoted: Vec<String> = list.iter().map(|d| meili_quote(d)).collect();
+        clauses.push(format!("domain IN [{}]", quoted.join(", ")));
+    }
+    if let Some(value) = query.type_code.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("type_code = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.domain.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("domain = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.status.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("status = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.person_id.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("person_id = {}", meili_quote(value)));
+    }
+    if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("person_kind = {}", meili_quote(value)));
+    }
+    let mut body = json!({
+        "q": query.q.as_deref().unwrap_or_default(),
+        "facets": SEARCH_FACETS,
+        "page": page,
+        "hitsPerPage": page_size,
+    });
+    if !clauses.is_empty() {
+        body["filter"] = json!(clauses.join(" AND "));
+    }
+
+    let client = MeiliClient::from_cfg(&state.cfg);
+    match client.search(body).await {
+        Ok(result) => {
+            // Mapping canonique du contrat : items = hits, total =
+            // totalHits, facets = facetDistribution, degraded = false.
+            let items = result.get("hits").cloned().unwrap_or_else(|| json!([]));
+            let total = result
+                .get("totalHits")
+                .and_then(Value::as_i64)
+                .or_else(|| result.get("estimatedTotalHits").and_then(Value::as_i64))
+                .unwrap_or(0);
+            let facets = result
+                .get("facetDistribution")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            Json(json!({
+                "items": items, "total": total, "page": page, "page_size": page_size,
+                "facets": facets, "degraded": false,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            // Panne/timeout Meili → repli [`list_documents_sql`] (q en `q`
+            // param v1, type_code résolu en type_id, domaine appliqué) +
+            // `degraded: true` — JAMAIS de 500 (Review Focus 2).
+            warn!("⚠️ Recherche Meili indisponible — repli SQL dégradé : {err}");
+            let type_id = match query.type_code.as_deref().filter(|c| !c.is_empty()) {
+                Some(code) => {
+                    sqlx::query_as::<_, (String,)>(
+                        "SELECT id FROM document_types WHERE code = $1",
+                    )
+                    .bind(code)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(id,)| id)
+                }
+                None => None,
+            };
+            let params = ListParams {
+                person_id: query.person_id.clone(),
+                type_id,
+                status: query.status.clone(),
+                q: query.q.clone(),
+                meta: None,
+                page,
+                page_size,
+            };
+            match list_documents_sql(&state.pool, &params, domains.as_ref()).await {
+                Ok((items, total)) => Json(json!({
+                    "items": items, "total": total, "page": page, "page_size": page_size,
+                    "facets": {}, "degraded": true,
+                }))
+                .into_response(),
+                Err(response) => response,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id} — détail + aperçu text_content (Task 7, ruling 6 :
+// gap spec §10 — la v1 n'a AUCUNE route détail)
+// ---------------------------------------------------------------------------
+
+/// Longueur de l'aperçu `text_content` (ruling 6 : 10 000 CARACTÈRES — le
+/// texte complet reste en base ET dans Meilisearch).
+const TEXT_PREVIEW_CHARS: usize = 10_000;
+
+async fn document_detail(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    // Cloisonnement (Task 3, miroir download) : hors domaine → 403.
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    let mut item = document_item_json(&row);
+    // Aperçu tronqué à 10 000 caractères (`chars().take` — frontière de
+    // caractère sûre, jamais de panic multioctet) ; le texte COMPLET reste
+    // en base (source de vérité, spec v2 §7).
+    let preview: Option<String> =
+        sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT text_content FROM documents WHERE id = $1",
+        )
+        .bind(&doc_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(text,)| text)
+        .map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect());
+    item["text_content"] = json!(preview);
+    Json(item).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/documents/{id}/reindex — réextraction planifiée (manager)
+// ---------------------------------------------------------------------------
+
+async fn reindex_document(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Cloisonnement (miroir PUT/PATCH) : ligne lue d'abord (404 absent,
+    // 403 hors habilitations) avant toute écriture.
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        &row.type_id,
+    )
+    .await
+    {
+        return response;
+    }
+
+    // search_status='pending' + INSERT jobs(extract) — le worker
+    // ré-extraira puis enchaînera le sync Meilisearch.
+    let updated = sqlx::query(
+        "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => return document_not_found(),
+        Err(err) => return db_error("Réindexation document", err),
+    }
+    let job_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) = sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+    )
+    .bind(&job_id)
+    .bind(&doc_id)
+    .execute(&state.pool)
+    .await
+    {
+        return db_error("Enqueue réindexation", err);
+    }
+    Json(json!({ "message": "Réindexation planifiée" })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Admin — rebuild complet de l'index (Task 7) + journal des purges RGPD
+// (Task 6), ADMIN en route_layer (byte-exact hub-client)
+// ---------------------------------------------------------------------------
+
+/// Routeur admin recherche/purge-log — fusionné dans [`super::ged_router`].
+pub fn documents_admin_router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/api/admin/search/reindex", post(admin_reindex))
+        .route("/api/admin/purge-log", get(admin_purge_log))
+        .route_layer(Extension(require_role(RoleLevel::ADMIN)))
+        .with_state(state)
+}
+
+/// Taille d'un lot du rebuild (spec v2 §7 : SELECT par lots de 500).
+const REINDEX_BATCH: i64 = 500;
+
+/// Rebuild complet : settings réappliqués (facettes/filtres connus de
+/// Meili), puis SELECT par lots de 500 (row + text_content) → push. Les
+/// documents soft-deleted restent HORS index (le DELETE handler les en a
+/// retirés — cohérence, spec §5).
+async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
+    let client = MeiliClient::from_cfg(&state.cfg);
+    if let Err(err) = client.ensure_settings().await {
+        error!("❌ Rebuild : settings Meili inapplicables : {err}");
+        return detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Recherche indisponible".to_string(),
+        );
+    }
+
+    let mut reindexed: i64 = 0;
+    let mut offset: i64 = 0;
+    loop {
+        let rows = match sqlx::query_as::<_, DocumentRow>(&format!(
+            "{SELECT_DOCUMENT} WHERE d.deleted_at IS NULL \
+             ORDER BY d.created_at DESC, d.id DESC LIMIT $1 OFFSET $2"
+        ))
+        .bind(REINDEX_BATCH)
+        .bind(offset)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return db_error("Rebuild lecture documents", err),
+        };
+        if rows.is_empty() {
+            break;
+        }
+        // text_content du lot (2e requête, clé = id) — tronqué à
+        // `ged_text_max_bytes` comme le worker (PG reste la source complète).
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        let texts: std::collections::HashMap<String, Option<String>> =
+            match sqlx::query_as::<_, (String, Option<String>)>(
+                "SELECT id, text_content FROM documents WHERE id = ANY($1)",
+            )
+            .bind(&ids)
+            .fetch_all(&state.pool)
+            .await
+            {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(err) => return db_error("Rebuild lecture textes", err),
+            };
+        let docs: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                let truncated = texts
+                    .get(&row.id)
+                    .cloned()
+                    .flatten()
+                    .map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
+                meili_doc_json(row, truncated.as_deref())
+            })
+            .collect();
+        if let Err(err) = client.push(&docs).await {
+            error!("❌ Rebuild : push Meili impossible : {err}");
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Réindexation impossible".to_string(),
+            );
+        }
+        reindexed += docs.len() as i64;
+        offset += REINDEX_BATCH;
+        if (rows.len() as i64) < REINDEX_BATCH {
+            break;
+        }
+    }
+    Json(json!({ "message": format!("{reindexed} documents réindexés") })).into_response()
+}
+
+/// Ligne du journal des purges RGPD (`purge_log` — la ligne documents a
+/// disparu, le journal reste : document_id/titre/filename/person_id/sha256/
+/// retention_until/purged_at/details). `stored_path` volontairement absent.
+#[derive(Debug, sqlx::FromRow)]
+struct PurgeLogRow {
+    id: String,
+    document_id: Option<String>,
+    titre: String,
+    filename: String,
+    person_id: Option<String>,
+    sha256: Option<String>,
+    retention_until: Option<NaiveDate>,
+    purged_at: chrono::DateTime<Utc>,
+    details: Option<Value>,
+}
+
+fn purge_log_json(row: &PurgeLogRow) -> Value {
+    json!({
+        "id": row.id,
+        "document_id": row.document_id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "person_id": row.person_id,
+        "sha256": row.sha256,
+        "retention_until": row.retention_until.map(|d| d.to_string()),
+        "purged_at": row.purged_at.to_rfc3339(),
+        "details": row.details,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct PurgeLogQuery {
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn admin_purge_log(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<PurgeLogQuery>,
+    _guard: RoleGuard,
+) -> Response {
+    // Défauts/caps miroir des listes v1 (page 1, page_size 20, cap 100).
+    let page = query.page.filter(|p| *p >= 1).unwrap_or(1);
+    let page_size = query
+        .page_size
+        .filter(|s| *s >= 1)
+        .unwrap_or(PAGE_SIZE_DEFAULT)
+        .min(PAGE_SIZE_CAP);
+    let offset = (page - 1) * page_size;
+
+    let rows = sqlx::query_as::<_, PurgeLogRow>(
+        "SELECT id, document_id, titre, filename, person_id, sha256, retention_until, \
+         purged_at, details FROM purge_log ORDER BY purged_at DESC, id DESC \
+         LIMIT $1 OFFSET $2",
+    )
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let total = sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM purge_log")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap_or((0,));
+            Json(json!({
+                "items": rows.iter().map(purge_log_json).collect::<Vec<_>>(),
+                "total": total.0,
+                "page": page,
+                "page_size": page_size,
+            }))
+            .into_response()
+        }
+        Err(err) => db_error("Journal des purges", err),
     }
 }

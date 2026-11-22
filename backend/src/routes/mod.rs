@@ -42,5 +42,6 @@ pub fn ged_router(state: Arc<AppState>) -> Router {
         .merge(documents::documents_router(state.clone()))
         .merge(deadlines::deadlines_router(state.clone()))
         .merge(ft_shares::ft_shares_router(state.clone()))
+        .merge(documents::documents_admin_router(state.clone()))
         .merge(domain::admin_domains_router(state))
 }

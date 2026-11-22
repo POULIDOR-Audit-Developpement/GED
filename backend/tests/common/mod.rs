@@ -340,6 +340,102 @@ pub fn app_router(state: Arc<AppState>) -> Router {
 }
 
 // ---------------------------------------------------------------------------
+// Meilisearch simulé + extraction (Task 7, plan 2026-11-22-ged-am-v2)
+// ---------------------------------------------------------------------------
+
+/// Base Meilisearch simulée (Task 7) : endpoints « neutres » montés pour
+/// TOUS les tests — health, création d'index, settings. Les mocks testés
+/// (search / push / delete — capture ou panne) sont montés par chaque test
+/// SUR CE MÊME serveur : aucun chevauchement de matchers avec ces mounts.
+pub async fn mount_meili(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "available" })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/indexes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "taskUid": 0 })))
+        .mount(server)
+        .await;
+    // PATCH (pas PUT) : Meilisearch v1.13.3 a retiré PUT settings (405) —
+    // miroir de MeiliClient::ensure_settings.
+    Mock::given(method("PATCH"))
+        .and(path("/indexes/documents/settings"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+}
+
+/// Corps JSON des requêtes reçues par le serveur simulé pour (méthode,
+/// chemin exact) — filtre le bruit (JWKS, health…) et parse les bodies.
+pub async fn received_json(server: &MockServer, verb: &str, route: &str) -> Vec<Value> {
+    let requests = server.received_requests().await.unwrap_or_default();
+    requests
+        .iter()
+        .filter(|req| req.method.as_str() == verb && req.url.path() == route)
+        .filter_map(|req| serde_json::from_slice(&req.body).ok())
+        .collect()
+}
+
+/// Nombre de requêtes reçues pour (méthode, chemin exact) — SANS parse du
+/// corps (une requête sans body — DELETE — n'est pas du JSON).
+pub async fn received_count(server: &MockServer, verb: &str, route: &str) -> usize {
+    let requests = server.received_requests().await.unwrap_or_default();
+    requests
+        .iter()
+        .filter(|req| req.method.as_str() == verb && req.url.path() == route)
+        .count()
+}
+
+/// Binaire présent sur l'hôte ? — tests d'extraction réelle (Tasks 6-7) :
+/// skip gracieux si poppler/tesseract absents (rejeu in-container via
+/// verify-feature, paquets installés par le Dockerfile).
+pub fn has_bin(bin: &str) -> bool {
+    std::process::Command::new("which")
+        .arg(bin)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+/// PDF minimal VALIDE (catalog, page, contenu texte, Helvetica, xref avec
+/// offsets calculés) — suffisant pour pdftotext (texte ASCII dans un objet
+/// /Contents). Partagé test_worker (extraction) / test_search (sync).
+pub fn minimal_pdf(text: &str) -> Vec<u8> {
+    let stream = format!("BT /F1 18 Tf 72 720 Td ({text}) Tj ET\n");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+            .to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+    ];
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref_pos = out.len();
+    out.extend(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    out.extend(b"0000000000 65535 f \n");
+    for offset in offsets {
+        out.extend(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Harness DB — même base jetable que le squelette
 // ---------------------------------------------------------------------------
 

@@ -1,0 +1,611 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests Meilisearch (Task 7, plan 2026-11-22-ged-am-v2) — sync worker,
+//! recherche à facettes proxifiée, rebuild admin, repli dégradé.
+//!
+//! Pinés (wiremock simule Meili — base commune via `mount_meili`) :
+//! - `search_injects_domain_filter` : habilitations INJECTÉES serveur dans
+//!   le filtre (`domain IN ["rh"]`), filtres user + facets transmis, réponse
+//!   mappée (items = hits, total = totalHits, facets = facetDistribution,
+//!   degraded = false) ;
+//! - fail-closed `Some([])` (ruling 5) : réponse vide DIRECTE sans appel
+//!   Meili ;
+//! - `search_degraded_fallback` : Meili 500 → 200 en repli SQL
+//!   (`degraded: true`, items shape v1) — jamais de 500 (Review Focus 2) ;
+//! - `sync_pushes_meili_doc` : upload PDF réel → extract (INSERT sync à la
+//!   fin) → run manuel de la boucle → 1 push avec text_content ;
+//! - `reindex_endpoint` : admin → lots de 500 pushés (count exact) +
+//!   settings appliqués ; user → 403 ;
+//! - `delete_removes_from_index` : soft delete → DELETE index reçu ;
+//! - détail (ruling 6, gap spec §10) : GET /api/documents/{id} → 200 +
+//!   `text_content` tronqué à 10 000 caractères (le complet reste en base),
+//!   `stored_path` jamais exposé ; hors domaine → 403 ; id inconnu → 404 ;
+//! - `purge_log_endpoint_paginates` : GET /api/admin/purge-log (ADMIN,
+//!   page/page_size) ; user → 403.
+//!
+//! PostgreSQL réel jetable, skip gracieux sans `HUB_TEST_DATABASE_URL` ;
+//! `sync_pushes_meili_doc` skip si `pdftotext` absent de l'hôte.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{
+    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, has_bin, minimal_pdf,
+    mount_meili, multipart_request, received_count, received_json, request, serve, setup_test_db,
+    state_with_jwks, teardown_db, test_config, text_part,
+};
+use ged_am::worker::run_once;
+use hub_client::state::AppState;
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// id du type seedé `contrat` (domain both, rétention 5) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+
+/// Routes Meilisearch de l'index par défaut des tests (`MEILI_INDEX`
+/// non surchargé → « documents »).
+const SEARCH_ROUTE: &str = "/indexes/documents/search";
+const DOCS_ROUTE: &str = "/indexes/documents/documents";
+
+/// Contexte de test : router + state (MEILI_URL → wiremock) + tokens +
+/// tempdir uploads + DB.
+struct Ctx {
+    router: axum::Router,
+    state: Arc<AppState>,
+    server: MockServer,
+    manager: String,
+    admin: String,
+    user: String,
+    db_name: String,
+}
+
+async fn mount() -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let server = MockServer::start().await;
+    mount_meili(&server).await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
+    let mut cfg = test_config(&server);
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
+    cfg.insert("MEILI_URL".to_string(), server.uri());
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    let manager = common::token_for(&key, "chef", "manager");
+    let admin = common::token_for(&key, "root", "admin");
+    let user = common::token_for(&key, "alice", "user");
+    Some(Ctx {
+        router: app_router(state.clone()),
+        state,
+        server,
+        manager,
+        admin,
+        user,
+        db_name: db.name,
+    })
+}
+
+impl Ctx {
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
+}
+
+/// Upload d'un PDF (manager) — retourne l'id du document créé.
+async fn upload_pdf(ctx: &Ctx, bytes: Vec<u8>, titre: Option<&str>) -> String {
+    let mut parts = vec![
+        file_part("files", "doc.pdf", "application/pdf", bytes),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    if let Some(titre) = titre {
+        parts.push(text_part("titre", titre));
+    }
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    body.as_array().unwrap()[0]["id"]
+        .as_str()
+        .expect("id du document créé")
+        .to_string()
+}
+
+/// INSERT direct d'un type avec domaine métier — retourne son id.
+async fn insert_type(ctx: &Ctx, code: &str, domain: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain, \
+         retention_years) VALUES ($1, $2, $2, 'both', 60, $3, 3)",
+    )
+    .bind(&id)
+    .bind(code)
+    .bind(domain)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct type");
+    id
+}
+
+/// INSERT direct d'un document actif avec text_content — retourne son id.
+async fn insert_document(ctx: &Ctx, type_id: &str, text_content: Option<&str>) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, text_content) \
+         VALUES ($1, $2, 'Document test', 'test.pdf', $3, 'application/pdf', 10, $4, 'tester', $5)",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(format!("bulk/{id}.pdf"))
+    .bind("0".repeat(64))
+    .bind(text_content)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document");
+    id
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/search — proxification Meili à facettes (layer USER)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_injects_domain_filter() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({
+                "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
+                "totalHits": 1,
+                "facetDistribution": {"type_code": {"contrat": 1}},
+                "page": 1,
+                "hitsPerPage": 20,
+            })),
+        )
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?q=contrat&type_code=contrat&page=1&page_size=20",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Réponse mappée : items = hits, total = totalHits, facets =
+    // facetDistribution, degraded = false (Review Focus : aucun 500).
+    assert_eq!(body["items"][0]["id"], "hit-1", "{body}");
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["facets"]["type_code"]["contrat"], 1);
+    assert_eq!(body["degraded"], false);
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["page_size"], 20);
+
+    // Requête reçue par Meili : filtre domaine INJECTÉ SERVEUR + filtre
+    // user, facets canoniques, pagination transmise.
+    let searches = received_json(&ctx.server, "POST", SEARCH_ROUTE).await;
+    assert_eq!(searches.len(), 1, "une seule requête search : {:?}", searches);
+    let sent = &searches[0];
+    assert_eq!(sent["q"], "contrat", "{sent}");
+    let filter = sent["filter"].as_str().expect("filter string");
+    assert!(
+        filter.contains("domain IN [\"rh\"]"),
+        "habilitations injectées serveur : {filter}"
+    );
+    assert!(
+        filter.contains("type_code = \"contrat\""),
+        "filtre user transmis : {filter}"
+    );
+    assert_eq!(
+        sent["facets"],
+        json!(["type_code", "domain", "status"]),
+        "{sent}"
+    );
+    assert_eq!(sent["page"], 1, "{sent}");
+    assert_eq!(sent["hitsPerPage"], 20, "{sent}");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn search_empty_domains_short_circuits_without_meili() {
+    let Some(ctx) = mount().await else { return };
+    // alice n'a AUCUNE habilitation en base → Some([]) fail-closed :
+    // réponse vide DIRECTE, SANS appel Meili (ruling 5 — cohérence B).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents/search?q=contrat", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"], json!([]), "{body}");
+    assert_eq!(body["total"], 0);
+    assert_eq!(body["degraded"], false);
+    assert_eq!(body["facets"], json!({}));
+    assert!(
+        received_json(&ctx.server, "POST", SEARCH_ROUTE).await.is_empty(),
+        "aucun appel Meili pour un utilisateur sans habilitation"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn search_degraded_fallback() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh", "medicosocial"]).await;
+    // Le dépôt (manager « chef ») est aussi cloisonné (fail-closed strict).
+    grant_domains(&ctx.state.pool, "chef", &["rh", "medicosocial"]).await;
+    let doc_id = upload_pdf(&ctx, b"%PDF-1.4 contrat dupont".to_vec(), Some("Contrat Dupont")).await;
+
+    // Meili EN PANNE (500) : repli SQL dégradé — 200, jamais de 500.
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?q=dupont&status=actif",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["degraded"], true, "{body}");
+    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(body["items"][0]["id"], doc_id, "{body}");
+    assert_eq!(body["items"][0]["titre"], "Contrat Dupont", "{body}");
+    // Shape v1 (document_item) : search_status présent, stored_path absent.
+    assert_eq!(body["items"][0]["search_status"], "pending", "{body}");
+    assert!(body["items"][0].get("stored_path").is_none(), "{body}");
+    assert_eq!(body["facets"], json!({}), "pas de facettes en SQL : {body}");
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["page_size"], 20);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Sync worker — extract → INSERT jobs(sync) → push Meili
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn sync_pushes_meili_doc() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP sync Meili : pdftotext absent de l'hôte (extraction réelle requise)");
+        return;
+    }
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "chef", &["rh", "medicosocial"]).await;
+    Mock::given(method("POST"))
+        .and(path(DOCS_ROUTE))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 1})))
+        .mount(&ctx.server)
+        .await;
+
+    let doc_id = upload_pdf(
+        &ctx,
+        minimal_pdf("Contrat de maintenance Dupont ref GEDTEST2026"),
+        Some("Contrat Dupont"),
+    )
+    .await;
+
+    // Run manuel de la boucle #1 : le job `extract` (créé à l'upload) est
+    // traité → texte indexé + INSERT jobs(sync) en fin d'extraction.
+    assert!(run_once(&ctx.state).await, "job extract claimé");
+    let (search_status, text): (String, Option<String>) =
+        sqlx::query_as("SELECT search_status, text_content FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
+    assert_eq!(search_status, "indexed", "{search_status}");
+    assert!(
+        text.as_deref().unwrap_or_default().contains("GEDTEST2026"),
+        "texte extrait en base"
+    );
+
+    // Run manuel #2 : le job `sync` → push Meili du document complet.
+    assert!(run_once(&ctx.state).await, "job sync claimé");
+    let pushes = received_json(&ctx.server, "POST", DOCS_ROUTE).await;
+    assert_eq!(pushes.len(), 1, "exactement un push : {pushes:?}");
+    let docs = pushes[0].as_array().expect("push = tableau de docs");
+    assert_eq!(docs.len(), 1, "un document par sync : {docs:?}");
+    let pushed = &docs[0];
+    assert_eq!(pushed["id"], doc_id, "{pushed}");
+    assert_eq!(pushed["titre"], "Contrat Dupont", "{pushed}");
+    assert_eq!(pushed["type_code"], "contrat", "{pushed}");
+    assert_eq!(pushed["type_domain"], "both", "{pushed}");
+    assert_eq!(pushed["status"], "actif", "{pushed}");
+    assert_eq!(pushed["person_kind"], Value::Null, "{pushed}");
+    assert_eq!(pushed["person_name"], "", "{pushed}");
+    assert!(
+        pushed["text_content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("GEDTEST2026"),
+        "text_content poussé : {pushed}"
+    );
+
+    // Les DEUX jobs sont 'done'.
+    let (states): Vec<(String,)> = sqlx::query_as("SELECT state FROM jobs ORDER BY created_at")
+        .fetch_all(&ctx.state.pool)
+        .await
+        .expect("lecture jobs");
+    assert_eq!(states.len(), 2, "extract + sync");
+    assert!(states.iter().all(|(s,)| s == "done"), "{states:?}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/admin/search/reindex — rebuild complet (ADMIN)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reindex_endpoint() {
+    let Some(ctx) = mount().await else { return };
+    // 1005 documents en UNE requête (generate_series) → 3 lots de 500.
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by) \
+         SELECT md5(g::text), $1, 'Doc ' || g, 'doc' || g || '.pdf', \
+         'bulk/' || g || '.pdf', 'application/pdf', 10, md5('x' || g), 'tester' \
+         FROM generate_series(1, 1005) g",
+    )
+    .bind(SEED_CONTRAT)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT bulk documents");
+    Mock::given(method("POST"))
+        .and(path(DOCS_ROUTE))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 2})))
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("POST", "/api/admin/search/reindex", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["message"], "1005 documents réindexés", "{body}");
+
+    // Settings appliqués AVANT le push (facettes/filtres connus de Meili) —
+    // PATCH (v1.13.3), miroir ensure_settings.
+    assert!(
+        !received_json(&ctx.server, "PATCH", "/indexes/documents/settings")
+            .await
+            .is_empty(),
+        "ensure_settings appelée au rebuild"
+    );
+    // Lots de 500 : 500 + 500 + 5.
+    let pushes = received_json(&ctx.server, "POST", DOCS_ROUTE).await;
+    let mut sizes: Vec<usize> = pushes
+        .iter()
+        .filter_map(|p| p.as_array().map(|docs| docs.len()))
+        .collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![5, 500, 500], "lots de 500 : {sizes:?}");
+
+    // user ≠ ADMIN → 403 (byte-exact hub-client via route_layer).
+    let (status, _) = serve(
+        ctx.router.clone(),
+        request("POST", "/api/admin/search/reindex", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// DELETE document — retrait de l'index best-effort (ruling 7)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn delete_removes_from_index() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "chef", &["rh", "medicosocial"]).await;
+    let doc_id = upload_pdf(&ctx, b"%PDF-1.4 contrat".to_vec(), Some("Contrat à supprimer")).await;
+
+    let index_route = format!("/indexes/documents/documents/{doc_id}");
+    Mock::given(method("DELETE"))
+        .and(path(&index_route))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 3})))
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "DELETE",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["message"], "Document supprimé", "{body}");
+
+    let deletions = received_count(&ctx.server, "DELETE", &index_route).await;
+    assert_eq!(
+        deletions, 1,
+        "retrait de l'index reçu (best-effort) : {deletions}"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/{id} — détail + aperçu text_content (ruling 6)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn document_detail_shows_truncated_text() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    // 10 050 caractères en base → l'aperçu DOIT être tronqué à 10 000.
+    let doc_id = insert_document(
+        &ctx,
+        SEED_CONTRAT,
+        Some(&"x".repeat(10_050)),
+    )
+    .await;
+    sqlx::query("UPDATE documents SET search_status = 'indexed' WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("search_status indexed");
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let preview = body["text_content"].as_str().expect("aperçu text_content");
+    assert_eq!(preview.chars().count(), 10_000, "tronqué à 10 000 caractères");
+    // Le texte COMPLET reste en base (source de vérité, spec v2 §7).
+    let (full,): (String,) =
+        sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("texte complet");
+    assert_eq!(full.chars().count(), 10_050, "base intacte");
+    assert_eq!(body["search_status"], "indexed", "{body}");
+    assert_eq!(body["titre"], "Document test", "{body}");
+    assert!(
+        body.get("stored_path").is_none(),
+        "stored_path jamais exposé : {body}"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn document_detail_forbidden_outside_domain() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    let type_id = insert_type(&ctx, "medsoc-detail", "medicosocial").await;
+    let doc_id = insert_document(&ctx, &type_id, Some("dossier médico")).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["detail"], "Domaine non habilité", "{body}");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn document_detail_not_found() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh", "medicosocial"]).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{}", uuid::Uuid::new_v4()),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["detail"], "Document introuvable", "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/admin/purge-log — journal RGPD paginé (ADMIN)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn purge_log_endpoint_paginates() {
+    let Some(ctx) = mount().await else { return };
+    for index in 1..=3 {
+        sqlx::query(
+            "INSERT INTO purge_log (id, document_id, titre, filename, sha256, details) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(format!("Purgé {index}"))
+        .bind(format!("purge-{index}.pdf"))
+        .bind("0".repeat(64))
+        .bind(json!({"reason": "retention_expired"}))
+        .execute(&ctx.state.pool)
+        .await
+        .expect("INSERT purge_log");
+    }
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/admin/purge-log?page=1&page_size=2",
+            Some(&ctx.admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 3, "{body}");
+    assert_eq!(body["page"], 1);
+    assert_eq!(body["page_size"], 2);
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
+    assert_eq!(body["items"][0]["details"]["reason"], "retention_expired", "{body}");
+    assert!(
+        body["items"][0].get("stored_path").is_none(),
+        "stored_path jamais exposé"
+    );
+
+    // user ≠ ADMIN → 403.
+    let (status, _) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/purge-log", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    ctx.teardown().await;
+}

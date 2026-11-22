@@ -9,6 +9,7 @@
 //! tokenisée du squelette, tests recopiés au fil des tâches).
 
 pub mod extraction;
+pub mod meili;
 pub mod routes;
 pub mod storage;
 pub mod worker;
