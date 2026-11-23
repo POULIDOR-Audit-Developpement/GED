@@ -1,3 +1,49 @@
+## [0.6.0] - 23 novembre 2026
+
+### ⚡ Vague 2 « montée en charge » — pool OCR dédié + pagination keyset
+
+- **BREAKING — pagination keyset sur `GET /api/documents`** : réponse
+  `{items, next_cursor, has_more}` (plus de `total` ni `page`) ; param `page`
+  retiré (ignoré si envoyé par un ancien client) ; `cursor` vide = première
+  page (traité comme absent), illisible non vide → 422 « Curseur invalide » ;
+  cursor = hex 16 caractères epoch-micros + id (52 car., format interne
+  documenté). `page_size` défaut 20 / cap 100 inchangés. Le COUNT coûteux
+  (et son bug « count avalé → total=0 ») disparaît ; fenêtrage tuple
+  `(created_at, id) < cursor`, tiebreaker `id` (ni trou ni recouvrement à
+  `created_at` identique). **Front migré** (mode liste : précédent/suivant +
+  « fin de liste ») ; **mode `/search` inchangé** (Meili natif + repli SQL
+  offset, shape `{items, total, page, page_size, facets, degraded}`).
+- **Worker dédié scalable** : nouveau service compose `worker` (même image,
+  `GED_WORKER_ONLY=1`, RAM 2G, sans ports ni healthcheck, `container_name`
+  omis pour permettre le scale) — l'api n'ingère plus (`GED_WORKER_ENABLED=0`,
+  reste 512M). Scaling : `docker compose up -d --scale worker=N`.
+- **Baux de jobs (lease)** : `jobs.claimed_by` + `jobs.lease_until`
+  (migration 005 idempotente) ; le claim pose un bail
+  (`GED_WORKER_LEASE_SECONDS`, défaut 900, borné 60..=3600) et reprend les
+  orphelins `running` à lease **expiré ou NULL** (upgrade 0.5.x) — le reset
+  orphelin global au boot est supprimé. Dépassement de lease = double
+  traitement possible mais idempotent (extraction réécrit le même texte,
+  sync re-push la même ligne Meili).
+- **Sweep RGPD sous advisory lock** (`pg_try_advisory_lock(hashtext(
+  'ged-am:sweep'))`, session-scoped sur connexion dédiée, detach+close si
+  unlock non confirmé) : une seule purge à la fois en N instances.
+  `GED_WORKER_INSTANCE_ID` (défaut HOSTNAME → uuid4) identifie le claimant.
+- **Index** `idx_documents_keyset ON documents (created_at DESC, id DESC)
+  WHERE deleted_at IS NULL` — supprime aussi le sort complet actuel de la
+  liste (aucun index sur `created_at` avant).
+- **Filtres partagés** : `build_documents_filters`/`bind_filters` extraites —
+  liste keyset et repli `/search` produisent le même WHERE/binds (fail-closed
+  habilitations inchangé).
+- **Docs** : README (knobs `GED_WORKER_ONLY`/`GED_WORKER_LEASE_SECONDS`/
+  `GED_WORKER_INSTANCE_ID`, section « Scaling ingestion », note lease
+  idempotent), `.env.example`, `docs/API.md` (contrat keyset + breaking
+  encadré + recette de navigation cURL).
+- Tests : 157 passed / 0 failed / 1 ignored (bench volontaire) — 7 nouveaux
+  tests worker (lease/advisory/boot), 9 tests keyset, suites de liste migrées
+  au contrat keyset ; front build + `make lint-classes` (0 classe fantôme).
+
+---
+
 ## [0.5.1] - 23 novembre 2026
 
 ### ⚡ Outillage — `make lint-classes` fonctionnel (rattrapage template)
