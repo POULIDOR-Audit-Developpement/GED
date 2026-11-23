@@ -7,10 +7,13 @@ import BadgeFilter from './BadgeFilter.jsx'
 import DocumentActionDialogs from './DocumentActionDialogs.jsx'
 import DocumentUpload from './DocumentUpload.jsx'
 import DocumentsTable from './DocumentsTable.jsx'
+import KeysetPagination from './KeysetPagination.jsx'
 import Pagination from './Pagination.jsx'
 
 // Vue Documents globale (spec §6, cœur d'usage) — DEUX SOURCES selon q :
-// - q vide : liste v1 GET /api/documents (queryKey ['documents', filtres]) ;
+// - q vide : liste v1 GET /api/documents (queryKey ['documents', filtres,
+//   cursor] — fenêtrage keyset vague 2 Task 7 : pile de curseurs, chaque
+//   page est une entrée de cache distincte, PAS de total) ;
 // - q non vide (debounce 300 ms conservé) : recherche v2 Meilisearch
 //   GET /api/documents/search (queryKey ['documents', 'search', filtres] —
 //   ruling 7, shape identique aux listes v1) avec facettes à compteurs et
@@ -30,6 +33,12 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const [filters, setFilters] = useState({}) // { q, type_id, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
+  // Pagination keyset (vague 2 Task 7, mode liste uniquement) : pile de
+  // curseurs — le curseur courant est le DERNIER élément ('' = première
+  // page). « Suivant » empile le next_cursor reçu du backend, « Précédent »
+  // dépile ; tout changement de filtre ou de mode vide la pile (les
+  // curseurs d'une autre fenêtre n'ont plus aucun sens).
+  const [cursorStack, setCursorStack] = useState([])
   const [uploadOpen, setUploadOpen] = useState(false)
   const actions = useDocumentActions()
 
@@ -41,6 +50,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
     setFilters(seedFilters)
     setQInput(seedFilters.q || '')
     setPage(1)
+    setCursorStack([])
   }, [searchSeed?.nonce]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Recherche q avec anti-rebond (300 ms) — pagination serveur préservée,
@@ -62,6 +72,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
       retention_warning: debouncedQ ? undefined : previous.retention_warning,
     }))
     setPage(1)
+    // Bascule de mode (q vide ↔ non vide) incluse : les curseurs keyset de
+    // l'ancienne source ne signifient rien pour la nouvelle.
+    setCursorStack([])
   }, [debouncedQ])
 
   const typesQuery = useApiQuery({
@@ -78,10 +91,14 @@ export default function DocumentsView({ canWrite, searchSeed }) {
     : undefined
 
   const listFilters = { ...filters, page }
+  // Curseur keyset courant (mode liste) : '' = première page.
+  const cursor = cursorStack.length > 0 ? cursorStack[cursorStack.length - 1] : ''
   const documentsQuery = useApiQuery({
     queryKey: searchMode
       ? ['documents', 'search', { ...listFilters, type_code: selectedTypeCode }]
-      : ['documents', listFilters],
+      : // Le curseur fait partie de la clé : chaque page keyset est une
+        // entrée de cache distincte (retour « Précédent » instantané).
+        ['documents', filters, cursor],
     endpoint: searchMode ? '/api/documents/search' : '/api/documents',
     params: searchMode
       ? {
@@ -94,11 +111,13 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           page_size: 20,
         }
       : {
-          q: listFilters.q,
           type_id: listFilters.type_id,
           status: listFilters.status,
           ext_kind: listFilters.ext_kind,
-          page,
+          // Keyset vague 2 (§3.1) : le param `page` a disparu de l'API
+          // liste ; curseur absent = première page. (q n'est pas envoyé :
+          // non vide ⇒ mode recherche.)
+          cursor: cursor || undefined,
           page_size: 20,
         },
     auth: true,
@@ -112,7 +131,19 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const changeFilters = (next) => {
     setFilters(next)
     setPage(1)
+    // Nouvelle fenêtre de résultats : les curseurs accumulés ne
+    // correspondent plus aux filtres — retour à la première page keyset.
+    setCursorStack([])
   }
+
+  // Navigation keyset (mode liste) : « Suivant » empile le next_cursor reçu
+  // (il devient le curseur courant au prochain rendu), « Précédent » dépile
+  // — la page précédente est déjà en cache TanStack sous son propre curseur.
+  const pushCursor = () => {
+    const nextCursor = documentsQuery.data?.next_cursor
+    if (nextCursor) setCursorStack((stack) => [...stack, nextCursor])
+  }
+  const popCursor = () => setCursorStack((stack) => stack.slice(0, -1))
 
   // Les hits Meilisearch portent type_code mais PAS type_id : résolu via la
   // liste des types pour que le dialogue d'édition pré-sélectionne le BON
@@ -130,6 +161,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const visibleDocuments = retentionOnly
     ? documents.filter((doc) => isRetentionWarning(doc.retention_until))
     : documents
+  // Total Meilisearch — mode recherche uniquement : la liste keyset ne
+  // renvoie PAS de total (vague 2, plus de COUNT) et n'affiche pas ce
+  // compteur (Pagination n'est rendue qu'en recherche).
   const total = documentsQuery.data?.total ?? 0
 
   return (
@@ -200,7 +234,16 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               onReindex={actions.reindex}
               reindexPending={actions.reindexPending}
             />
-            <Pagination page={page} pageSize={20} total={total} onPage={setPage} />
+            {searchMode ? (
+              <Pagination page={page} pageSize={20} total={total} onPage={setPage} />
+            ) : (
+              <KeysetPagination
+                hasMore={documentsQuery.data?.has_more === true}
+                canPrev={cursorStack.length > 0}
+                onPrev={popCursor}
+                onNext={pushCursor}
+              />
+            )}
           </>
         )}
       </section>
