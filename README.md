@@ -93,8 +93,9 @@ lu depuis le client) :
   (rôle `manager`) : proxy OK → résultats frais (`"degraded": false`) ;
   proxy injoignable → **repli cache local** (`"degraded": true`, `cachedAt`
   renseigné). `limit` borné 1..50 (défaut 15).
-- **Cache `person_cache`** : alimenté automatiquement à chaque lookup réussi
-  et upload typé (aucune saisie manuelle) ; si le nom/prénom change côté
+- **Cache `person_cache`** : alimenté automatiquement à chaque recherche
+  d'identité réussie (l'upload réutilise le cache sans l'alimenter —
+  aucune saisie manuelle) ; si le nom/prénom change côté
   proxy-metier, la propagation met à jour les documents rattachés et
   re-planifie leur réindexation Meilisearch.
 - **Fiches internes supprimées** (migration 004) : le CRUD `/api/persons*`
