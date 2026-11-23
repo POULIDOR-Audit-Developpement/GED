@@ -260,14 +260,18 @@ async fn parent_not_found_422() {
     // (le 422 ne révèle PAS si l'id existe soft-deleté ou pas du tout).
     assert_eq!(body["detail"], json!("Document parent indisponible"), "{body}");
 
-    // Rien écrit : la liste est vide.
+    // Rien écrit : la liste est vide (shape keyset — plus de `total`).
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.manager), None),
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["total"], json!(0), "aucun document écrit : {body}");
+    assert_eq!(
+        body["items"].as_array().expect("items présents").len(),
+        0,
+        "aucun document écrit : {body}"
+    );
 
     ctx.teardown().await;
 }

@@ -36,7 +36,8 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
   jamais côté front. **Meili est optionnel à l'exécution** : en cas de panne/timeout,
   `/api/documents/search` répond en **repli SQL dégradé** (`"degraded": true`,
   facettes vides) — l'app démarre et cherche même sans index.
-- **Worker embarqué** (dans le conteneur api, `GED_WORKER_ENABLED=1` par défaut) :
+- **Worker d'ingestion** (service compose `worker` **dédié** depuis la vague 2 —
+  l'api ne worker plus, `GED_WORKER_ENABLED=0`, cf. « Scaling ingestion ») :
   extraction texte des PDF (`poppler-utils`) et **OCR français des scans**
   (`tesseract-ocr-fra`, packages embarqués dans l'image), puis push Meilisearch ;
   file de jobs en base (`jobs`, 3 tentatives max, un PDF corrompu finit
@@ -143,10 +144,13 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 | `MEILI_URL` | `http://meilisearch:7700` | URL interne du service (aucun port public) |
 | `MEILI_INDEX` | `documents` | nom de l'index de recherche |
 | `MEILI_TIMEOUT_MS` | 2000 | timeout des appels Meili → repli SQL `degraded` |
-| `GED_WORKER_ENABLED` | `1` | worker embarqué (extraction + purge) ; `0` = désactivé |
+| `GED_WORKER_ENABLED` | fixé compose (api `0` / worker `1`) | vague 2 : ingestion déportée sur le service `worker` dédié — sans effet dans le `.env` |
 | `GED_WORKER_POLL_MS` | 2000 | intervalle entre deux cycles de claim (ex. `500` pour réduire la latence d'indexation) |
 | `GED_WORKER_BATCH_SIZE` | 8 | jobs claimés PAR cycle (batch-claimer, SKIP LOCKED ; borné 1..=100) — un dépôt massif est avalé par tranches |
-| `GED_WORKER_CONCURRENCY` | 2 | traitements parallèles du batch (sémaphore tokio ; tesseract CPU-bound, container 512M — borné 1..=8) |
+| `GED_WORKER_CONCURRENCY` | 2 | traitements parallèles du batch (sémaphore tokio ; tesseract CPU-bound, container worker 2G — borné 1..=8) |
+| `GED_WORKER_INSTANCE_ID` | HOSTNAME (repli uuid4) | identité du worker pour le lease des jobs (`jobs.claimed_by`) — distincte par réplica `--scale`, laisser vide |
+| `GED_WORKER_LEASE_SECONDS` | 900 | durée du lease d'un job claimé (`jobs.lease_until`, borné 60..=3600) — dépasser le lease = double traitement possible mais idempotent |
+| `GED_WORKER_ONLY` | `1` (service `worker`) | mode worker seul : aucun serveur HTTP, aucun port — fixé par le compose |
 | `GED_OCR_LANG` | `fra` | langue tesseract pour l'OCR des scans |
 | `GED_OCR_DPI` | 300 | résolution pdftoppm avant OCR |
 | `GED_TEXT_MAX_BYTES` | 2000000 | taille max du texte stocké/indexé (tronqué) |
@@ -154,7 +158,8 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 | `GED_RETENTION_WARNING_DAYS` | 30 | fenêtre d'alerte UI avant `retention_until` |
 
 > Toutes les variables `GED_*` du `.env` sont câblées dans `docker-compose.yml`
-> (`api.environment`) — un déploiement qui les change dans `.env` est effectif après
+> (`api.environment`, et `worker.environment` pour les réglages du worker) — un
+> déploiement qui les change dans `.env` est effectif après
 > `docker compose up -d` (avant le fix, seul le défaut code s'appliquait).
 
 ## Démarrage
@@ -173,6 +178,32 @@ make health-deps                    # GET /api/health/deps — sondes PostgreSQL
 
 Rôles Hub : `user` consulte/télécharge · `manager+` dépose/modifie/partage et
 recherche les identités (`/api/persons/lookup`) · `admin` gère les types.
+
+### Scaling ingestion
+
+Depuis la vague 2, l'ingestion (extraction/OCR + purge RGPD) ne tourne **plus
+dans l'api** (`GED_WORKER_ENABLED=0`) : elle vit dans le service compose
+`worker` dédié — `GED_WORKER_ONLY=1` (aucun serveur HTTP, aucun port, pas de
+healthcheck) et **2G de RAM** : c'est là que la RAM OCR (tesseract) compte
+désormais. Le service est **scalable** :
+
+```bash
+docker compose up -d --scale worker=3   # 3 réplicas worker (1 par défaut)
+```
+
+Les N réplicas cohabitent sans collision : chaque job est **claimé sous
+lease** instance-scopé (`SKIP LOCKED`, `GED_WORKER_INSTANCE_ID` distinct par
+réplica — défaut HOSTNAME, repli uuid4, laisser vide) et le sweep RGPD
+tourne sous **advisory lock** (une purge à la fois). Un traitement qui
+dépasse son lease (`GED_WORKER_LEASE_SECONDS`, défaut 900 s borné
+60..=3600 — OCR très long) peut être re-claimé par un autre worker :
+double traitement possible mais **idempotent** (l'extraction réécrit le
+même texte, la sync re-push la même ligne Meili).
+
+> Le service `worker` n'a volontairement **ni `container_name`** (compose
+> refuse de scaler un service à nom fixe) **ni healthcheck** (aucun port à
+> sonder) : supervision via `docker compose logs -f worker` et la table
+> `jobs` (`claimed_by` / `lease_until`).
 
 ## Développement
 

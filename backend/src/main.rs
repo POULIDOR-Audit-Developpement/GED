@@ -13,6 +13,12 @@
 //!    cours) → axum termine les requêtes en vol → `stop_lifespan` (join des
 //!    handles, stop worker outbox, purge, fermeture du pool).
 //!
+//! Mode `GED_WORKER_ONLY=1` (vague 2, spec §2.4) : service worker DÉDIÉ —
+//! étapes 1-2 + spawn worker identiques, puis attente du signal SANS
+//! routeur/axum::serve/port (scaling `--scale worker=N` ; l'api passe
+//! `GED_WORKER_ENABLED=0`). Lu côté app (wiring, pas un knob Config —
+//! miroir des autres knobs `GED_*`).
+//!
 //! Écoute : `0.0.0.0:8000` (healthcheck compose `curl
 //! http://localhost:8000/api/health`, mapping compose `${API_PORT}:8000`).
 
@@ -75,6 +81,22 @@ async fn run() {
         ged_am::worker::spawn(state.clone());
     }
 
+    // 2ter. Mode GED_WORKER_ONLY=1 (vague 2, spec §2.4) : service worker
+    //    DÉDIÉ — tout ce qui précède (lifespan : register inoffensif,
+    //    migrations, outbox ; spawn worker) puis attente du signal
+    //    (miroir du graceful existant) et arrêt propre : PAS de bind, PAS
+    //    de routeur, PAS d'axum::serve (aucun port). La vérification
+    //    runtime réelle est différée au verify-feature final (Task 8).
+    if std::env::var("GED_WORKER_ONLY").ok().as_deref() == Some("1") {
+        if !state.cfg.ged_worker_enabled {
+            warn!("⚠️ GED_WORKER_ONLY=1 sans GED_WORKER_ENABLED=1 : le service tourne à vide");
+        }
+        info!("🛠️ GED_WORKER_ONLY=1 — worker dédié sans serveur HTTP (attente SIGTERM/SIGINT)");
+        shutdown_signal(shutdown_tx).await;
+        stop_lifespan(&state, handles).await;
+        return;
+    }
+
     // 3. Serve IMMÉDIAT (usage piné G4) : le bind précède tout endpoint
     //    bloquant — l'app sert même Hub injoignable.
     let listener = match TcpListener::bind(BIND_ADDR).await {
@@ -102,7 +124,8 @@ async fn run() {
 
 /// SIGTERM (docker stop) / SIGINT (Ctrl-C) → `shutdown_tx.send(true)` : le
 /// watch channel aborte le register en cours et arrête la boucle time-sync,
-/// puis axum::serve termine les requêtes en vol avant son retour.
+/// puis axum::serve termine les requêtes en vol avant son retour (mode
+/// GED_WORKER_ONLY : pas de serveur — le retour suffit avant stop_lifespan).
 async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;

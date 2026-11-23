@@ -6,17 +6,22 @@
 //! JAMAIS de la vitesse des subprocess poppler/tesseract).
 //!
 //! Boucle ([`spawn`], no-op si `GED_WORKER_ENABLED=0`) :
-//! 1. boot : reset des jobs 'running' orphelins d'un crash (→ 'pending',
-//!    immédiatement re-claimables) puis PREMIER passage du sweep rétention
-//!    — stateless, rejoué toutes les 24 h (aucune table d'état, ruling 2) ;
+//! 1. boot : backfill extraction (documents hérités sans job, [`boot_worker`])
+//!    puis PREMIER passage du sweep rétention — stateless, rejoué toutes les
+//!    24 h (aucune table d'état, ruling 2) ;
 //! 2. claim d'UN BATCH de jobs ([`claim_jobs`] : `FOR UPDATE SKIP LOCKED`
 //!    — exclusif entre workers concurrents, ordre `created_at`, backoff
-//!    `attempts * 10 s`), traitement CONCURRENT borné ([`run_batch`] :
-//!    sémaphore tokio — tesseract est CPU-bound), sleep
+//!    `attempts * 10 s`, LEASE instance-scopé : bail `claimed_by` +
+//!    `lease_until` posé à chaque claim, un job 'running' à bail expiré —
+//!    ou sans bail, orphelin 0.5.x — est re-claimable par n'importe quelle
+//!    instance, PLUS de reset global au boot), traitement CONCURRENT borné
+//!    ([`run_batch`] : sémaphore tokio — tesseract est CPU-bound), sleep
 //!    `ged_worker_poll_ms`. Batch-claimer (vague 1 « ingestion ») : un
 //!    dépôt initial massif n'attend plus 1 job par poll — knobs
-//!    `GED_WORKER_BATCH_SIZE` (défaut 8, borné 1..=100) et
-//!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8), lus côté app.
+//!    `GED_WORKER_BATCH_SIZE` (défaut 8, borné 1..=100),
+//!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8),
+//!    `GED_WORKER_LEASE_SECONDS` (défaut 900, borné 60..=3600) et
+//!    `GED_WORKER_INSTANCE_ID` (défaut hostname), lus côté app.
 //!
 //! Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path`),
 //! extraction embarquée ([`crate::extraction`]) puis `text_content` +
@@ -29,9 +34,9 @@
 //! intact).
 //!
 //! `claim_job` / `run_once` (UN job, run « manuel de la boucle ») et
-//! `claim_jobs` / `run_batch` (batch production) sont `pub` pour le
-//! harness d'intégration — en production seul [`spawn`] est appelé
-//! (main.rs).
+//! `claim_jobs` / `run_batch` (batch production, lease instance-scopé)
+//! sont `pub` pour le harness d'intégration — en production seul [`spawn`]
+//! est appelé (main.rs).
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -46,6 +51,11 @@ use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use hub_client::state::AppState;
+
+// Trait `Connection` : fermeture explicite de la connexion du lock si
+// l'unlock n'est pas confirmé (jamais rendue au pool avec un lock
+// résiduel — voir [`sweep_retention`]).
+use sqlx::Connection;
 
 use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
 use crate::meili::MeiliClient;
@@ -72,8 +82,9 @@ pub fn spawn(state: Arc<AppState>) {
 /// par construction (tout est `Err(String)`), mais l'isolation est
 /// structurelle : une panic future (régression, dépendance) ne tuerait
 /// ni l'ingestion ni le sweep RGPD. Sur panic : log + `None` (le job
-/// `running` courant sera repris au boot par l'orphan-reset ; le sweep
-/// repartira au prochain tick 24 h) et la boucle CONTINUE.
+/// `running` courant sera repris à l'expiration de son bail par n'importe
+/// quelle instance ; le sweep repartira au prochain tick 24 h) et la
+/// boucle CONTINUE.
 async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Option<T> {
     match future.catch_unwind().await {
         Ok(value) => Some(value),
@@ -129,28 +140,66 @@ pub async fn enqueue_pending_backfill(pool: &sqlx::PgPool) -> usize {
     }
 }
 
-/// Boucle infinie du worker : boot (orphelins + backfill extraction + sweep),
-/// puis claim / traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché
+/// Boot du worker (vague 2) : backfill extraction UNIQUEMENT — le reset
+/// orphelin global d'antan (`UPDATE jobs SET state='pending' WHERE
+/// state='running'`) est SUPPRIMÉ, remplacé par la reprise par bail expiré
+/// dans [`claim_jobs`] : un job d'une instance crashée est repris
+/// automatiquement par n'importe quelle instance dès l'expiration du bail,
+/// SANS repartir en vol les jobs 'running' des instances saines (que le
+/// reset global écrasait, justement). Idempotent (NOT EXISTS). Retourne le
+/// nombre de jobs backfillés (tests/logs). `pub` : harness test_worker
+/// (production : appelé par [`worker_loop`]).
+pub async fn boot_worker(pool: &sqlx::PgPool) -> usize {
+    enqueue_pending_backfill(pool).await
+}
+
+/// Id d'instance du worker (vague 2) : `GED_WORKER_INSTANCE_ID`, défaut le
+/// hostname du container (env HOSTNAME posée par docker, repli
+/// /etc/hostname pour un run hors container) — porté par `claimed_by` à
+/// chaque claim, jamais purgé (diagnostic), ignoré par le reste du code.
+/// Contrainte de binding : DEUX instances ne partagent JAMAIS le même id —
+/// le repli ultime est un uuid v4 frais (jamais un id statique partagé).
+fn instance_id() -> String {
+    instance_id_from(
+        std::env::var("GED_WORKER_INSTANCE_ID").ok(),
+        std::env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+    )
+}
+
+/// Chaîne de repli pure (testable sans re-lire l'env) : env dédié →
+/// HOSTNAME → /etc/hostname → uuid v4. Les valeurs vides/whitespace sont
+/// ignorées à chaque niveau (un HOSTNAME vide ne doit pas masquer le
+/// repli), et le dernier repli est TOUJOURS unique par process.
+fn instance_id_from(
+    env_id: Option<String>,
+    hostname: Option<String>,
+    hostname_file: Option<String>,
+) -> String {
+    let clean = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    clean(env_id)
+        .or_else(|| clean(hostname))
+        .or_else(|| clean(hostname_file))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Boucle infinie du worker : boot (backfill extraction + sweep), puis
+/// claim / traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché
 /// toutes les 24 h. Chaque tick (claim/process ET sweep) est isolé par
 /// [`isolated`] : aucun incident — erreur loggée OU panic — ne sort de
 /// la boucle (le worker ne crash jamais).
 async fn worker_loop(state: Arc<AppState>) {
     info!("worker GED démarré");
 
-    // Jobs 'running' restés d'un crash précédent → 'pending' : un job
-    // interrompu en vol est rejoué au boot (l'extraction est idempotente).
-    if let Err(err) =
-        sqlx::query("UPDATE jobs SET state='pending' WHERE state='running'")
-            .execute(&state.pool)
-            .await
-    {
-        error!("❌ Reset jobs orphelins : {err}");
-    }
-
     // Backfill extraction (review finale I3) : les documents hérités v1→v2
     // (pending sans job extract) rejoignent la file — idempotent (NOT
-    // EXISTS), un redémarrage ne duplique pas.
-    enqueue_pending_backfill(&state.pool).await;
+    // EXISTS), un redémarrage ne duplique pas. AUCUN reset des jobs
+    // 'running' (vague 2 : reprise par bail expiré dans [`claim_jobs`]).
+    boot_worker(&state.pool).await;
 
     // Premier passage immédiat (ruling 2), puis toutes les 24 h.
     let mut last_sweep = Instant::now();
@@ -182,15 +231,34 @@ async fn worker_loop(state: Arc<AppState>) {
     );
     let concurrency =
         parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(), 2, 1, 8);
+    // Lease (vague 2) : GED_WORKER_LEASE_SECONDS (défaut 900, borné
+    // 60..=3600 — le traitement le plus long observé ≈ 25 min pour un PDF
+    // de 50 pages : calibrer le bail ou accepter une seule reprise) et
+    // GED_WORKER_INSTANCE_ID (défaut hostname) — lus au démarrage de la
+    // boucle (l'env est stable en runtime), parse défensif
+    // [`parse_usize_env`] (config hostile → défauts, jamais bail absurde).
+    let lease_secs =
+        parse_usize_env(std::env::var("GED_WORKER_LEASE_SECONDS").ok().as_deref(), 900, 60, 3600)
+            as u64;
+    let instance = instance_id();
     info!(
-        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms",
+        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms, \
+         instance={instance}, lease={lease_secs} s",
         state.cfg.ged_worker_poll_ms
     );
 
     loop {
         // Tick claim/process — panic isolée par itération (plan) : log +
-        // reprise, les jobs 'running' en vol seront repris au boot.
-        let _ = isolated(AssertUnwindSafe(run_batch(&state, batch_size, concurrency))).await;
+        // reprise, les jobs 'running' en vol seront repris à l'expiration
+        // de leur bail par n'importe quelle instance.
+        let _ = isolated(AssertUnwindSafe(run_batch(
+            &state,
+            &instance,
+            lease_secs,
+            batch_size,
+            concurrency,
+        )))
+        .await;
         tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
         if last_sweep.elapsed() >= SWEEP_INTERVAL {
             // Tick sweep RGPD — même isolation (une panic ici ne doit pas
@@ -244,13 +312,27 @@ pub async fn claim_job(pool: &sqlx::PgPool) -> Option<(String, String, String, i
     .flatten()
 }
 
-/// Claim EXCLUSIF d'UN BATCH de jobs pending — même SQL canonique que
-/// [`claim_job`] (`FOR UPDATE SKIP LOCKED`, ordre `created_at`, backoff
-/// `attempts * 10 s`) en UNE requête `UPDATE … WHERE id IN (SELECT …
-/// LIMIT $1 … FOR UPDATE SKIP LOCKED) RETURNING` (pattern admin reindex,
-/// atomique au niveau statement). `limit <= 0` → vecteur vide (garde-fou
-/// config). `pub` : harness test_worker.
-pub async fn claim_jobs(pool: &sqlx::PgPool, limit: i64) -> Vec<(String, String, String, i32)> {
+/// Claim EXCLUSIF d'UN BATCH de jobs (vague 2 : LEASE instance-scopé) —
+/// même SQL canonique que [`claim_job`] (`FOR UPDATE SKIP LOCKED`, ordre
+/// `created_at`, backoff `attempts * 10 s`) en UNE requête `UPDATE … WHERE
+/// id IN (SELECT … LIMIT … FOR UPDATE SKIP LOCKED) RETURNING` (pattern
+/// admin reindex, atomique au niveau statement). Chaque job claimé reçoit
+/// `claimed_by = $instance_id` + un bail `lease_until = NOW() + lease_secs`
+/// ; le WHERE élargi re-claim aussi les jobs 'running' à bail EXPIRÉ
+/// (instance crashée/hangée) ou SANS bail (`lease_until IS NULL` — orphelins
+/// d'un déploiement 0.5.x pendant l'upgrade), un bail VALIDE protège le job
+/// en vol. Dépassement de lease = double traitement possible : l'extraction
+/// est idempotente (ré-écrit le même `text_content`), le sync re-push la
+/// même ligne Meili — risque assumé (spec vague 2 §2.2), calibré par
+/// `GED_WORKER_LEASE_SECONDS` (60..=3600), pas de heartbeat (complexité non
+/// justifiée). `limit <= 0` → vecteur vide (garde-fou config). `pub` :
+/// harness test_worker.
+pub async fn claim_jobs(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    lease_secs: u64,
+    limit: i64,
+) -> Vec<(String, String, String, i32)> {
     if limit <= 0 {
         return Vec::new();
     }
@@ -262,12 +344,16 @@ pub async fn claim_jobs(pool: &sqlx::PgPool, limit: i64) -> Vec<(String, String,
     // < batch_size).
     let mut rows =
         sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
-            "UPDATE jobs SET state='running', updated_at=NOW() WHERE id IN ( \
+            "UPDATE jobs SET state='running', updated_at=NOW(), claimed_by=$1, \
+              lease_until=NOW()+make_interval(secs=>$2) WHERE id IN ( \
               SELECT id FROM jobs WHERE state='pending' \
               AND (attempts = 0 OR updated_at < NOW() - make_interval(secs => attempts * 10)) \
-              ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED) \
+              OR (state='running' AND (lease_until IS NULL OR lease_until < NOW())) \
+              ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING id, document_id, job_type, attempts, created_at",
         )
+        .bind(instance_id)
+        .bind(lease_secs as f64)
         .bind(limit)
         .fetch_all(pool)
         .await
@@ -290,16 +376,24 @@ pub fn parse_usize_env(raw: Option<&str>, default: usize, min: usize, max: usize
 }
 
 /// UN cycle de la boucle production : claim d'UN BATCH
-/// (`GED_WORKER_BATCH_SIZE`) + traitement CONCURRENT sous sémaphore tokio
-/// (`GED_WORKER_CONCURRENCY` — tesseract/pdftoppm sont CPU-bound, container
-/// api limité à 512M). Un dépôt initial massif n'attend plus 1 job par
-/// poll : la file est avalée par tranches de `batch_size`. Retourne le
-/// nombre de jobs pris en charge (claimés) — 0 = file vide ou backoff.
-/// Une panic dans un job est déjà isolée par tokio (JoinHandle Err), la
-/// boucle ne crash jamais ; le job en vol serait repris au boot
-/// (orphan-reset, l'extraction est idempotente).
-pub async fn run_batch(state: &Arc<AppState>, batch_size: usize, concurrency: usize) -> usize {
-    let jobs = claim_jobs(&state.pool, batch_size as i64).await;
+/// (`GED_WORKER_BATCH_SIZE`) sous lease instance-scopé
+/// (`GED_WORKER_INSTANCE_ID` / `GED_WORKER_LEASE_SECONDS`) + traitement
+/// CONCURRENT sous sémaphore tokio (`GED_WORKER_CONCURRENCY` —
+/// tesseract/pdftoppm sont CPU-bound, container api limité à 512M). Un
+/// dépôt initial massif n'attend plus 1 job par poll : la file est avalée
+/// par tranches de `batch_size`. Retourne le nombre de jobs pris en charge
+/// (claimés) — 0 = file vide ou backoff. Une panic dans un job est déjà
+/// isolée par tokio (JoinHandle Err), la boucle ne crash jamais ; le job
+/// en vol serait repris par n'importe quelle instance à l'expiration de
+/// son bail (l'extraction est idempotente).
+pub async fn run_batch(
+    state: &Arc<AppState>,
+    instance_id: &str,
+    lease_secs: u64,
+    batch_size: usize,
+    concurrency: usize,
+) -> usize {
+    let jobs = claim_jobs(&state.pool, instance_id, lease_secs, batch_size as i64).await;
     if jobs.is_empty() {
         return 0;
     }
@@ -602,17 +696,84 @@ async fn fail_job(
     }
 }
 
-/// Purge RGPD (Task 6, spec v2 §6, ruling 2) : tout document
-/// `retention_until < today` — ACTIF ou soft-deleted — est purgé :
-/// 1. INSERT purge_log AVANT toute suppression (traçabilité : la ligne
-///    documents disparaît, le journal reste ; INSERT en échec → document
-///    CONSERVÉ, jamais de purge sans trace) ;
-/// 2. suppression du FICHIER ([`storage::delete_document`], idempotent) ;
-/// 3. suppression de la LIGNE (jobs liés par CASCADE).
-/// Stateless — aucune table d'état : appelé au boot puis toutes les 24 h
-/// par la boucle. Retourne le nombre de documents purgés (la purge des
-/// jobs 'done' > 7 jours, G4, est loggée à part).
+/// Purge RGPD (Task 6, spec v2 §6, ruling 2 ; vague 2 §2.3 : advisory
+/// lock) : tout document `retention_until < today` — ACTIF ou soft-deleted
+/// — est purgé : 1. INSERT purge_log AVANT toute suppression (traçabilité :
+/// la ligne documents disparaît, le journal reste ; INSERT en échec →
+/// document CONSERVÉ, jamais de purge sans trace) ; 2. suppression du
+/// FICHIER ([`storage::delete_document`], idempotent) ; 3. suppression de
+/// la LIGNE (jobs liés par CASCADE) + 4. purge des jobs 'done' > 7 jours
+/// (G4, loggée à part). Stateless — aucune table d'état : appelé au boot
+/// puis toutes les 24 h par la boucle. Retourne le nombre de documents
+/// purgés.
+///
+/// Vague 2 (N instances) : le sweep est sous advisory lock
+/// `hashtext('ged-am:sweep')` — `pg_try_advisory_lock` AVANT tout : lock
+/// non obtenu → info + skip (re-tenté au prochain cycle 24 h), lock
+/// obtenu → sweep complet puis `pg_advisory_unlock` déféré (aucun `?`
+/// entre lock et unlock : l'unlock est explicite sur le SEUL chemin de
+/// retour). Le lock est SESSION-scoped : try-lock ET unlock passent par
+/// UNE connexion dédiée du pool (deux requêtes de pool peuvent tomber sur
+/// deux sessions — l'unlock d'une session étrangère ne libère rien) ; une
+/// instance crashée libère le lock d'elle-même (connexion fermée). Unlock
+/// non confirmé → la connexion est FERMÉE, jamais rendue au pool avec un
+/// lock résiduel (les sweeps suivants skippéraient à l'infini).
 pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
+    // Une SEULE connexion dédiée pour la session du lock (voir doc).
+    let mut lock_conn = match state.pool.acquire().await {
+        Ok(conn) => conn,
+        Err(err) => {
+            error!("❌ Sweep rétention : connexion advisory lock impossible : {err}");
+            return 0;
+        }
+    };
+    let locked = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_lock(hashtext('ged-am:sweep'))",
+    )
+    .fetch_one(&mut *lock_conn)
+    .await;
+    match locked {
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                "🧹 Sweep rétention : déjà en cours sur une autre instance — skip \
+                 (re-tenté au prochain cycle)"
+            );
+            return 0; // lock non obtenu : rien à libérer
+        }
+        Err(err) => {
+            error!("❌ Sweep rétention : advisory lock impossible : {err}");
+            return 0; // pas de lock pris : rien à libérer
+        }
+    }
+
+    // Sweep complet ; l'unlock est explicite ci-dessous (aucun `?` entre
+    // lock et unlock — déferral, brief vague 2).
+    let purged = sweep_retention_locked(state, today).await;
+    let unlocked = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))",
+    )
+    .fetch_one(&mut *lock_conn)
+    .await;
+    if !matches!(unlocked, Ok(true)) {
+        // Unlock non confirmé : la session peut retenir le lock — fermeture
+        // explicite (le close libère le lock session-scoped, parité crash).
+        warn!(
+            "⚠️ Sweep rétention : advisory unlock non confirmé ({unlocked:?}) — \
+             connexion fermée pour libérer le lock"
+        );
+        let conn = lock_conn.detach();
+        if let Err(err) = conn.close().await {
+            error!("❌ Sweep rétention : fermeture connexion lock : {err}");
+        }
+    }
+    purged
+}
+
+/// Corps du sweep (post-advisory-lock) — lecture des échus, purge_log
+/// AVANT, fichier, ligne+CASCADE, retrait Meili best-effort, jobs 'done'
+/// > 7 jours. Isolé pour déférer l'unlock (voir [`sweep_retention`]).
+async fn sweep_retention_locked(state: &Arc<AppState>, today: NaiveDate) -> usize {
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<NaiveDate>)>(
         "SELECT id, stored_path, titre, filename, sha256, retention_until \
          FROM documents WHERE retention_until < $1",
@@ -738,5 +899,49 @@ mod tests {
 
         assert!(panicked.is_none(), "panic absorbée : None, jamais propagée");
         assert_eq!(healthy, Some(42), "tick sain transmis intact");
+    }
+
+    /// Binding « fallback uuid4 » : sans env ni hostname, le repli est un
+    /// uuid v4 — parsable ET unique (deux appels consécutifs diffèrent),
+    /// jamais l'id statique partagé `ged-worker` (review round 1, Important
+    /// #1 : deux workers sur le repli auraient eu le même `claimed_by`).
+    #[test]
+    fn instance_id_fallback_is_fresh_uuid() {
+        let first = instance_id_from(None, None, None);
+        let second = instance_id_from(None, None, None);
+
+        let parsed =
+            uuid::Uuid::parse_str(&first).expect("repli parseable comme uuid");
+        assert_ne!(
+            parsed.get_version_num(),
+            0,
+            "variante renseignée (v4 attendu)"
+        );
+        assert_ne!(first, second, "deux replis consécutifs sont uniques");
+        assert_ne!(first, "ged-worker", "jamais l'ancien id statique partagé");
+    }
+
+    /// Les valeurs vides/whitespace ne masquent pas le repli : un
+    /// GED_WORKER_INSTANCE_ID="" retombe sur HOSTNAME, un HOSTNAME="   "
+    /// retombe sur /etc/hostname, tous vides → uuid.
+    #[test]
+    fn instance_id_empty_values_skipped() {
+        let from_hostname =
+            instance_id_from(Some(String::new()), Some("  wkr-a  ".into()), None);
+        assert_eq!(from_hostname, "wkr-a", "env vide ignorée, hostname trimé");
+
+        let uuid = instance_id_from(Some(String::new()), Some("   ".into()), None);
+        uuid::Uuid::parse_str(&uuid).expect("tout vide → uuid");
+    }
+
+    /// Ordre de priorité : l'env dédié gagne sur HOSTNAME et /etc/hostname.
+    #[test]
+    fn instance_id_env_wins() {
+        let id = instance_id_from(
+            Some("wkr-explicit".into()),
+            Some("wkr-host".into()),
+            Some("wkr-file\n".into()),
+        );
+        assert_eq!(id, "wkr-explicit", "GED_WORKER_INSTANCE_ID prioritaire");
     }
 }

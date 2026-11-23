@@ -507,7 +507,7 @@ Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 | **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères** (G14 : comptés en CARACTÈRES, pas en bytes — un multibyte ne raccourcit pas la borne), sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
 | **Versioning** | Champ `parent_document_id` (upload avenant) : chaîne insert-only. Garde anti-cycle défensive plafonnée à 100 maillons → 422 « Cycle de versions détecté », jamais de boucle infinie. |
 | **Dédoublonnage** | SHA-256 par fichier : tout le batch est refusé **409** si un hash existe déjà en base (hors soft-deleted). |
-| **Pagination** | Listes : `{"items":[…],"total":N,"page":P,"page_size":S}`, `page_size` défaut 20, cap 100 silencieux. |
+| **Pagination** | Liste `GET /api/documents` : **keyset pur** `{"items":[…],"next_cursor":"…"\|"null","has_more":bool}` — plus de OFFSET ni de COUNT (`total` disparaît), temps de page constant (index partiel `(created_at DESC, id DESC)`). Recherche `/search` et journal admin `purge-log` : pagination `page`/`page_size` conservée. |
 | **Recherche** | Meilisearch (réseau interne) ; en cas de panne/timeout → **repli SQL dégradé** `degraded: true`, jamais 500. |
 
 ### Shape `DocumentItem`
@@ -625,6 +625,7 @@ GET /api/documents
 
 | Paramètre | Type | Défaut | Description |
 |-----------|------|--------|-------------|
+| `cursor` | string | — | Curseur opaque de fenêtrage : absent = première page ; `cursor` vide = première page (traité comme absent) ; sinon la valeur `next_cursor` de la page précédente. Illisible (non vide) → 422 « Curseur invalide » |
 | `ext_id` | string | — | Documents d'une identité externe (id amont exact) |
 | `type_id` | string | — | Documents d'un type |
 | `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |
@@ -632,19 +633,33 @@ GET /api/documents
 | `meta` | string | — | JSON de containment : `meta={"numero":"C-2026-042"}` → `metadata @> JSON` (JSON invalide → 422 « Meta invalide ») |
 | `domain` | string | — | Domaine métier du type : `rh` \| `medicosocial` \| `both` (422 sinon) — **intersecté à l'habilitation** : un user rh demandant `domain=medicosocial` obtient une liste vide |
 | `ext_kind` | string | — | Kind de l'identité externe : `client` \| `salarie` (422 sinon) — les documents généraux (sans identité) sortent du filtre |
-| `page` | int | 1 | Numéro de page |
-| `page_size` | int | 20 | Par page (cap 100 silencieux) |
+| `page_size` | int | 20 | Par page (défaut 20, cap 100 silencieux) |
 
-**Réponse** `200 OK`
+> **Breaking (0.6.0)** : le paramètre `page` et les champs `total`/`page` de la
+> réponse **disparaissent** (le COUNT est abandonné avec la pagination OFFSET).
+> Un ancien client envoyant `page=3` reçoit une première page keyset normale
+> (param ignoré, pas de 422 — breaking doux). Navigation : **Suivant** =
+> `?cursor=<next_cursor>` (repeat jusqu'à `has_more=false`) ; **Précédent** =
+> réinterroger avec le cursor de la page d'avant (le front garde son stack de
+> cursors). Les filtres ci-dessus restent combinables au cursor — un
+> changement de filtre repart de la première page (cursor abandonné).
+
+**Réponse** `200 OK` — fenêtrage keyset (tuple strict `(created_at, id)`, tiebreaker
+`id DESC` : ni trou ni recouvrement entre pages, insensible aux insertions
+concurrentes — la fenêtre avance sur le curseur, pas sur un rang) :
 
 ```json
 {
   "items": [ { "…": "DocumentItem" } ],
-  "total": 42,
-  "page": 1,
-  "page_size": 20
+  "next_cursor": "0190f6c4a1b2c3d40d7c2e3a-9b1c-4e2f-8a3b-5c6d7e8f9a0b",
+  "has_more": true
 }
 ```
+
+> `next_cursor` est `null` en fin de liste (`has_more=false`). Format interne
+> du curseur : 16 caractères hex des **microsecondes epoch** de `created_at`
+> du dernier item rendu + son `id` (52 caractères, opaque — le front le
+> transmet tel quel).
 
 ### Rechercher (plein-texte + facettes)
 
@@ -1106,6 +1121,12 @@ curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:46903/api/documents?ext_kind=client&ext_id=philia-client-042"
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:46903/api/documents/search?ext_kind=client"
+
+# Liste keyset : page 1 puis page suivante via le cursor (has_more=false = fin)
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents?page_size=20"
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents?page_size=20&cursor=$NEXT_CURSOR"
 
 # Lookup d'identités externes (manager) — alimente le cache
 curl -H "Authorization: Bearer $MANAGER_TOKEN" \

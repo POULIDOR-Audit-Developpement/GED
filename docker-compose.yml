@@ -149,7 +149,9 @@ services:
       # le batch-claimer avale la file par tranches de BATCH_SIZE avec
       # CONCURRENCY traitements parallèles (tesseract CPU-bound — container
       # limité à 512M) ; POLL_MS court réduit la latence d'indexation.
-      - GED_WORKER_ENABLED=${GED_WORKER_ENABLED:-1}
+      # Vague 2 : ingestion DÉPORTÉE sur le service `worker` dédié (2G,
+      # scalable) — l'api ne worker plus, l'ingestion ne vit plus ici.
+      - GED_WORKER_ENABLED=0
       - GED_WORKER_POLL_MS=${GED_WORKER_POLL_MS:-2000}
       - GED_WORKER_BATCH_SIZE=${GED_WORKER_BATCH_SIZE:-8}
       - GED_WORKER_CONCURRENCY=${GED_WORKER_CONCURRENCY:-2}
@@ -198,6 +200,106 @@ services:
       timeout: 10s
       retries: 3
     # === Durcissement (audit sécurité #21) — binaire non-root, port 8000 ===
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  # === WORKER DÉDIÉ (vague 2 — ingestion OCR/extraction + purge RGPD) ===
+  # Miroir du service `api` (même image, mêmes variables, même volume
+  # uploads) SANS ports ni healthcheck : le binaire tourne en mode
+  # GED_WORKER_ONLY=1 (aucun serveur HTTP — attente SIGTERM/SIGINT) et
+  # n'expose rien. Scalable : `docker compose up -d --scale worker=N` —
+  # le claim par lease instance-scopé (SKIP LOCKED) garantit qu'aucun job
+  # n'est traité deux fois en parallèle ; dépasser le lease (OCR très
+  # long) peut provoquer un re-traitement, mais l'ingestion est idempotente
+  # (extraction réécrit le même texte, sync re-push la même ligne Meili).
+  worker:
+    build:
+      context: ./backend
+      dockerfile: ../Dockerfile.backend
+      args:
+        - APP_VERSION=${APP_VERSION:-0.0.0}
+    # PAS de container_name : compose refuse de scaler un service à nom
+    # fixe — les réplicas gardent les noms générés (<projet>-worker-N).
+    environment:
+      - APP_SLUG=${APP_SLUG}
+      - APP_NAME=${APP_NAME}
+      - APP_DESCRIPTION=${APP_DESCRIPTION}
+      - APP_HOST=${APP_HOST:-}
+      - API_PORT=${API_PORT}
+      - FRONTEND_PORT=${FRONTEND_PORT}
+      - HTTPS_ENABLED=${HTTPS_ENABLED:-false}
+      - FRONTEND_HTTPS_PORT=${FRONTEND_HTTPS_PORT:-}
+      - HUB_HOST=${HUB_HOST}
+      - HUB_INTERNAL_HOST=${HUB_INTERNAL_HOST:-}
+      - HUB_API_PORT=${HUB_API_PORT:-8000}
+      - HUB_FRONTEND_PORT=${HUB_FRONTEND_PORT:-80}
+      - HUB_INSTANCE_ID=${HUB_INSTANCE_ID:-}
+      - POSTGRES_HOST=${APP_SLUG:-ged-am}-postgres
+      - POSTGRES_PORT=${POSTGRES_PORT:-5432}
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+      - DEBUG=${DEBUG:-false}
+      - IS_SHARED=${IS_SHARED:-false}
+      - APP_SOCLE_TARGET=${APP_SOCLE_TARGET:-}
+      - UPLOADS_DIR=/app/uploads
+      - SSL_DIR=/app/ssl
+      - MEILI_URL=http://meilisearch:7700
+      - MEILI_MASTER_KEY=${MEILI_MASTER_KEY:?MEILI_MASTER_KEY requis (openssl rand -hex 32)}
+      - MEILI_INDEX=${MEILI_INDEX:-documents}
+      - MEILI_TIMEOUT_MS=${MEILI_TIMEOUT_MS:-2000}
+      - GED_MAX_FILE_SIZE_BYTES=${GED_MAX_FILE_SIZE_BYTES:-52428800}
+      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-10}
+      # Worker DÉDIÉ : GED_WORKER_ONLY=1 coupe le serveur HTTP, l'OCR
+      # tesseract (CPU/RAM-bound) vit ICI — container limité à 2G.
+      - GED_WORKER_ONLY=1
+      - GED_WORKER_ENABLED=1
+      - GED_WORKER_POLL_MS=${GED_WORKER_POLL_MS:-2000}
+      - GED_WORKER_BATCH_SIZE=${GED_WORKER_BATCH_SIZE:-8}
+      - GED_WORKER_CONCURRENCY=${GED_WORKER_CONCURRENCY:-2}
+      # Lease de jobs (vague 2) : identité par réplica (défaut HOSTNAME,
+      # repli uuid4) et durée du lease bornée 60..=3600 (défaut 900).
+      - GED_WORKER_INSTANCE_ID=${GED_WORKER_INSTANCE_ID:-}
+      - GED_WORKER_LEASE_SECONDS=${GED_WORKER_LEASE_SECONDS:-900}
+      - GED_OCR_LANG=${GED_OCR_LANG:-fra}
+      - GED_OCR_DPI=${GED_OCR_DPI:-300}
+      - GED_TEXT_MAX_BYTES=${GED_TEXT_MAX_BYTES:-2000000}
+      - GED_METADATA_MAX_BYTES=${GED_METADATA_MAX_BYTES:-8192}
+      - GED_RETENTION_WARNING_DAYS=${GED_RETENTION_WARNING_DAYS:-30}
+    volumes:
+      # Même bind mount que l'api — sain en multi-réplicas : seul le worker
+      # qui a CLAIMÉ un job (lease) lit/traite le fichier, et les chemins
+      # sont des UUID (aucune collision inter-réplicas).
+      - ${GED_STORAGE_DIR:?GED_STORAGE_DIR requis (ex. /mnt/data2/ged/uploads)}:/app/uploads
+      - ./ssl:/app/ssl
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # `service_started` = ordre de démarrage SEUL (PAS de condition:
+      # service_healthy), miroir de l'api : Meili est OPTIONNEL au boot —
+      # le worker boote gracieusement sans Meili ; un rebuild admin
+      # resynchronisera.
+      meilisearch:
+        condition: service_started
+    networks:
+      - app-network
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          # RAM OCR : tesseract + pdftoppm vivent dans CE service (l'api
+          # reste à 512M, sans worker embarqué).
+          memory: 2G
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # === Durcissement (audit sécurité #21, miroir de l'api) ===
     security_opt:
       - no-new-privileges:true
     cap_drop:
