@@ -129,21 +129,19 @@ async fn insert_type(ctx: &Ctx, code: &str, domain: &str) -> String {
 async fn upload_one(
     ctx: &Ctx,
     token: &str,
-    person_id: Option<&str>,
     type_id: &str,
     filename: &str,
     bytes: &[u8],
 ) -> (axum::http::StatusCode, Value) {
-    let mut parts: Vec<common::MpPart> = vec![file_part(
-        "files",
-        filename,
-        "application/pdf",
-        bytes.to_vec(),
-    )];
-    if let Some(pid) = person_id {
-        parts.push(text_part("person_id", pid));
-    }
-    parts.push(text_part("type_id", type_id));
+    let parts: Vec<common::MpPart> = vec![
+        file_part(
+            "files",
+            filename,
+            "application/pdf",
+            bytes.to_vec(),
+        ),
+        text_part("type_id", type_id),
+    ];
     serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(token), &parts),
@@ -313,11 +311,11 @@ async fn user_without_domains_sees_nothing() {
     // Deux documents existent, créés par l'admin (bypass) : un medicosocial
     // ET un type « both » (contrat) — le fail-closed strict doit masquer les
     // DEUX sémantiques (review B : Some([]) = ne voit RIEN, même « both »).
-    let (status, body) = upload_one(&ctx, &ctx.admin, None, &med_id, "med.pdf", b"m").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
     let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     let (status, body) =
-        upload_one(&ctx, &ctx.admin, None, SEED_CONTRAT, "contrat.pdf", b"c").await;
+        upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
     let contrat_doc_id =
         body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
@@ -386,7 +384,7 @@ async fn user_without_domains_sees_nothing() {
     // droit de dépôt).
     let nobody_manager = ctx.token_for("u-x-mgr", "manager");
     let (status, body) =
-        upload_one(&ctx, &nobody_manager, None, SEED_CONTRAT, "refuse-both.pdf", b"r").await;
+        upload_one(&ctx, &nobody_manager, SEED_CONTRAT, "refuse-both.pdf", b"r").await;
     assert_eq!(status, 403, "upload both sans habilitation : {body}");
     assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
     // Toujours rien écrit côté base (les 403 n'écrivent pas).
@@ -399,7 +397,7 @@ async fn user_without_domains_sees_nothing() {
 
     // Upload avec un token SANS rôle suffisant (user) → 403 rôle (gate
     // hub-client byte-exact, indépendante du cloisonnement).
-    let (status, body) = upload_one(&ctx, &nobody, None, &med_id, "refuse.pdf", b"r").await;
+    let (status, body) = upload_one(&ctx, &nobody, &med_id, "refuse.pdf", b"r").await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(
         body,
@@ -441,7 +439,7 @@ async fn rh_cannot_see_medicosocial() {
     .await;
     assert_eq!(status, 201, "{body}");
     let contrat_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (status, body) = upload_one(&ctx, &ctx.admin, None, &med_id, "med.pdf", b"m").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
     let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
@@ -532,7 +530,7 @@ async fn upload_type_outside_domain_403() {
     // Manager habilité rh uniquement : upload vers le type medicosocial →
     // 403 « Domaine non habilité » (après check_coherence, RIEN écrit).
     let rh_manager = ctx.token_for("u-rh", "manager");
-    let (status, body) = upload_one(&ctx, &rh_manager, None, &med_id, "refuse.pdf", b"r").await;
+    let (status, body) = upload_one(&ctx, &rh_manager, &med_id, "refuse.pdf", b"r").await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
 
@@ -546,11 +544,11 @@ async fn upload_type_outside_domain_403() {
 
     // Le MÊME manager vers un type rh → 201 (habilitation suffisante).
     let rh_id = insert_type(&ctx, "prise-service", "rh").await;
-    let (status, body) = upload_one(&ctx, &rh_manager, None, &rh_id, "ok-rh.pdf", b"o").await;
+    let (status, body) = upload_one(&ctx, &rh_manager, &rh_id, "ok-rh.pdf", b"o").await;
     assert_eq!(status, 201, "{body}");
 
     // Type « both » : déposable par tout habilité (u-rh compris).
-    let (status, body) = upload_one(&ctx, &rh_manager, None, SEED_CONTRAT, "ok-both.pdf", b"b").await;
+    let (status, body) = upload_one(&ctx, &rh_manager, SEED_CONTRAT, "ok-both.pdf", b"b").await;
     assert_eq!(status, 201, "{body}");
 
     ctx.teardown().await;
@@ -621,7 +619,7 @@ async fn admin_and_service_bypass() {
     assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
 
     // Upload service vers le type medicosocial → 201 (bypass au dépôt).
-    let (status, body) = upload_one(&ctx, &ctx.service, None, &med_id, "svc.pdf", b"s").await;
+    let (status, body) = upload_one(&ctx, &ctx.service, &med_id, "svc.pdf", b"s").await;
     assert_eq!(status, 201, "{body}");
 
     ctx.teardown().await;
@@ -659,15 +657,15 @@ async fn list_filters_domain_and_ext_kind() {
     // Seed : contrat (both) sur identité client, rh sur identité salarié,
     // médico sur identité client — tous déposés par l'ADMIN (bypass
     // cloisonnement au dépôt, le test cible la LECTURE).
-    let (status, body) = upload_one(&ctx, &ctx.admin, None, SEED_CONTRAT, "both.pdf", b"a").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "both.pdf", b"a").await;
     assert_eq!(status, 201, "{body}");
     let both_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &both_id, "client", "101").await;
-    let (status, body) = upload_one(&ctx, &ctx.admin, None, &rh_id, "rh.pdf", b"b").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, &rh_id, "rh.pdf", b"b").await;
     assert_eq!(status, 201, "{body}");
     let rh_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &rh_doc_id, "salarie", "202").await;
-    let (status, body) = upload_one(&ctx, &ctx.admin, None, &med_id, "med.pdf", b"c").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
     let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &med_doc_id, "client", "103").await;

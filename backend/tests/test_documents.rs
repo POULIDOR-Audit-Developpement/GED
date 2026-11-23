@@ -235,25 +235,9 @@ async fn seed_cache(ctx: &Ctx) {
     .expect("seed person_cache");
 }
 
-/// Crée une fiche via l'API (manager) et retourne son id — fixture LEGACY
-/// (branchement GET /api/persons/{id}, supprimé Task 7).
-async fn create_person(ctx: &Ctx, kind: &str, nom: &str, prenom: &str) -> String {
-    let (_, body) = serve(
-        ctx.router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&ctx.manager),
-            Some(json!({"kind": kind, "nom": nom, "prenom": prenom})),
-        ),
-    )
-    .await;
-    body["id"].as_str().unwrap().to_string()
-}
-
 /// Upload un fichier unique (contrat par défaut) et retourne (status, body).
 /// `ext` = (kind, id) de l'identité externe (Task 6) — fournis ENSEMBLE ou
-/// absents ENSEMBLE ; plus aucun champ `person_id` côté client.
+/// absents ENSEMBLE ; plus aucun champ de fiche interne côté client.
 async fn upload_one(
     ctx: &Ctx,
     ext: Option<(&str, &str)>,
@@ -1669,96 +1653,6 @@ async fn upload_validation_errors() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["detail"][0]["loc"], json!(["body", "type_id"]), "{body}");
     assert_eq!(body["detail"][0]["type"], "missing", "{body}");
-}
-
-// ---------------------------------------------------------------------------
-// Détail fiche — documents actifs triés date_fin ASC NULLS LAST puis
-// created_at DESC (branchement Task 7 du GET /api/persons/{id})
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn person_detail_lists_documents_sorted() {
-    let Some(ctx) = mount(&[]).await else { return };
-    let person_id = create_person(&ctx, "client", "Detail", "Docs").await;
-
-    // 3 dépôts GÉNÉRAUX (l'upload n'attache plus person_id depuis Task 6) ;
-    // le lien fiche est posé en SQL direct (branchement legacy jusqu'à
-    // Task 7 — suppression du CRUD fiches).
-    let parts = [
-        file_part("files", "contrat-2030.pdf", "application/pdf", b"1".to_vec()),
-        text_part("type_id", SEED_CONTRAT),
-        text_part("date_fin", "2030-06-30"),
-    ];
-    let (_, body) = serve(
-        ctx.router.clone(),
-        multipart_request("/api/documents", Some(&ctx.manager), &parts),
-    )
-    .await;
-    let doc1 = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-
-    let parts = [
-        file_part("files", "avenant-sans-date.pdf", "application/pdf", b"2".to_vec()),
-        text_part("type_id", SEED_CONTRAT),
-    ];
-    let (_, body) = serve(
-        ctx.router.clone(),
-        multipart_request("/api/documents", Some(&ctx.manager), &parts),
-    )
-    .await;
-    let doc2 = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-
-    let parts = [
-        file_part("files", "deleted.pdf", "application/pdf", b"3".to_vec()),
-        text_part("type_id", SEED_CONTRAT),
-    ];
-    let (_, body) = serve(
-        ctx.router.clone(),
-        multipart_request("/api/documents", Some(&ctx.manager), &parts),
-    )
-    .await;
-    let doc3 = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    for doc in [&doc1, &doc2, &doc3] {
-        sqlx::query("UPDATE documents SET person_id = $2 WHERE id = $1")
-            .bind(doc)
-            .bind(&person_id)
-            .execute(&ctx.state.pool)
-            .await
-            .expect("lien fiche legacy");
-    }
-    let (status, _) = serve(
-        ctx.router.clone(),
-        request(
-            "DELETE",
-            &format!("/api/documents/{doc3}"),
-            Some(&ctx.manager),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, 200);
-
-    // Détail fiche : docs actifs (deleted absent), tri date_fin ASC
-    // NULLS LAST (doc1 avant doc2) puis created_at DESC.
-    let (status, detail) = serve(
-        ctx.router,
-        request(
-            "GET",
-            &format!("/api/persons/{person_id}"),
-            Some(&ctx.user),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let docs = detail["documents"].as_array().expect("documents : {detail}");
-    assert_eq!(docs.len(), 2, "soft-deleted masqué : {detail}");
-    for doc in docs {
-        assert_document_item_shape(doc);
-    }
-    assert_eq!(docs[0]["id"], doc1, "date_fin 2030 ASC d'abord : {detail}");
-    assert_eq!(docs[0]["date_fin"], "2030-06-30");
-    assert_eq!(docs[1]["id"], doc2, "sans date_fin → NULLS LAST : {detail}");
-    assert!(docs[1]["date_fin"].is_null());
 }
 
 // ---------------------------------------------------------------------------

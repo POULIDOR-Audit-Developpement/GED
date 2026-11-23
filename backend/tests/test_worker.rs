@@ -396,17 +396,17 @@ async fn sweep_purges_expired() {
     );
 
     // purge_log : traçabilité RGPD avec les colonnes exactes (la ligne
-    // documents a disparu, le journal reste).
-    let (log_document_id, log_titre, log_filename, log_person, log_sha, log_retention, log_details): (
+    // documents a disparu, le journal reste). Task 7 : la colonne legacy
+    // des fiches internes n'est plus journalisée.
+    let (log_document_id, log_titre, log_filename, log_sha, log_retention, log_details): (
         Option<String>,
         String,
         String,
-        Option<String>,
         Option<String>,
         Option<chrono::NaiveDate>,
         Value,
     ) = sqlx::query_as(
-        "SELECT document_id, titre, filename, person_id, sha256, retention_until, details \
+        "SELECT document_id, titre, filename, sha256, retention_until, details \
          FROM purge_log",
     )
     .fetch_one(&ctx.state.pool)
@@ -415,7 +415,6 @@ async fn sweep_purges_expired() {
     assert_eq!(log_document_id.as_deref(), Some(doc.as_str()), "document_id");
     assert_eq!(log_titre, "Document test", "titre");
     assert_eq!(log_filename, "test.pdf", "filename");
-    assert_eq!(log_person, None, "person_id (document général)");
     assert_eq!(log_sha.as_deref(), Some("0".repeat(64).as_str()), "sha256");
     assert_eq!(
         log_retention.map(|d| d.to_string()),

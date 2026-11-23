@@ -466,25 +466,15 @@ async fn delete_type_with_documents_409() {
     let router = app_router(state.clone());
     let admin = common::token_for(&key, "root", "admin");
 
-    // Fiche + document lié inséré DIRECTEMENT en base (simule Task 7).
+    // Document lié inséré DIRECTEMENT en base (document général — sans
+    // fiche : la suppression du CRUD persons, Task 7, retire ce détour).
     let pool_doc = fresh_pool(&db.url).await;
-    let (_, person) = serve(
-        router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&admin),
-            Some(json!({"kind": "client", "nom": "Docu", "prenom": "Test"})),
-        ),
-    )
-    .await;
     sqlx::query(
-        "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
          size_bytes, sha256, uploaded_by) \
-         VALUES ($1, $2, $3, 'Contrat', 'c.pdf', 'client/x/contrat/d1_c.pdf', 10, $4, 'root')",
+         VALUES ($1, $2, 'Contrat', 'c.pdf', 'general/none/contrat/d1_c.pdf', 10, $3, 'root')",
     )
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(person["id"].as_str().unwrap())
     .bind(SEED_TYPE_CONTRAT)
     .bind(&"a".repeat(64))
     .execute(&pool_doc)

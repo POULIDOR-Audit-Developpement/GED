@@ -508,8 +508,8 @@ async fn fail_job(
 /// par la boucle. Retourne le nombre de documents purgés (la purge des
 /// jobs 'done' > 7 jours, G4, est loggée à part).
 pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<String>, Option<NaiveDate>)>(
-        "SELECT id, stored_path, titre, filename, person_id, sha256, retention_until \
+    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<NaiveDate>)>(
+        "SELECT id, stored_path, titre, filename, sha256, retention_until \
          FROM documents WHERE retention_until < $1",
     )
     .bind(today)
@@ -527,17 +527,18 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
     // Client construit UNE fois par passage (Task 7 : retrait de l'index
     // best-effort, l'échec est loggé, JAMAIS bloquant — ruling 2).
     let meili = MeiliClient::from_cfg(&state.cfg);
-    for (id, stored_path, titre, filename, person_id, sha256, retention_until) in rows {
-        // 1. purge_log AVANT (colonne document_id encore valide).
+    for (id, stored_path, titre, filename, sha256, retention_until) in rows {
+        // 1. purge_log AVANT (colonne document_id encore valide). Task 7 :
+        //    la colonne legacy des fiches internes n'est plus journalisée
+        //    (la purge purge des documents, pas des personnes).
         let logged = sqlx::query(
-            "INSERT INTO purge_log (id, document_id, titre, filename, person_id, sha256, \
-             retention_until, details) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+            "INSERT INTO purge_log (id, document_id, titre, filename, sha256, \
+             retention_until, details) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(&id)
         .bind(&titre)
         .bind(&filename)
-        .bind(&person_id)
         .bind(&sha256)
         .bind(retention_until)
         .bind(json!({ "reason": "retention_expired" }))

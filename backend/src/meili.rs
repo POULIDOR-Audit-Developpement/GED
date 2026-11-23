@@ -35,9 +35,9 @@ use hub_client::config::Config;
 /// document poussé par [`crate::routes::documents::meili_doc_json`],
 /// sinon Meili accepte la requête mais ne matche JAMAIS rien (recherche
 /// vide pour tout utilisateur habilité, sans aucune erreur — review finale
-/// C1). Task 5 (identités externes) : les attributs de fiche
-/// `person_id`/`kind` sont remplacés par `ext_id`/`ext_kind` — le PARAM
-/// API suit le même nom (miroir `documents.ext_*`).
+/// C1). Task 5 (identités externes) : les attributs de fiche (kind interne)
+/// sont remplacés par `ext_id`/`ext_kind` — le PARAM API suit le même nom
+/// (miroir `documents.ext_*`).
 pub const FILTERABLE_ATTRIBUTES: &[&str] = &[
     "type_code",
     "domain",

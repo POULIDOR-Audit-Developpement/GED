@@ -866,7 +866,6 @@ async fn purge_log_endpoint_paginates() {
 fn pushed_doc_exposes_all_filterable_attributes() {
     let row = DocumentRow {
         id: "d1".to_string(),
-        person_id: None,
         type_id: "t1".to_string(),
         titre: "Titre".to_string(),
         filename: "fichier.pdf".to_string(),

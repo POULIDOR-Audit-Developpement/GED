@@ -83,9 +83,9 @@ async fn insert_document(
     let id = uuid::Uuid::new_v4().to_string();
     let stored_path = format!("test/{id}/contrat.pdf");
     sqlx::query(
-        "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
          mime_type, size_bytes, sha256, date_fin, uploaded_by) \
-         VALUES ($1, NULL, $2, $3, $3, $4, 'application/pdf', 100, $5, $6, 'tester')",
+         VALUES ($1, $2, $3, $3, $4, 'application/pdf', 100, $5, $6, 'tester')",
     )
     .bind(&id)
     .bind(SEED_CONTRAT)

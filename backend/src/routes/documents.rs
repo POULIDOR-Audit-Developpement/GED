@@ -115,26 +115,6 @@ pub async fn recompute_for_document(
     .map(|_| ())
 }
 
-/// Recalcule les documents SANS dates d'une fiche à sa CLÔTURE (soft
-/// delete `actif=false`) : base = date de clôture (`NOW()::date`) — SQL
-/// canonique du plan (Task 5), `document_date` portée par `date_debut`.
-pub async fn recompute_for_person_closure(
-    pool: &sqlx::PgPool,
-    person_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE documents SET retention_until = \
-         (NOW()::date + make_interval(years => t.retention_years))::date \
-         FROM document_types t \
-         WHERE documents.type_id = t.id AND documents.person_id = $1 \
-         AND documents.date_fin IS NULL AND documents.date_debut IS NULL",
-    )
-    .bind(person_id)
-    .execute(pool)
-    .await
-    .map(|_| ())
-}
-
 /// Recalcule TOUS les documents d'un type (hook PUT type : `retention_years`
 /// changé) — la formule canonique s'applique à chaque ligne du type.
 pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<(), sqlx::Error> {
@@ -194,9 +174,6 @@ pub fn documents_router(state: Arc<AppState>) -> Router {
 #[derive(Debug, sqlx::FromRow)]
 pub struct DocumentRow {
     pub id: String,
-    /// Fiche interne legacy (avant identités externes — Task 7 nettoie ;
-    /// l'upload n'écrit plus cette colonne depuis Task 6).
-    pub person_id: Option<String>,
     pub type_id: String,
     pub titre: String,
     pub filename: String,
@@ -217,7 +194,7 @@ pub struct DocumentRow {
     pub metadata: Option<Value>,
     /// Identité externe Philia (Task 1) : source toujours "philia", kind
     /// client|salarie, id amont, snapshot nom/prénom — tout NULL = document
-    /// général (ou, legacy, fiche interne person_id).
+    /// général.
     pub ext_source: Option<String>,
     pub ext_kind: Option<String>,
     pub ext_id: Option<String>,
@@ -230,13 +207,13 @@ pub struct DocumentRow {
     pub type_domain: String,
 }
 
-/// Projection utilisée par toutes les lectures (listes, fiche, PUT, PATCH,
+/// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
 /// deadlines Task 8) — JOIN document_types SANS join persons (Task 5 : les
-/// documents portent leur identité en colonnes ext_*). `pub` : partagée
-/// avec `routes::deadlines` et `routes::ft_shares` (une seule définition,
-/// shape DocumentRow unique). `person_id` reste projeté (colonne legacy
-/// jusqu'à la migration 004, consommée par documents_for_person/PUT).
-pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
+/// documents portent leur identité en colonnes ext_* ; la colonne legacy
+/// des fiches internes n'est plus projetée, Task 7). `pub` : partagée avec
+/// `routes::deadlines` et `routes::ft_shares` (une seule définition,
+/// shape DocumentRow unique).
+pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, \
@@ -313,7 +290,7 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "titre": row.titre,
         "filename": row.filename,
         // Task 5 : l'identité externe est indexée sous ext_id/ext_kind
-        // (les anciens attributs person_id/kind n'existent plus).
+        // (les anciens attributs de fiche interne n'existent plus).
         "ext_id": row.ext_id,
         "person_name": person_name,
         "ext_kind": row.ext_kind,
@@ -407,36 +384,6 @@ fn db_error(context: &str, err: sqlx::Error) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("Opération impossible : {err}"),
     )
-}
-
-/// Documents ACTIFS d'une fiche (branchement GET /api/persons/{id}) — tri
-/// date_fin ASC NULLS LAST puis created_at DESC (contrat du plan Task 7).
-/// Cloisonnement v2 (Task 3) : `domains` = habilitations du porteur du
-/// token (`allowed_domains`) — `Some([])` → aucune ligne (fail-closed,
-/// sans requête), sinon clause domaine (types `both` toujours visibles).
-pub async fn documents_for_person(
-    pool: &sqlx::PgPool,
-    person_id: &str,
-    domains: Option<&Vec<String>>,
-) -> Result<Vec<DocumentRow>, sqlx::Error> {
-    if let Some(list) = domains {
-        if list.is_empty() {
-            return Ok(Vec::new());
-        }
-    }
-    // $2 = habilitations (la requête JOIN déjà `t` via SELECT_DOCUMENT).
-    let mut sql = format!(
-        "{SELECT_DOCUMENT} WHERE d.person_id = $1 AND d.deleted_at IS NULL"
-    );
-    if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
-    }
-    sql.push_str(" ORDER BY d.date_fin ASC NULLS LAST, d.created_at DESC, d.id DESC");
-    let mut query = sqlx::query_as::<_, DocumentRow>(&sql).bind(person_id);
-    if let Some(list) = domains {
-        query = query.bind(list);
-    }
-    query.fetch_all(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,9 +995,9 @@ async fn upload_documents(
         let sha256 = file.sha256;
         let size_bytes = file.size_bytes as i64;
         // Rattachement (Task 6) : ext_source/ext_kind/ext_id/ext_nom/
-        // ext_prenom à la place de person_id (l'upload n'écrit JAMAIS la
-        // colonne legacy ; snapshot nom/prénom résolu serveur, tout NULL
-        // pour un document général).
+        // ext_prenom (l'upload n'écrit JAMAIS la colonne legacy des fiches
+        // internes ; snapshot nom/prénom résolu serveur, tout NULL pour un
+        // document général).
         let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = match &identity {
             Some(identity) => (
                 Some(ResolvedIdentity::EXT_SOURCE),
@@ -1486,8 +1433,11 @@ fn document_not_found() -> Response {
 
 /// Champs optionnels PUT : absent = inchangé, null = remis à NULL,
 /// valeur = remplacement (shape `{titre?, date_debut?, date_fin?, notes?,
-/// person_id?, type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
+/// type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
 /// `retention_until?` (DATE future libre, manager), `metadata?` (revalidé)).
+/// Task 7 : le champ legacy de fiche interne n'est plus accepté — le
+/// rattachement identité d'un document se GÈRE par upload/versioning
+/// (ext_*), pas par PUT.
 #[derive(Debug, Default, Deserialize)]
 struct DocumentUpdate {
     #[serde(default, deserialize_with = "dual_option")]
@@ -1498,8 +1448,6 @@ struct DocumentUpdate {
     date_fin: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     notes: Option<Option<String>>,
-    #[serde(default, deserialize_with = "dual_option")]
-    person_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     type_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
@@ -1650,15 +1598,16 @@ async fn update_document(
         }
     }
 
-    // ---- PAIRE EFFECTIVE (person, type) : fournie sinon existante, puis
+    // ---- PAIRE EFFECTIVE (type) : fournie sinon existante, puis
     //         re-validation complète cohérence (contrat du plan Task 7).
+    //         Task 7 : le kind de la cohérence vient UNIQUEMENT de
+    //         l'identité externe PORTÉE PAR LE DOCUMENT (`ext_kind`) — un
+    //         doc rattaché à une identité client garde la sémantique
+    //         « fiches client » au changement de type (général sans
+    //         identité → None, type « both » requis).
     let new_type_id = match &input.type_id {
         Some(v) => v.clone().unwrap_or_default(),
         None => row.type_id.clone(),
-    };
-    let new_person_id = match &input.person_id {
-        Some(v) => v.clone(),
-        None => row.person_id.clone(),
     };
 
     let (type_code, applies_to, new_type_domain) =
@@ -1673,27 +1622,7 @@ async fn update_document(
             Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
             Err(err) => return db_error("Édition lecture type", err),
         };
-    let person_kind: Option<String> = match &new_person_id {
-        Some(pid) => match sqlx::query_as::<_, (String,)>(
-            "SELECT kind FROM persons WHERE id = $1",
-        )
-        .bind(pid)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((kind,))) => Some(kind),
-            Ok(None) => {
-                return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string())
-            }
-            Err(err) => return db_error("Édition lecture fiche", err),
-        },
-        None => None,
-    };
-    // Kind effectif de la cohérence (Task 6) : fiche interne (legacy Task 7)
-    // sinon identité externe PORTÉE PAR LE DOCUMENT — un doc rattaché à une
-    // identité client garde la sémantique « fiches client » au changement de
-    // type (général sans identité → None, type « both » requis).
-    let effective_kind = person_kind.or_else(|| row.ext_kind.clone());
+    let effective_kind = row.ext_kind.clone();
     if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref()) {
         return response;
     }
@@ -1722,7 +1651,7 @@ async fn update_document(
     let metadata = new_metadata.unwrap_or(row.metadata.clone());
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
-         person_id = $6, type_id = $7, status = $8, retention_until = $9, metadata = $10, \
+         type_id = $6, status = $7, retention_until = $8, metadata = $9, \
          updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -1731,7 +1660,6 @@ async fn update_document(
     .bind(date_debut)
     .bind(date_fin)
     .bind(&notes)
-    .bind(&new_person_id)
     .bind(&new_type_id)
     .bind(&status)
     .bind(retention_until)
@@ -2468,15 +2396,16 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
 }
 
 /// Ligne du journal des purges RGPD (`purge_log` — la ligne documents a
-/// disparu, le journal reste : document_id/titre/filename/person_id/sha256/
+/// disparu, le journal reste : document_id/titre/filename/sha256/
 /// retention_until/purged_at/details). `stored_path` volontairement absent.
+/// Task 7 : la colonne legacy de fiche interne n'est plus lue ni écrite (la
+/// purge journalise des DOCUMENTS, pas des fiches).
 #[derive(Debug, sqlx::FromRow)]
 struct PurgeLogRow {
     id: String,
     document_id: Option<String>,
     titre: String,
     filename: String,
-    person_id: Option<String>,
     sha256: Option<String>,
     retention_until: Option<NaiveDate>,
     purged_at: chrono::DateTime<Utc>,
@@ -2489,7 +2418,6 @@ fn purge_log_json(row: &PurgeLogRow) -> Value {
         "document_id": row.document_id,
         "titre": row.titre,
         "filename": row.filename,
-        "person_id": row.person_id,
         "sha256": row.sha256,
         "retention_until": row.retention_until.map(|d| d.to_string()),
         "purged_at": row.purged_at.to_rfc3339(),
@@ -2518,7 +2446,7 @@ async fn admin_purge_log(
     let offset = (page - 1) * page_size;
 
     let rows = sqlx::query_as::<_, PurgeLogRow>(
-        "SELECT id, document_id, titre, filename, person_id, sha256, retention_until, \
+        "SELECT id, document_id, titre, filename, sha256, retention_until, \
          purged_at, details FROM purge_log ORDER BY purged_at DESC, id DESC \
          LIMIT $1 OFFSET $2",
     )

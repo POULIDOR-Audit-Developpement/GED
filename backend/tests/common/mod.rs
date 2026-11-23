@@ -168,7 +168,7 @@ pub fn file_part(
     }
 }
 
-/// Champ texte du formulaire (person_id, type_id, dates, notes, titre…).
+/// Champ texte du formulaire (ext_id, type_id, dates, notes, titre…).
 pub fn text_part(name: &str, value: &str) -> MpPart {
     MpPart {
         name: name.to_string(),
