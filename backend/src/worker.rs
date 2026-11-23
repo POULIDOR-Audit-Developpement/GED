@@ -157,19 +157,34 @@ pub async fn boot_worker(pool: &sqlx::PgPool) -> usize {
 /// hostname du container (env HOSTNAME posée par docker, repli
 /// /etc/hostname pour un run hors container) — porté par `claimed_by` à
 /// chaque claim, jamais purgé (diagnostic), ignoré par le reste du code.
+/// Contrainte de binding : DEUX instances ne partagent JAMAIS le même id —
+/// le repli ultime est un uuid v4 frais (jamais un id statique partagé).
 fn instance_id() -> String {
-    std::env::var("GED_WORKER_INSTANCE_ID")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_else(|| "ged-worker".to_string())
+    instance_id_from(
+        std::env::var("GED_WORKER_INSTANCE_ID").ok(),
+        std::env::var("HOSTNAME").ok(),
+        std::fs::read_to_string("/etc/hostname").ok(),
+    )
+}
+
+/// Chaîne de repli pure (testable sans re-lire l'env) : env dédié →
+/// HOSTNAME → /etc/hostname → uuid v4. Les valeurs vides/whitespace sont
+/// ignorées à chaque niveau (un HOSTNAME vide ne doit pas masquer le
+/// repli), et le dernier repli est TOUJOURS unique par process.
+fn instance_id_from(
+    env_id: Option<String>,
+    hostname: Option<String>,
+    hostname_file: Option<String>,
+) -> String {
+    let clean = |value: Option<String>| {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    clean(env_id)
+        .or_else(|| clean(hostname))
+        .or_else(|| clean(hostname_file))
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
 }
 
 /// Boucle infinie du worker : boot (backfill extraction + sweep), puis
@@ -884,5 +899,49 @@ mod tests {
 
         assert!(panicked.is_none(), "panic absorbée : None, jamais propagée");
         assert_eq!(healthy, Some(42), "tick sain transmis intact");
+    }
+
+    /// Binding « fallback uuid4 » : sans env ni hostname, le repli est un
+    /// uuid v4 — parsable ET unique (deux appels consécutifs diffèrent),
+    /// jamais l'id statique partagé `ged-worker` (review round 1, Important
+    /// #1 : deux workers sur le repli auraient eu le même `claimed_by`).
+    #[test]
+    fn instance_id_fallback_is_fresh_uuid() {
+        let first = instance_id_from(None, None, None);
+        let second = instance_id_from(None, None, None);
+
+        let parsed =
+            uuid::Uuid::parse_str(&first).expect("repli parseable comme uuid");
+        assert_ne!(
+            parsed.get_version_num(),
+            0,
+            "variante renseignée (v4 attendu)"
+        );
+        assert_ne!(first, second, "deux replis consécutifs sont uniques");
+        assert_ne!(first, "ged-worker", "jamais l'ancien id statique partagé");
+    }
+
+    /// Les valeurs vides/whitespace ne masquent pas le repli : un
+    /// GED_WORKER_INSTANCE_ID="" retombe sur HOSTNAME, un HOSTNAME="   "
+    /// retombe sur /etc/hostname, tous vides → uuid.
+    #[test]
+    fn instance_id_empty_values_skipped() {
+        let from_hostname =
+            instance_id_from(Some(String::new()), Some("  wkr-a  ".into()), None);
+        assert_eq!(from_hostname, "wkr-a", "env vide ignorée, hostname trimé");
+
+        let uuid = instance_id_from(Some(String::new()), Some("   ".into()), None);
+        uuid::Uuid::parse_str(&uuid).expect("tout vide → uuid");
+    }
+
+    /// Ordre de priorité : l'env dédié gagne sur HOSTNAME et /etc/hostname.
+    #[test]
+    fn instance_id_env_wins() {
+        let id = instance_id_from(
+            Some("wkr-explicit".into()),
+            Some("wkr-host".into()),
+            Some("wkr-file\n".into()),
+        );
+        assert_eq!(id, "wkr-explicit", "GED_WORKER_INSTANCE_ID prioritaire");
     }
 }
