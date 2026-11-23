@@ -163,7 +163,13 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 make sync-env                       # ports + subnet + version (idempotent)
 docker compose build && docker compose up -d
 make health                         # GET /api/health
+make health-deps                    # GET /api/health/deps — sondes PostgreSQL + Meilisearch
 ```
+
+> **Supervision** : `GET /api/health/deps` (public, toujours 200) sonde
+> PostgreSQL et Meilisearch — `status: degraded` dès qu'une dépendance est
+> `down` (une panne Meili n'est plus masquée par le repli SQL dégradé).
+> Branchez-y un cron / uptime-kuma.
 
 Rôles Hub : `user` consulte/télécharge · `manager+` dépose/modifie/partage et
 recherche les identités (`/api/persons/lookup`) · `admin` gère les types.

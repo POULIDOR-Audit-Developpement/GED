@@ -200,6 +200,9 @@ health: ## Vérifier le health check de l'API
 health-detailed: ## Health check détaillé
 	@curl -sf http://localhost:$${API_PORT:-9045}/api/health/detailed | python3 -m json.tool || echo "❌ API non accessible"
 
+health-deps: ## Sondes PostgreSQL + Meilisearch (status degraded si une dépendance est down)
+	@curl -sf http://localhost:$${API_PORT:-9045}/api/health/deps | python3 -m json.tool || echo "❌ API non accessible"
+
 version: ## Afficher la version
 	@cat VERSION
 

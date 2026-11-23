@@ -1238,6 +1238,41 @@ incluant la connexion au Hub et les services découverts.
 
 ---
 
+### Sondes de dépendances (`/api/health/deps`)
+
+```http
+GET /api/health/deps
+```
+
+**Authentification** : Non requise (convention socle `/api/health*` — un
+superviseur externe, un cron ou un healthcheck s'y branche sans token).
+
+Sonde PostgreSQL (`SELECT 1`) et Meilisearch (`GET /health`), sous timeout
+2 s chacune. **Répond toujours `200`** avec `status: degraded` dès qu'UNE
+dépendance est `down` — une panne de l'index de recherche (jusqu'ici
+masquée côté utilisateur par le repli SQL `degraded: true`) devient
+visible côté supervision.
+
+**Réponse** `200 OK`
+```json
+{
+  "status": "healthy",
+  "app": "ged-am",
+  "timestamp": "2026-11-23T14:30:00+00:00",
+  "checks": {
+    "postgres":    { "status": "up", "latency_ms": 1 },
+    "meilisearch": { "status": "up", "latency_ms": 3 }
+  }
+}
+```
+
+> `degraded` + `meilisearch: "down"` : la recherche répond en repli SQL
+> (`/api/documents/search` → `"degraded": true`, facettes vides) —
+> l'ingestion (`text_content`) reste en base, un rebuild admin
+> (`POST /api/admin/search/reindex`) resynchronisera au retour de Meili.
+
+---
+
 ## 🤖 Machine-to-Machine (M2M)
 
 Endpoints pour la communication inter-services.

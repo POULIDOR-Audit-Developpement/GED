@@ -24,6 +24,7 @@ pub mod domain;
 pub mod document_types;
 pub mod documents;
 pub mod ft_shares;
+pub mod health;
 pub mod persons;
 
 /// Shape d'erreur `{"detail": "..."}` (convention socle) — définie UNE fois
@@ -46,5 +47,6 @@ pub fn ged_router(state: Arc<AppState>) -> Router {
         .merge(deadlines::deadlines_router(state.clone()))
         .merge(ft_shares::ft_shares_router(state.clone()))
         .merge(documents::documents_admin_router(state.clone()))
+        .merge(health::health_deps_router(state.clone()))
         .merge(domain::admin_domains_router(state))
 }
