@@ -1,3 +1,50 @@
+## [0.5.0] - 23 novembre 2026
+
+### ⚡ Vague 1 « ouverture » — BUG-01 type_code, ingestion batch, supervision deps
+
+- **BUG-01 corrigé (bloquant l'ouverture aux utilisateurs)** : le `code` d'un type
+  de document alimente le chemin de stockage (`{kind}/{ext_id}/{type_code}/…`) ;
+  sans validation, un code hostile (« contrat spécial », `../escape`, `CDI/CDD`,
+  65+ chars) était créable puis cassait ses uploads en 422 « Chemin hors du
+  répertoire de stockage » (PathEscape), détecté tard côté utilisateur.
+  POST/PUT refusent désormais tout code hors `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$`
+  (422 shape pydantic v2 `string_pattern_mismatch` ; miroir exact
+  `is_safe_component` storage.rs) ; front TypeForm (pattern + hint + bouton
+  désactivé) ; format documenté docs/API.md. Les codes legacy non conformes
+  (sans documents) restent listés mais sont bloqués au re-save jusqu'à
+  renommage.
+- **Batch-claimer ingestion** (dépôts initiaux massifs) : le worker claim un
+  BATCH de jobs par cycle (`GED_WORKER_BATCH_SIZE`, défaut 8, borné 1..=100) et
+  les traite avec une concurrence bornée (`GED_WORKER_CONCURRENCY`, défaut 2,
+  borné 1..=8) sous sémaphore tokio (tesseract CPU-bound, container 512M).
+  SKIP LOCKED, sélection `created_at` (re-tri côté Rust : `RETURNING` ne
+  garantit pas l'ordre) et backoff `attempts*10 s` inchangés ; panics isolées
+  par task, la boucle ne crash jamais. Knobs lus côté app (hub-client vendu,
+  pas de divergence socle), parse défensif (`parse_usize_env`). Bench local
+  (300 PDFs réels) : 48,3 → 196,5 jobs/s de traitement (×4,1), hors gain de
+  latence du poll court. `run_once` (1 job) conservé pour le harness de tests.
+- **Fix no-op compose** : les variables `GED_*` du `.env` (`GED_WORKER_POLL_MS`,
+  `GED_OCR_*`, `GED_TEXT_MAX_BYTES`, …) n'atteignaient JAMAIS le container —
+  les 9 sont câblées dans `api.environment` (`${VAR:-défaut}`) ; `.env.example`
+  + README documentés (knobs batch/concurrence, note d'effectivité après
+  `docker compose up -d`).
+- **Supervision `/api/health/deps`** (route app-side — socle intact) : sonde
+  PostgreSQL (`SELECT 1`) + Meilisearch (`GET /health`), timeout 2 s chacune,
+  répond TOUJOURS 200 avec `status: degraded` dès qu'une dépendance est `down`
+  — une panne de l'index n'est plus masquée par le repli SQL dégradé côté
+  utilisateur. Public (convention socle `/api/health*`, exigence du healthcheck
+  container) ; shape `{status, app, timestamp, checks:{postgres, meilisearch}}`
+  avec `latency_ms` par sonde ; `make health-deps` ; docs/API.md + README
+  (section Supervision, cron / uptime-kuma).
+- **Outillage** : bench `#[ignore]` `bench_ingestion_throughput` (baseline
+  vague 2, pool OCR N workers) ; ⚠️ constat préexistant hors périmètre : la
+  cible `lint-classes` du Makefile référence `npm run lint:classes`, absent du
+  `package.json` du template.
+- Tests : 138 passed / 0 failed / 1 ignored (bench volontaire) — 18 suites, DB
+  réelle jetable ; front build OK (1650 modules).
+
+---
+
 ## [0.4.0] - 23 novembre 2026
 
 ### ⚡ Documents rattachés aux identités proxy-metier — suppression des fiches
