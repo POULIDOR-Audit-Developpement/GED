@@ -11,7 +11,8 @@ import DocumentsTable from './DocumentsTable.jsx'
 //   En retard      = date_fin < aujourd'hui (badge danger)
 //   Cette semaine  = ≤ 7 jours (badge warning)
 //   Ce mois        = reste de la fenêtre (badge success)
-// « Voir » bascule sur l'onglet Documents pré-filtré (q = titre + fiche) ;
+// « Voir » bascule sur l'onglet Documents pré-filtré (q = titre du
+// document — Task 9 : plus de filtre fiche) ;
 // téléchargement branché (lecture user+, cf. spec §7).
 export default function DeadlinesView({ onOpenDocument }) {
   const [days, setDays] = useState(30)

@@ -1,16 +1,19 @@
 import { useState } from 'react'
-import { CalendarClock, FileText, Search, Users } from 'lucide-react'
+import { CalendarClock, FileText, Search } from 'lucide-react'
 import { useApiQuery } from '@poulidor/hub-socle'
 
 // Tableau de bord (spec §6) : compteurs via les requêtes EXISTANTES
 // (aucun endpoint dédié) — documents actifs = total de
 // GET /api/documents?status=actif&page_size=1 ; échéances 30 j = longueur
-// du tableau GET /api/deadlines?days=30 ; fiches = totals des deux kinds.
-// Les queryKeys sont préfixes des clés métier : toute invalidation
-// ['documents'] / ['deadlines'] / ['persons'] resynchronise le dashboard.
+// du tableau GET /api/deadlines?days=30. Task 9 (plan 2026-11-22-ged-
+// identities-ged-am) : les cartes compteurs fiches disparaissent avec le
+// CRUD fiches supprimé (Task 9 du plan 2026-11-22-ged-identities-ged-am)
+// — compteurs documents uniquement. Les queryKeys sont
+// préfixes des clés métier : toute invalidation ['documents'] /
+// ['deadlines'] resynchronise le dashboard.
 //
-// Recherche globale : choix cohérent — la même saisie est poussée vers
-// Fiches OU Documents via les deux boutons (App porte les seeds).
+// Recherche globale : la saisie est poussée vers Documents (App porte le
+// seed) — la cible Fiches n'existe plus (Task 9).
 
 function StatCard({ icon, label, value, hint, loading, onClick }) {
   return (
@@ -32,7 +35,7 @@ function StatCard({ icon, label, value, hint, loading, onClick }) {
   )
 }
 
-export default function DashboardView({ onSearchFiches, onSearchDocuments, onOpenTab }) {
+export default function DashboardView({ onSearchDocuments, onOpenTab }) {
   const [search, setSearch] = useState('')
 
   const docsQuery = useApiQuery({
@@ -47,32 +50,13 @@ export default function DashboardView({ onSearchFiches, onSearchDocuments, onOpe
     params: { days: 30 },
     auth: true,
   })
-  const clientsQuery = useApiQuery({
-    queryKey: ['persons', { kind: 'client', page_size: 1 }],
-    endpoint: '/api/persons',
-    params: { kind: 'client', page_size: 1 },
-    auth: true,
-  })
-  const salariesQuery = useApiQuery({
-    queryKey: ['persons', { kind: 'salarie', page_size: 1 }],
-    endpoint: '/api/persons',
-    params: { kind: 'salarie', page_size: 1 },
-    auth: true,
-  })
 
-  const error =
-    docsQuery.error || deadlinesQuery.error || clientsQuery.error || salariesQuery.error
-  const loading =
-    docsQuery.isLoading || deadlinesQuery.isLoading || clientsQuery.isLoading || salariesQuery.isLoading
+  const error = docsQuery.error || deadlinesQuery.error
+  const loading = docsQuery.isLoading || deadlinesQuery.isLoading
 
   const submitDocuments = (event) => {
     event.preventDefault()
     onSearchDocuments(search.trim())
-    setSearch('')
-  }
-  const submitFiches = (event) => {
-    event.preventDefault()
-    onSearchFiches(search.trim())
     setSearch('')
   }
 
@@ -97,7 +81,7 @@ export default function DashboardView({ onSearchFiches, onSearchDocuments, onOpe
               className="hub-input hub-search-input"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Rechercher un document, une fiche, un dossier…"
+              placeholder="Rechercher un document…"
               aria-label="Recherche globale"
             />
           </div>
@@ -107,14 +91,6 @@ export default function DashboardView({ onSearchFiches, onSearchDocuments, onOpe
             disabled={loading}
           >
             Chercher dans les documents
-          </button>
-          <button
-            type="button"
-            className="hub-button hub-button-secondary"
-            onClick={submitFiches}
-            disabled={loading}
-          >
-            Chercher dans les fiches
           </button>
         </form>
       </section>
@@ -135,20 +111,6 @@ export default function DashboardView({ onSearchFiches, onSearchDocuments, onOpe
           hint="Contrats arrivant à terme"
           loading={deadlinesQuery.isLoading}
           onClick={() => onOpenTab('deadlines')}
-        />
-        <StatCard
-          icon={<Users size={20} strokeWidth={1.5} />}
-          label="Fiches clients"
-          value={clientsQuery.data?.total ?? 0}
-          loading={clientsQuery.isLoading}
-          onClick={() => onOpenTab('fiches')}
-        />
-        <StatCard
-          icon={<Users size={20} strokeWidth={1.5} />}
-          label="Fiches salariés"
-          value={salariesQuery.data?.total ?? 0}
-          loading={salariesQuery.isLoading}
-          onClick={() => onOpenTab('fiches')}
         />
       </div>
     </div>

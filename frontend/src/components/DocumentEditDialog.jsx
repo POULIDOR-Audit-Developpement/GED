@@ -1,20 +1,26 @@
 import { useMemo, useState } from 'react'
 import { Plus, X } from 'lucide-react'
-import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
+import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatDate, formatDateTime, todayISO } from '../lib/format.js'
 
 // Édition des métadonnées d'un document — PUT /api/documents/{id}
-// {titre?, date_debut?, date_fin?, notes?, person_id?, type_id?,
-//  status?, retention_until?, metadata?} (v2 Task 10).
+// {titre?, date_debut?, date_fin?, notes?, type_id?, status?,
+//  retention_until?, metadata?} (v2 Task 10).
+//
+// Identité (Task 9, plan 2026-11-22-ged-identities-ged-am) : le PUT
+// n'accepte PLUS le rattachement — l'identité externe se gère au dépôt
+// (PersonSearchField → ext_kind/ext_id) ou par versioning. Elle est
+// affichée EN LECTURE SEULE depuis l'item (personName/extKind, clés
+// camelCase v1 ; hits /search : person_name/ext_kind en snake_case) et le
+// sélecteur de type est filtré par ce kind pour prévenir l'erreur 422
+// « Type incohérent ».
 //
 // Sémantique backend (dual_option) : champ ABSENT = inchangé, null = remis à
-// NULL. Le formulaire envoie donc null (jamais "") pour les dates/fiche
-// vides. Cohérence type/kind re-validée côté serveur ; le sélecteur de type
-// est déjà filtré par le kind de la fiche (rechargée via ['person', id] —
-// cache partagé avec PersonDetail) pour prévenir l'erreur 422 « Type
-// incohérent ». Historique des partages FileTransfert (Task 11) : GET
-// /api/ft-shares?document_id= affiché en lecture seule si le document a déjà
-// été partagé ; l'ENVOI arrive en Task 12 (ShareFtDialog).
+// NULL. Le formulaire envoie donc null (jamais "") pour les dates vides.
+// Cohérence type/kind re-validée côté serveur. Historique des partages
+// FileTransfert (Task 11) : GET /api/ft-shares?document_id= affiché en
+// lecture seule si le document a déjà été partagé ; l'ENVOI arrive en
+// Task 12 (ShareFtDialog).
 //
 // v2 (Task 10) :
 // - statut de cycle de vie à 4 états (brouillon / en_attente_signature /
@@ -72,7 +78,6 @@ const plusOneYearISO = (baseISO) => {
 }
 
 export default function DocumentEditDialog({ doc, types = [], onClose }) {
-  const { authFetch } = useAuth()
   const [titre, setTitre] = useState(doc.titre)
   const [dateDebut, setDateDebut] = useState(doc.date_debut ?? '')
   const [dateFin, setDateFin] = useState(doc.date_fin ?? '')
@@ -82,7 +87,6 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   // (disabled, sinon il montrerait silencieusement la 1re option) et le
   // PUT omet type_id (absent = inchangé côté backend).
   const [typeId, setTypeId] = useState(doc.type_id ?? '')
-  const [personId, setPersonId] = useState(doc.person_id ?? '')
   const [status, setStatus] = useState(doc.status ?? 'actif')
   const [retentionUntil, setRetentionUntil] = useState(doc.retention_until ?? '')
   // Backend PUT strict-future (422 « doit être une date future ») : la clé
@@ -91,20 +95,13 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   // si déjà dépassée (sinon tout edit d'un doc préavisé serait bloqué).
   const [retentionDirty, setRetentionDirty] = useState(false)
   const [metaRows, setMetaRows] = useState(() => toMetadataRows(doc.metadata))
-  // Mini-picker de fiche (liste paginée serveur → recherche q, 20 premiers).
-  const [personSearch, setPersonSearch] = useState('')
-  const [personOptions, setPersonOptions] = useState([])
-  const [personSearching, setPersonSearching] = useState(false)
-  const [personSearchError, setPersonSearchError] = useState(null)
 
-  // Kind de la fiche liée (si fiche) : réutilise le cache ['person', id].
-  const personQuery = useApiQuery({
-    queryKey: ['person', doc.person_id],
-    endpoint: `/api/persons/${doc.person_id}`,
-    auth: true,
-    enabled: Boolean(doc.person_id),
-  })
-  const linkedKind = personQuery.data?.kind
+  // Identité externe PORTÉE PAR LE DOCUMENT (lecture seule — Task 9 : le
+  // PUT ne modifie pas le rattachement) : clés camelCase sur les items v1,
+  // snake_case sur les hits /search. Le badge kind pilote le filtre de
+  // types (cohérence, re-validée serveur).
+  const identityLabel = (doc.personName || doc.person_name || '').trim() || null
+  const identityKind = doc.extKind ?? doc.ext_kind ?? null
 
   // Historique des envois FileTransfert du document (lecture seule, Task 11 —
   // l'envoi et le suivi arrivent en Task 12 via ShareFtDialog).
@@ -125,16 +122,9 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   })
   const versionItems = Array.isArray(versionsQuery.data?.items) ? versionsQuery.data.items : []
 
-  // Kind EFFECTIF de la paire choisie : fiche actuelle (cache ['person', id]),
-  // fiche trouvée par la recherche (kind connu), ou null si détachée.
-  // « unknown » = fiche choisie dont le kind n'est pas connu → le serveur
-  // reste l'arbitre (aucun filtre client).
-  const effectiveKind = useMemo(() => {
-    if (!personId) return null
-    if (personId === doc.person_id) return linkedKind
-    const optionKind = personOptions.find((person) => person.id === personId)?.kind
-    return optionKind ?? 'unknown'
-  }, [personId, doc.person_id, linkedKind, personOptions])
+  // Kind EFFECTIF de l'identité portée par le document : null = document
+  // général (types « both » uniquement — cohérence re-validée serveur).
+  const effectiveKind = identityKind
 
   const allowedTypes = useMemo(
     () =>
@@ -142,7 +132,6 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
         (type) =>
           type.actif &&
           (!effectiveKind ||
-            effectiveKind === 'unknown' ||
             type.applies_to === 'both' ||
             type.applies_to === effectiveKind),
       ),
@@ -155,41 +144,24 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
     // Review E round 2 : + ['document'] / ['document-versions'] — même
     // famille que le fix des hooks (clés v2 sans préfixe commun, sinon le
     // panneau Versions ouvert affiche metadata/statut/rétention périmés).
-    invalidateKeys: [['documents'], ['person'], ['document'], ['document-versions']],
+    // Task 9 : ['person'] supprimée avec le CRUD fiches.
+    invalidateKeys: [['documents'], ['document'], ['document-versions']],
     mutationOptions: { onSuccess: onClose },
   })
 
   // Re-validation AFFICHÉE avant l'appel (le serveur reste l'arbitre) :
-  // type sans fiche doit être « both » ; type/fiche de kinds distincts → 422.
+  // type sans identité doit être « both » ; type/kind distincts → 422.
   const selectedType = types.find((type) => type.id === typeId)
   const coherenceWarning = (() => {
     if (!selectedType) return null
     if (effectiveKind === null && selectedType.applies_to !== 'both') {
-      return 'Document général : seuls les types « tous » sont acceptés — détachez la fiche ou choisissez un autre type.'
+      return 'Document général : seuls les types « tous » sont acceptés — choisissez un autre type.'
     }
-    if (effectiveKind && effectiveKind !== 'unknown' && selectedType.applies_to !== 'both' && selectedType.applies_to !== effectiveKind) {
-      return `Type incohérent : ce type ne s'applique pas aux fiches ${KIND_LABELS[effectiveKind] ?? effectiveKind}.`
+    if (effectiveKind && selectedType.applies_to !== 'both' && selectedType.applies_to !== effectiveKind) {
+      return `Type incohérent : ce type ne s'applique pas aux identités ${KIND_LABELS[effectiveKind] ?? effectiveKind}.`
     }
     return null
   })()
-
-  const searchPersons = async () => {
-    if (personSearch.trim().length < 2) return
-    setPersonSearching(true)
-    setPersonSearchError(null)
-    try {
-      const response = await authFetch(
-        `/api/persons?q=${encodeURIComponent(personSearch.trim())}&page_size=20`,
-      )
-      if (!response.ok) throw new Error(`Erreur ${response.status}`)
-      const data = await response.json().catch(() => ({}))
-      setPersonOptions(data.items || [])
-    } catch (error) {
-      setPersonSearchError(error)
-    } finally {
-      setPersonSearching(false)
-    }
-  }
 
   const submit = (event) => {
     event.preventDefault()
@@ -201,7 +173,6 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
         // Type non résolu (« — ») : type_id OMITTED (absent = inchangé —
         // on ne remplace jamais le type existant par une valeur devinée).
         ...(typeId ? { type_id: typeId } : {}),
-        person_id: personId || null,
         date_debut: dateDebut || null,
         date_fin: dateFin || null,
         notes: notes.trim() || null,
@@ -239,55 +210,34 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
           </label>
 
           <div className="hub-field">
-            <span className="hub-label">Fiche liée</span>
-            <div style={{ display: 'flex', gap: 'var(--hub-space-2)', marginBottom: 'var(--hub-space-2)' }}>
-              <input
-                className="hub-input"
-                value={personSearch}
-                onChange={(event) => setPersonSearch(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault()
-                    searchPersons()
-                  }
+            <span className="hub-label">Identité liée</span>
+            {identityLabel || identityKind ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 'var(--hub-space-2)',
+                  flexWrap: 'wrap',
+                  padding: 'var(--hub-space-2) 0',
                 }}
-                placeholder="Chercher une fiche (nom, prénom, dossier)…"
-              />
-              <button
-                type="button"
-                className="hub-button hub-button-secondary"
-                onClick={searchPersons}
-                disabled={personSearching || personSearch.trim().length < 2}
               >
-                Chercher
-              </button>
-            </div>
-            <select
-              className="hub-select"
-              value={personId}
-              onChange={(event) => setPersonId(event.target.value)}
-              aria-label="Fiche liée au document"
-            >
-              <option value="">Aucune (document général — type « tous » requis)</option>
-              {doc.person_id && (
-                <option value={doc.person_id}>
-                  {doc.person_nom} {doc.person_prenom ?? ''} — fiche actuelle
-                </option>
-              )}
-              {personOptions
-                .filter((person) => person.id !== doc.person_id)
-                .map((person) => (
-                  <option key={person.id} value={person.id}>
-                    {person.nom} {person.prenom} ({KIND_LABELS[person.kind] ?? person.kind}
-                    {person.dossier_ref ? ` · ${person.dossier_ref}` : ''})
-                  </option>
-                ))}
-            </select>
-            {personSearchError && (
-              <p style={{ color: 'var(--hub-color-danger)', fontSize: 'var(--hub-font-size-sm)', margin: '4px 0 0' }}>
-                Recherche impossible : {personSearchError.message}
+                {identityKind && (
+                  <span className="hub-badge hub-badge--pill">
+                    {identityKind === 'client' ? 'Client' : 'Salarié'}
+                  </span>
+                )}
+                <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
+                  {identityLabel || '—'}
+                </span>
+              </div>
+            ) : (
+              <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                Document général (aucune identité liée).
               </p>
             )}
+            <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              Le rattachement se définit au dépôt (recherche d'identité) — non modifiable ici.
+            </p>
           </div>
 
           <label className="hub-field">

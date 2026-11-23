@@ -1,21 +1,23 @@
 import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 
-// Tableau des documents — shape DocumentItem du backend (person_*/type_*
-// déjà résolus par le JOIN serveur ; stored_path jamais exposé). Réutilisée
-// par PersonDetail (tri date_fin ASC NULLS LAST imposé par l'API),
-// DocumentsView (liste v1 OU hits /documents/search) et DeadlinesView.
+// Tableau des documents — shape DocumentItem du backend (identité externe
+// embarquée ext_kind/ext_id/extNom/extPrenom + personName concaténé, Task 5
+// plan 2026-11-22-ged-identities-ged-am ; stored_path jamais exposé).
+// Réutilisée par DocumentsView (liste v1 OU hits /documents/search) et
+// DeadlinesView.
 //
 // v2 (Task 9) : colonne « Rétention » (date + badge warning « bientôt
 // purgeable », calcul CLIENT via isRetentionWarning, ruling 2) et colonne
 // « Indexation » (search_status : pending « Indexation… » neutre, failed
 // rouge + bouton « réessayer » manager+ → POST /api/documents/{id}/reindex,
 // skipped « Non texte », indexed rien — ruling 4). Les hits Meilisearch
-// n'embarquent pas tous les champs v1 (person_name concaténé, pas
+// n'embarquent pas tous les champs v1 (person_name en snake_case, pas
 // size_bytes/uploaded_by/type_id) : affichage et actions tolérants — le
 // type_id manquant est résolu côté vue avant ouverture du dialogue d'édition.
-// v2 (Task 10) : action `onVersions` (icône History) — ouvre le bloc
-// « Versions » de PersonDetail (chaîne ASC + avenant prérempli).
+// v2 (Task 10) : action `onVersions` (icône History) optionnelle — l'entrée
+// avenant vivait dans PersonDetail (supprimé, Task 9 plan 2026-11-22-ged-
+// identities-ged-am) ; la prop reste branchable par une vue future.
 export default function DocumentsTable({
   documents,
   canWrite = false,
@@ -71,8 +73,7 @@ export default function DocumentsTable({
             const overdue = isOverdue(doc.date_fin)
             const days = daysUntil(doc.date_fin)
             const personLabel =
-              [doc.person_nom, doc.person_prenom].filter(Boolean).join(' ').trim() ||
-              (doc.person_name || '').trim()
+              (doc.personName || doc.person_name || '').trim()
             return (
               <tr key={doc.id}>
                 <td>

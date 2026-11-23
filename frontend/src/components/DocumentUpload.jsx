@@ -1,13 +1,22 @@
 import { useMemo, useRef, useState } from 'react'
-import { FileUp, X } from 'lucide-react'
+import { FileUp, Unlink, UserRound, X } from 'lucide-react'
 import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
+import PersonSearchField from './PersonSearchField.jsx'
 
 // Dépôt de documents (Task 11, spec §6) — POST /api/documents multipart via
 // useDocumentUpload (fetch direct : useApiMutation du socle impose JSON, cf.
 // le hook pour la décision documentée). Drag & drop NATIF (dragover/drop,
-// aucune lib), sélection type filtrée par le kind de la fiche quand le dépôt
-// part d'une fiche (tous les types sinon), dates optionnelles, notes,
-// progression en état CSS (aucune animation décorative).
+// aucune lib), sélection type filtrée par le kind de l'identité choisie
+// (tous les types sinon), dates optionnelles, notes, progression en état CSS
+// (aucune animation décorative).
+//
+// Rattachement identité (Task 9, plan 2026-11-22-ged-identities-ged-am) :
+// recherche proxy-metier via PersonSearchField → carte « identité choisie »
+// (nom + badge kind + bouton détacher → document général). Les champs
+// FormData texte `ext_kind` + `ext_id` ne sont envoyés QUE si une identité
+// est sélectionnée (ensemble ou absents, 422 sinon) ; la résolution du
+// snapshot (ext_nom/ext_prenom) est SERVEUR (proxy-metier → cache local,
+// fail-closed 422) — le front ne transmet jamais le nom.
 //
 // Limites client-side = miroir des défauts backend (GED_MAX_FILES_PER_UPLOAD
 // 10, GED_MAX_FILE_SIZE_BYTES 50 Mo) — le serveur reste l'arbitre et ses 422
@@ -16,21 +25,39 @@ import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 //
 // v2 (Task 10) : prop `parentDocument` — mode « version/avenant » (ruling 6) :
 // titre dédié, type du parent pré-sélectionné, part `parent_document_id`
-// envoyée à l'upload (la fiche liée du parent est réutilisée si aucune
-// fiche n'est passée). La saisie metadata reste dans le dialogue d'édition
-// (ruling 5) ; le hook transporte `metadata` si un jour nécessaire.
+// envoyée à l'upload, identité du parent pré-remplie (le backend n'hérite
+// PAS l'identité du parent : sans pré-remplissage l'avenant d'un document
+// rattaché deviendrait un document général). La saisie metadata reste dans
+// le dialogue d'édition (ruling 5) ; le hook transporte `metadata` si un
+// jour nécessaire.
 const MAX_FILES = 10
 const MAX_SIZE_BYTES = 50 * 1024 * 1024
 const sizeLabel = `${Math.round(MAX_SIZE_BYTES / (1024 * 1024))} Mo`
 
-export default function DocumentUpload({ person = null, parentDocument = null, types = [], onClose, onUploaded }) {
+const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
+
+export default function DocumentUpload({ parentDocument = null, types = [], onClose, onUploaded }) {
   const [files, setFiles] = useState([])
   const [dragActive, setDragActive] = useState(false)
   const [localError, setLocalError] = useState(null)
   const inputRef = useRef(null)
 
+  // Identité choisie (lookup proxy-metier) : { kind, extId, nom, prenom }
+  // | null — document général si null. Avenant : identité du parent
+  // pré-remplie (v1 item : clés camelCase extKind/extId/extNom/extPrenom).
+  const [identity, setIdentity] = useState(() =>
+    parentDocument?.extKind && parentDocument?.extId
+      ? {
+          kind: parentDocument.extKind,
+          extId: parentDocument.extId,
+          nom: parentDocument.extNom ?? '',
+          prenom: parentDocument.extPrenom ?? '',
+        }
+      : null,
+  )
+
   const { upload, uploading, progress } = useDocumentUpload({
-    invalidateKeys: [['documents'], ['person']],
+    invalidateKeys: [['documents']],
   })
 
   const allowedTypes = useMemo(
@@ -38,9 +65,9 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
       types.filter(
         (type) =>
           type.actif &&
-          (!person || type.applies_to === 'both' || type.applies_to === person.kind),
+          (!identity || type.applies_to === 'both' || type.applies_to === identity.kind),
       ),
-    [types, person],
+    [types, identity],
   )
 
   // Avenant/version (v2 Task 10, ruling 6) : parent prérempli → type du
@@ -87,6 +114,22 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
     setFiles((previous) => previous.filter((file) => file !== target))
   }
 
+  // Changement d'identité (choix via PersonSearchField ou détachement) : le
+  // type courant ne reste sélectionné que s'il reste valide pour le NOUVEAU
+  // kind (« both » toujours, kind ciblé si identique) — sinon le select
+  // retombe sur « Choisir un type… » (sinon un type hors options resterait
+  // dans l'état et partirait au dépôt → 422 « Type incohérent »).
+  const changeIdentity = (next) => {
+    setIdentity(next)
+    setTypeId((current) => {
+      if (!current) return ''
+      const type = types.find((item) => item.id === current)
+      const stillValid =
+        type && (type.applies_to === 'both' || type.applies_to === next?.kind)
+      return stillValid ? current : ''
+    })
+  }
+
   const submit = async (event) => {
     event.preventDefault()
     setLocalError(null)
@@ -103,7 +146,9 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
         files,
         fields: {
           type_id: typeId,
-          person_id: person?.id ?? parentDocument?.person_id,
+          // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
+          // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
+          ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
           date_debut: dateDebut,
           date_fin: dateFin,
           notes: notes.trim(),
@@ -130,9 +175,7 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
           <h2 className="hub-modal-title">
             {parentDocument
               ? `Ajouter une version — ${parentDocument.titre}`
-              : person
-                ? `Déposer des documents — ${person.nom} ${person.prenom}`
-                : 'Déposer des documents'}
+              : 'Déposer des documents'}
           </h2>
         </div>
         <div className="hub-modal-body">
@@ -223,6 +266,59 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
             </ul>
           )}
 
+          <div className="hub-field">
+            <span className="hub-label">Identité liée (optionnel)</span>
+            {identity ? (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 'var(--hub-space-2)',
+                  padding: 'var(--hub-space-2) var(--hub-space-3)',
+                  border: '1px solid var(--hub-color-border)',
+                  borderRadius: 'var(--radius-hub)',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 'var(--hub-space-2)',
+                    minWidth: 0,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
+                  <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
+                    {[identity.nom, identity.prenom].filter(Boolean).join(' ')}
+                  </span>
+                  <span className="hub-badge hub-badge--pill">
+                    {KIND_LABELS[identity.kind] ?? identity.kind}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() => changeIdentity(null)}
+                  title="Détacher l'identité — le dépôt deviendra un document général"
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                    <Unlink size={14} className="hub-icon" /> Détacher
+                  </span>
+                </button>
+              </div>
+            ) : (
+              <>
+                <PersonSearchField onSelected={changeIdentity} />
+                <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                  Sans identité liée, seuls les types « tous » sont acceptés (document général).
+                </p>
+              </>
+            )}
+          </div>
+
           <label className="hub-field">
             <span className="hub-label">Type de document *</span>
             <select
@@ -234,18 +330,13 @@ export default function DocumentUpload({ person = null, parentDocument = null, t
               {allowedTypes.map((type) => (
                 <option key={type.id} value={type.id}>
                   {type.libelle}
-                  {!person &&
+                  {!identity &&
                     (type.applies_to !== 'both'
-                      ? ` (fiche ${type.applies_to === 'client' ? 'cliente' : 'salarié'} requise)`
+                      ? ` (identité ${type.applies_to === 'client' ? 'cliente' : 'salarié'} requise)`
                       : '')}
                 </option>
               ))}
             </select>
-            {!person && (
-              <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                Sans fiche liée, seuls les types « tous » sont acceptés (document général).
-              </p>
-            )}
           </label>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>

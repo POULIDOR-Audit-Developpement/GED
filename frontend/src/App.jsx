@@ -2,8 +2,6 @@ import { useEffect, useState } from 'react'
 import { useAuth, useConfig } from '@poulidor/hub-socle'
 import { LoginPrompt, MessageBanner } from '@poulidor/hub-socle'
 import DashboardView from './components/DashboardView'
-import FichesView from './components/FichesView'
-import PersonDetail from './components/PersonDetail'
 import DocumentsView from './components/DocumentsView'
 import DeadlinesView from './components/DeadlinesView'
 import AdminView from './components/AdminView'
@@ -12,14 +10,18 @@ import AdminView from './components/AdminView'
 // état local activeTab. Documents / Échéances / Admin sont des placeholders
 // jusqu'aux Tasks 11-12 du plan 2026-11-20-ged-am.
 //
+// Identités externes (plan 2026-11-22-ged-identities-ged-am, Task 9) : les
+// fiches internes disparaissent (onglet + détail) — les documents se
+// rattachent aux identités proxy-metier à l'upload (PersonSearchField dans
+// DocumentUpload).
+//
 // Rôles (socle useAuth.hasMinRole, hiérarchie viewer<user<manager<admin) :
 // - Admin : onglet visible ET accessible admin uniquement ;
-// - écriture (dépôt, création/édition fiche, actions documents) : manager+ ;
+// - écriture (dépôt, actions documents) : manager+ ;
 // - consultation : user+ (tout utilisateur authentifié de l'app).
 
 const TABS = [
   { id: 'dashboard', label: 'Tableau de bord' },
-  { id: 'fiches', label: 'Fiches' },
   { id: 'documents', label: 'Documents' },
   { id: 'deadlines', label: 'Échéances' },
   { id: 'admin', label: 'Admin', adminOnly: true },
@@ -32,10 +34,8 @@ function App() {
   const canWrite = isAuthenticated && Boolean(hasMinRole?.('manager'))
 
   const [activeTab, setActiveTab] = useState('dashboard')
-  const [openPersonId, setOpenPersonId] = useState(null)
-  // Seeds de recherche (recherche globale du dashboard → vues cibles) :
+  // Seeds de recherche (recherche globale du dashboard → vue Documents) :
   // un nonce force la resynchronisation même à q identique.
-  const [fichesSeed, setFichesSeed] = useState(null) // { q, nonce }
   const [documentsSeed, setDocumentsSeed] = useState(null) // { filters, nonce }
 
   // Garde : onglet Admin perdu si le rôle change en cours de session.
@@ -51,27 +51,20 @@ function App() {
     )
   }
 
-  const searchFiches = (q) => {
-    setFichesSeed({ q, nonce: Date.now() })
-    setOpenPersonId(null)
-    setActiveTab('fiches')
-  }
   const searchDocuments = (q) => {
     setDocumentsSeed({ filters: { q: q || undefined }, nonce: Date.now() })
-    setOpenPersonId(null)
     setActiveTab('documents')
   }
   const openDocuments = (filters) => {
     setDocumentsSeed({ filters, nonce: Date.now() })
-    setOpenPersonId(null)
     setActiveTab('documents')
   }
   // Lien échéance → document : bascule sur Documents pré-filtré (q = titre
-  // du document + fiche liée le cas échéant).
+  // du document — l'identité liée n'est plus un filtre, Task 9 : le filtre
+  // identité du front est le kind client/salarié via BadgeFilter).
   const openDocumentFromDeadline = (doc) => {
     openDocuments({
       q: doc.titre || undefined,
-      person_id: doc.person_id || undefined,
     })
   }
 
@@ -124,10 +117,7 @@ function App() {
                   key={tab.id}
                   type="button"
                   aria-pressed={activeTab === tab.id}
-                  onClick={() => {
-                    setOpenPersonId(null)
-                    setActiveTab(tab.id)
-                  }}
+                  onClick={() => setActiveTab(tab.id)}
                 >
                   {tab.label}
                 </button>
@@ -136,26 +126,10 @@ function App() {
           </header>
 
           <main className="hub-container" style={{ paddingBottom: 'var(--hub-space-8)' }}>
-            {openPersonId ? (
-              <PersonDetail
-                personId={openPersonId}
-                canWrite={canWrite}
-                onBack={() => setOpenPersonId(null)}
-              />
-            ) : activeTab === 'dashboard' ? (
+            {activeTab === 'dashboard' ? (
               <DashboardView
-                onSearchFiches={searchFiches}
                 onSearchDocuments={searchDocuments}
-                onOpenTab={(tabId) => {
-                  setOpenPersonId(null)
-                  setActiveTab(tabId)
-                }}
-              />
-            ) : activeTab === 'fiches' ? (
-              <FichesView
-                canWrite={canWrite}
-                searchSeed={fichesSeed}
-                onOpenPerson={setOpenPersonId}
+                onOpenTab={setActiveTab}
               />
             ) : activeTab === 'documents' ? (
               <DocumentsView canWrite={canWrite} searchSeed={documentsSeed} />

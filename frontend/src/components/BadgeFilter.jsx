@@ -1,20 +1,22 @@
-import { X } from 'lucide-react'
-
 // Filtres badges cliquables et COMBINABLES (spec §6 + v2 §5, pattern
 // badge-search du parc) : type de document, statut de cycle de vie (4 états
-// v2), domaine RH/Médico-social et fiche (chip posée par la navigation depuis
-// PersonDetail) — combinés avec la recherche q côté serveur.
+// v2), domaine RH/Médico-social et identité client/salarié (ext_kind —
+// Task 9 : plus de chip fiche, les documents portent leur identité en
+// ext_kind/ext_id) — combinés avec la recherche q côté serveur.
 //
 // DEUX MODES :
-// - liste v1 (facets absent) : GET /api/documents — filtres type_id + status
-//   actif/archive, pas de domaine (endpoint v1 ne l'accepte pas) + chip
-//   « Bientôt purgeables » (v2 §9/§11, review finale I5 : FILTRE CLIENT sur
-//   les items de la page affichée via isRetentionWarning — l'endpoint n'a
-//   pas de filtre rétention serveur ; la limite est documentée en title) ;
+// - liste v1 (facets absent) : GET /api/documents — filtres type_id +
+//   ext_kind + status actif/archive, pas de domaine (endpoint v1 ne
+//   l'accepte pas) + chip « Bientôt purgeables » (v2 §9/§11, review finale
+//   I5 : FILTRE CLIENT sur les items de la page affichée via
+//   isRetentionWarning — l'endpoint n'a pas de filtre rétention serveur ;
+//   la limite est documentée en title) ;
 // - recherche v2 (facets = facetDistribution de /api/documents/search, mode
 //   q non vide) : mêmes badges + domaine, AVEC compteurs de facettes servirs
 //   par Meilisearch (type_code résolu en id via la liste `types`). Compteurs
 //   affichés seulement quand la facette existe (repli dégradé → facets {}).
+//   Pas de compteur pour ext_kind : Meilisearch n'indexe pas cette facette
+//   (SEARCH_FACETS = type_code/domain/status côté backend).
 //
 // ÉCART DOCUMENTÉ (v1) : le badge « échéance » de la spec §6 n'est pas
 // implémenté — l'endpoint ne filtre PAS sur date_fin (contrat Task 7), et un
@@ -36,11 +38,17 @@ const DOMAIN_FILTERS = [
   { value: 'medicosocial', label: 'Médico-social' },
 ]
 
+// Identité externe (Task 9) : kind client|salarie — miroir LIST_EXT_KINDS
+// backend (422 hors enum).
+const EXT_KIND_FILTERS = [
+  { value: 'client', label: 'Clients' },
+  { value: 'salarie', label: 'Salariés' },
+]
+
 export default function BadgeFilter({
   filters,
   onFiltersChange,
   types = [],
-  personLabel,
   facets = null,
   showRetention = false,
 }) {
@@ -53,19 +61,19 @@ export default function BadgeFilter({
   const setDomain = (value) => {
     onFiltersChange({ ...filters, domain: filters.domain === value ? undefined : value })
   }
+  const setExtKind = (value) => {
+    onFiltersChange({ ...filters, ext_kind: filters.ext_kind === value ? undefined : value })
+  }
   const toggleRetention = () => {
     onFiltersChange({
       ...filters,
       retention_warning: filters.retention_warning ? undefined : true,
     })
   }
-  const clearPerson = () => {
-    onFiltersChange({ ...filters, person_id: undefined })
-  }
   const reset = () => onFiltersChange({ q: filters.q })
 
   const hasActive = Boolean(
-    filters.type_id || filters.status || filters.domain || filters.person_id || filters.retention_warning
+    filters.type_id || filters.status || filters.domain || filters.ext_kind || filters.retention_warning
   )
   const actifTypes = types.filter((type) => type.actif)
 
@@ -80,18 +88,18 @@ export default function BadgeFilter({
     <div className="hub-search-badge-bar" role="group" aria-label="Filtres de documents">
       <span className="hub-search-badge-label">Filtres :</span>
 
-      {filters.person_id && (
+      {EXT_KIND_FILTERS.map(({ value, label }) => (
         <button
+          key={value}
           type="button"
-          className="hub-badge hub-badge--pill hub-search-badge ged-filter-badge"
-          aria-pressed="true"
-          onClick={clearPerson}
-          title="Retirer le filtre fiche"
+          className="hub-badge hub-search-badge ged-filter-badge"
+          aria-pressed={filters.ext_kind === value}
+          onClick={() => setExtKind(value)}
+          title={`Filtrer sur les documents rattachés à une identité ${label.toLowerCase()}`}
         >
-          Fiche : {personLabel || filters.person_id}
-          <X size={12} className="hub-search-badge-icon" aria-hidden="true" />
+          {label}
         </button>
-      )}
+      ))}
 
       {STATUS_FILTERS.map(({ value, label }) => (
         <button
