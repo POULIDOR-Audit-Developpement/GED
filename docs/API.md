@@ -500,9 +500,10 @@ Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 | Concept | Détail |
 |---------|--------|
 | **Domaines métier** | Chaque type de document porte `domain` ∈ `rh` \| `medicosocial` \| `both`. Habilitations par utilisateur en base (`user_domains`, table ADMIN). Le cloisonnement est **fail-closed** : aucune ligne en base (ou DB injoignable) → l'utilisateur ne voit **rien** ; les types `both` (ex. contrat) restent visibles à tout utilisateur **habilité** ; tokens service et rôles `admin` bypassent. |
+| **Identité externe** | Un document est rattaché à une **identité externe Philia** (résolue via proxy-metier : `ext_kind` ∈ `client` \| `salarie` + `ext_id` amont + snapshot `ext_nom`/`ext_prenom` **écrit serveur**, jamais lu du client) **ou** est **général** (ext_* tout NULL). Le rattachement se pose à l'**upload uniquement** (jamais modifiable par PUT). Cache local `person_cache` alimenté automatiquement (lookup réussi / upload typé) : si nom/prénom changent côté proxy-metier, les documents rattachés suivent + réindexation Meili. Les fiches internes (CRUD `/api/persons*`, table `persons`) sont **supprimées** — les anciens documents liés conservent leur identité en `metadata.legacy_person` (migration 004). |
 | **Statuts document** | 4 états : `brouillon`, `en_attente_signature`, `actif`, `archive` (contrainte CHECK en base ; hors liste → 422). |
 | **search_status** | `pending` → `indexed` \| `failed` \| `skipped` — état d'ingestion recherche du worker (extraction texte/OCR puis sync Meilisearch). |
-| **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé, clôture de fiche. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
+| **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
 | **Metadata JSONB** | Objet JSON libre, **profondeur ≤ 3**, **clés ≤ 64 caractères** (G14 : comptés en CARACTÈRES, pas en bytes — un multibyte ne raccourcit pas la borne), sérialisation ≤ `GED_METADATA_MAX_BYTES` (défaut 8192). Hors règles → 422, jamais panic. Filtre containment côté liste : `meta=<JSON>` → `metadata @> <JSON>`. |
 | **Versioning** | Champ `parent_document_id` (upload avenant) : chaîne insert-only. Garde anti-cycle défensive plafonnée à 100 maillons → 422 « Cycle de versions détecté », jamais de boucle infinie. |
 | **Dédoublonnage** | SHA-256 par fichier : tout le batch est refusé **409** si un hash existe déjà en base (hors soft-deleted). |
@@ -517,7 +518,6 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
 ```json
 {
   "id": "0d7c2e3a-…",
-  "person_id": "a1b2c3d4-…",
   "type_id": "e5f6a7b8-…",
   "titre": "Contrat 2026",
   "filename": "contrat_martin.pdf",
@@ -534,12 +534,22 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
   "search_status": "indexed",
   "retention_until": "2031-12-31",
   "metadata": {"numero": "C-2026-042"},
-  "person_nom": "Martin",
-  "person_prenom": "Claire",
+  "extKind": "client",
+  "extId": "philia-client-042",
+  "extNom": "Martin",
+  "extPrenom": "Claire",
+  "personName": "Martin Claire",
   "type_code": "contrat",
   "type_libelle": "Contrat"
 }
 ```
+
+> `extKind`/`extId`/`extNom`/`extPrenom` portent l'identité externe (clés
+> camelCase, miroir du lookup `/api/persons/lookup`) et `personName` est la
+> concaténation `extNom + " " + extPrenom` — tous `null` pour un document
+> **général** (aucune identité). Le snapshot nom/prénom est écrit par le
+> serveur lors de la résolution ; il suit les changements amont via la
+> propagation du cache.
 
 ### Déposer des documents
 
@@ -555,13 +565,23 @@ POST /api/documents
 |-------|------|--------|-------------|
 | `files` | file | ✅ (1..=10) | Fichiers (≤ `GED_MAX_FILE_SIZE_BYTES`, 50 Mo par défaut) |
 | `type_id` | string | ✅ | Type de document (404 « Type introuvable ») |
-| `person_id` | string | ❌ | Fiche liée ; absent → document **général** (exige un type `applies_to=both`) |
+| `ext_kind` | string | ❌ | Kind de l'identité externe : `client` \| `salarie` — **ensemble avec `ext_id` ou absent avec** (422 « ext_kind et ext_id doivent être fournis ensemble ») ; absent → document **général** (exige un type `applies_to=both`) |
+| `ext_id` | string | ❌ | Id amont de l'identité (résolution serveur, voir ci-dessous) |
 | `titre` | string | ❌ | Défaut : nom du fichier |
 | `notes` | string | ❌ | Notes libres |
 | `date_debut` | string | ❌ | Date ISO `YYYY-MM-DD` |
 | `date_fin` | string | ❌ | Date ISO `YYYY-MM-DD` |
 | `metadata` | string | ❌ | Objet JSON (règles ci-dessus) |
 | `parent_document_id` | string | ❌ | Parent de version (avenant) |
+
+> **Résolution de l'identité (serveur, fail-closed)** : quand `ext_kind`+`ext_id`
+> sont fournis, le serveur les résout **lui-même** — 1) proxy-metier
+> `resolve_by_id` → snapshot nom/prénom frais ; 2) proxy injoignable → cache
+> local `person_cache` → snapshot en cache ; 3) identité inconnue → 422 ;
+> 4) proxy injoignable **et** absente du cache → 422. Les champs client
+> `ext_nom`/`ext_prenom`, s'ils étaient envoyés, sont **ignorés** (le snapshot
+> n'est jamais accepté du client) — jamais de document rattaché à une identité
+> non vérifiée.
 
 **Réponse** `201 Created` — tableau nu des `DocumentItem` créés (ordre de dépôt conservé)
 
@@ -574,9 +594,9 @@ POST /api/documents
 | Code | Body (`{"detail": …}`) |
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
-| `404` | « Type introuvable » / « Fiche introuvable » |
+| `404` | « Type introuvable » |
 | `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé · `{"detail": "Le lot contient des fichiers identiques", "existing_document_id": []}` — deux fichiers identiques DANS le même lot (G12, rien d'écrit) |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « Type incohérent : « code » ne s'applique pas aux fiches {kind} », « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue côté proxy-metier », « Identité non vérifiable : proxy-metier injoignable et identité absente du cache local », « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité externe), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**
@@ -586,7 +606,8 @@ curl -X POST http://localhost:46903/api/documents \
   -H "Authorization: Bearer $TOKEN" \
   -F "files=@contrat.pdf;type=application/pdf" \
   -F "type_id=e5f6a7b8-…" \
-  -F "person_id=a1b2c3d4-…" \
+  -F "ext_kind=client" \
+  -F "ext_id=philia-client-042" \
   -F "titre=Contrat 2026" \
   -F "date_debut=2026-01-15" \
   -F 'metadata={"numero":"C-2026-042"}'
@@ -604,13 +625,13 @@ GET /api/documents
 
 | Paramètre | Type | Défaut | Description |
 |-----------|------|--------|-------------|
-| `person_id` | string | — | Documents d'une fiche |
+| `ext_id` | string | — | Documents d'une identité externe (id amont exact) |
 | `type_id` | string | — | Documents d'un type |
 | `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |
-| `q` | string | — | Contient (ILIKE) sur titre, filename, nom+prénom |
+| `q` | string | — | Contient (ILIKE) sur titre, filename, nom+prénom (snapshot de l'identité externe) |
 | `meta` | string | — | JSON de containment : `meta={"numero":"C-2026-042"}` → `metadata @> JSON` (JSON invalide → 422 « Meta invalide ») |
 | `domain` | string | — | Domaine métier du type : `rh` \| `medicosocial` \| `both` (422 sinon) — **intersecté à l'habilitation** : un user rh demandant `domain=medicosocial` obtient une liste vide |
-| `person_kind` | string | — | Kind de la fiche liée : `client` \| `salarie` (422 sinon) — les documents généraux (sans fiche) sortent du filtre |
+| `ext_kind` | string | — | Kind de l'identité externe : `client` \| `salarie` (422 sinon) — les documents généraux (sans identité) sortent du filtre |
 | `page` | int | 1 | Numéro de page |
 | `page_size` | int | 20 | Par page (cap 100 silencieux) |
 
@@ -641,16 +662,17 @@ GET /api/documents/search
 | `type_code` | string | Facette type (ex. `contrat`) |
 | `domain` | string | Facette domaine (`rh` \| `medicosocial` — `both` n'est pas une valeur d'index) |
 | `status` | string | Facette statut document |
-| `person_id` | string | Documents d'une fiche |
-| `person_kind` | string | `client` \| `salarie` — le **param API** reste `person_kind` ; l'attribut **indexé** Meili correspondant est `kind` (conformité spec v2 §7 : filtre envoyé à l'index sous `kind = "…"`) |
+| `ext_id` | string | Documents d'une identité externe (id amont exact — **param API = attribut indexé**, même nom) |
+| `ext_kind` | string | `client` \| `salarie` — **param API = attribut indexé**, même nom (`ext_kind` a remplacé l'ancien attribut de fiche `kind`) |
 | `page` / `page_size` | int | Défaut 1 / 20, cap 100 |
 
 > **`attributesToRetrieve`** : la recherche ne rapatrie JAMAIS `text_content`
-> (liste fixe : `id`, `titre`, `filename`, `person_id`, `person_name`, `kind`,
+> (liste fixe : `id`, `titre`, `filename`, `ext_id`, `person_name`, `ext_kind`,
 > `type_code`, `type_libelle`, `domain`, `status`, `date_debut`, `date_fin`,
 > `retention_until`, `created_at`) — le texte sert au matching mais reste en
 > base (source de vérité), évitant jusqu'à 2 Mo/doc × 20 hits de transfert
-> inutile.
+> inutile. `person_name` est le snapshot concaténé (ext_nom + ext_prenom)
+> indexé pour la recherche.
 
 **Réponse** `200 OK`
 
@@ -670,9 +692,71 @@ GET /api/documents/search
 ```
 
 > **Repli dégradé** : Meilisearch absent/HS/timeout → la même route répond via la
-> requête SQL de liste (mêmes filtres — `domain` et `person_kind` compris,
+> requête SQL de liste (mêmes filtres — `domain` et `ext_kind` compris,
 > `q` en ILIKE), `facets: {}` et
 > **`degraded: true`** — jamais de 500.
+
+### Rechercher une identité externe (lookup)
+
+```http
+GET /api/persons/lookup?q=&kind=&limit=
+```
+
+**Rôle minimum** : `manager` — recherche d'identités externes Philia via
+proxy-metier (alimente le champ de recherche du formulaire d'upload ; le CRUD
+fiches `/api/persons*` n'existe plus, ce lookup est la seule route `persons`).
+
+**Paramètres de requête**
+
+| Paramètre | Type | Défaut | Description |
+|-----------|------|--------|-------------|
+| `q` | string | — | Requête (nom/prénom) — **2 caractères minimum** (422 « Recherche trop courte (2 caractères minimum) » sinon) |
+| `kind` | string | — | Filtre optionnel : `client` \| `salarie` (422 « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » sinon) |
+| `limit` | int | 15 | 1..50 — borné silencieusement (cap 50) |
+
+**Réponse** `200 OK` — proxy-metier joignable (`degraded: false`, données
+fraîches) ; **chaque lookup réussi alimente le cache** `person_cache` :
+
+```json
+{
+  "degraded": false,
+  "results": [
+    {
+      "kind": "client",
+      "extId": "philia-client-042",
+      "nom": "Martin",
+      "prenom": "Claire",
+      "ville": "Lyon",
+      "dateNaissance": "1954-03-02",
+      "telephone": "06 12 34 56 78",
+      "agencyId": "AGG-LYON-1",
+      "cachedAt": null
+    }
+  ]
+}
+```
+
+> **Repli dégradé** : proxy-metier injoignable → lecture seule du cache local
+> `person_cache` avec **`"degraded": true`** (jamais 500, aucune écriture) —
+> `cachedAt` renseigné (RFC3339) et `telephone` toujours `null` (pas de
+> colonne en cache : donnée trop volatile, jamais servie en dégradé).
+> Un `q` tout-chiffres interroge aussi `ext_id` en égalité exacte.
+
+**Erreurs possibles**
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `401` | Token manquant/invalide (byte-exact hub-client) |
+| `403` | « Rôle insuffisant. Requis: manager, Actuel: user » (byte-exact hub-client) |
+| `422` | « Recherche trop courte (2 caractères minimum) » · « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » |
+| `500` | Erreur DB (lecture/écriture cache) — le repli dégradé ne masque jamais une panne de base |
+
+**Exemple avec cURL**
+
+```bash
+curl -H "Authorization: Bearer $MANAGER_TOKEN" \
+  "http://localhost:46903/api/persons/lookup?q=martin&kind=client&limit=15"
+```
 
 ### Détail d'un document
 
@@ -747,10 +831,15 @@ PUT /api/documents/{id}
 | Champ | Sémantique |
 |-------|------------|
 | `titre` | absent = inchangé · `null`/`""` interdit vide (422) |
-| `date_debut`, `date_fin`, `notes`, `person_id`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement |
+| `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement |
 | `status` | 4 états (hors liste → 422 shape enum) |
 | `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |
 | `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL |
+
+> Le rattachement identité **n'est pas modifiable par PUT** — il se pose à
+> l'upload (`ext_kind`/`ext_id` ne sont pas des champs PUT ; une version
+> chaînée porte les champs `ext_*` de SON propre dépôt, sans héritage du
+> parent).
 
 Un changement de `date_debut`/`date_fin`/`type_id` recalcule automatiquement
 `retention_until` (formulaire canonique) — un PUT metadata/status seul n'écrase
@@ -759,9 +848,10 @@ jamais une prolongation manuelle.
 **Réponse** `200 OK` : `DocumentItem` à jour (relecture JOIN).
 
 **Erreurs possibles** : `403` document courant **ou** type cible hors domaine ·
-`404` document/type/fiche introuvable · `422` date invalide, statut hors enum,
-`retention_until` non future, metadata hostile, titre vide, type incohérent avec
-la fiche.
+`404` document/type introuvable · `422` date invalide, statut hors enum,
+`retention_until` non future, metadata hostile, titre vide, type incohérent
+avec le kind de l'identité (message historique « … ne s'applique pas aux
+fiches {kind} »).
 
 ### Changer le statut
 
@@ -969,7 +1059,6 @@ recherches restent en repli SQL dégradé).
       "document_id": "…",
       "titre": "Justificatif 2024",
       "filename": "justif.pdf",
-      "person_id": "…",
       "sha256": "…",
       "retention_until": "2027-01-15",
       "purged_at": "2027-01-15T03:00:00+00:00",
@@ -982,7 +1071,9 @@ recherches restent en repli SQL dégradé).
 }
 ```
 
-(`stored_path` volontairement absent du journal — la ligne documents a disparu.)
+(`stored_path` volontairement absent du journal — la ligne documents a disparu ;
+`person_id` n'y figure plus depuis la suppression des fiches — la purge
+journalise des documents, pas des fiches.)
 
 ### Codes d'erreur GED v2
 
@@ -990,11 +1081,11 @@ recherches restent en repli SQL dégradé).
 |------|---------------|
 | `401` | Token manquant/invalide (byte-exact hub-client) |
 | `403` | Rôle insuffisant (byte-exact hub-client) **ou** « Domaine non habilité » (cloisonnement) |
-| `404` | Document / type / fiche / share introuvable (soft-deleted inclus) |
+| `404` | Document / type / share introuvable (soft-deleted inclus) |
 | `409` | Dédoublonnage SHA-256 (`existing_document_id`), habilitation déjà présente, type utilisé par des documents |
-| `422` | Validation : dates, metadata hostile, statut hors enum, `retention_until` non future, cohérence type/fiche, parent/versioning, JSON `meta` invalide |
+| `422` | Validation : dates, metadata hostile, statut hors enum, `retention_until` non future, cohérence type/kind de l'identité, rattachement `ext_kind`/`ext_id` (ensemble ou résolution serveur échouée), parent/versioning, JSON `meta` invalide, lookup (`q` trop courte, `kind` invalide) |
 | `500` | Erreur serveur (Meili HS sur les routes ADMIN de recherche uniquement — `/search` utilisateur bascule en `degraded`) |
-| `503` | FileTransfert injoignable |
+| `503` | FileTransfert injoignable (partage) — **proxy-metier n'émet jamais de 503** : lookup et upload basculent en repli cache / 422 |
 
 **Exemples avec cURL**
 
@@ -1002,6 +1093,16 @@ recherches restent en repli SQL dégradé).
 # Recherche à facettes (utilisateur habilité RH)
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:46903/api/documents/search?q=contrat&domain=rh&page=1"
+
+# Documents d'une identité externe (liste + recherche)
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents?ext_kind=client&ext_id=philia-client-042"
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:46903/api/documents/search?ext_kind=client"
+
+# Lookup d'identités externes (manager) — alimente le cache
+curl -H "Authorization: Bearer $MANAGER_TOKEN" \
+  "http://localhost:46903/api/persons/lookup?q=martin&kind=client"
 
 # Filtrage metadata (containment JSONB)
 curl -H "Authorization: Bearer $TOKEN" \
