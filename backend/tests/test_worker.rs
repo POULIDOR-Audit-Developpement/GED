@@ -21,6 +21,10 @@
 //!   extrait ; mime non PDF/image → `Skipped`. Skip gracieux si
 //!   `pdftotext` absent de l'hôte (rejeu in-container via verify-feature,
 //!   poppler/tesseract installés par le Dockerfile).
+//! - lease de jobs (vague 2) : claim instance-scopé pose `claimed_by` +
+//!   `lease_until` futur ; bail expiré ou NULL → re-claimable, bail valide
+//!   → protégé ; boot sans reset global (les running d'autres instances
+//!   restent en vol).
 //!
 //! PostgreSQL réel jetable, skip gracieux sans `HUB_TEST_DATABASE_URL`.
 
@@ -34,7 +38,7 @@ use common::{
     state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
-use ged_am::worker::{claim_job, claim_jobs, enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention};
+use ged_am::worker::{boot_worker, claim_job, claim_jobs, enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -118,6 +122,31 @@ async fn insert_job(ctx: &Ctx, document_id: &str, job_type: &str, backdate_hours
     .execute(&ctx.state.pool)
     .await
     .expect("INSERT direct job");
+    id
+}
+
+/// INSERT direct d'un job 'running' avec lease explicite — simulation d'un
+/// job pris par une instance (éventuellement étrangère) : `claimed_by` +
+/// `lease_until` posés à l'INSERT (`lease_until=None` = orphelin 0.5.x,
+/// lignes existantes sans lease après migration 005).
+async fn insert_running_job(
+    ctx: &Ctx,
+    document_id: &str,
+    claimed_by: &str,
+    lease_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type, state, claimed_by, lease_until) \
+         VALUES ($1, $2, 'extract', 'running', $3, $4)",
+    )
+    .bind(&id)
+    .bind(document_id)
+    .bind(claimed_by)
+    .bind(lease_until)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct job running");
     id
 }
 
@@ -232,12 +261,12 @@ async fn claim_is_exclusive_and_ordered() {
 // jobs par cycle (SKIP LOCKED conservé) + traitement concurrent borné
 // ---------------------------------------------------------------------------
 
-/// `claim_jobs(pool, limit)` : le claim batch reprend le SQL canonique du
-/// claim unitaire (`FOR UPDATE SKIP LOCKED`, ordre `created_at`, backoff
-/// `attempts * 10 s`) en une SEULE requête `UPDATE … WHERE id IN (SELECT …
-/// LIMIT $1 …)` — deux claimants concurrents ne prennent jamais le même
-/// job, un job 'running' n'est plus claimable, les plus anciens sortent
-/// d'abord.
+/// `claim_jobs(pool, instance_id, lease_secs, limit)` : le claim batch
+/// reprend le SQL canonique du claim unitaire (`FOR UPDATE SKIP LOCKED`,
+/// ordre `created_at`, backoff `attempts * 10 s`) en une SEULE requête
+/// `UPDATE … WHERE id IN (SELECT … LIMIT $1 …)` — deux claimants concurrents
+/// ne prennent jamais le même job, un job 'running' à bail valide n'est plus
+/// claimable, les plus anciens sortent d'abord.
 #[tokio::test]
 async fn claim_jobs_batch_exclusive_and_ordered() {
     let Some(ctx) = mount().await else { return };
@@ -250,7 +279,7 @@ async fn claim_jobs_batch_exclusive_and_ordered() {
     }
 
     // 1. Batch de 3 → EXACTEMENT les 3 plus anciens, dans l'ordre.
-    let batch = claim_jobs(&ctx.state.pool, 3).await;
+    let batch = claim_jobs(&ctx.state.pool, "test-instance", 900, 3).await;
     let ids: Vec<&str> = batch.iter().map(|(id, _, _, _)| id.as_str()).collect();
     assert_eq!(
         ids,
@@ -258,14 +287,17 @@ async fn claim_jobs_batch_exclusive_and_ordered() {
         "batch = les plus anciens d'abord : {ids:?}"
     );
 
-    // 2. Exclusivité : les 3 'running' sont sautés → seul le 4e sort.
-    let again = claim_jobs(&ctx.state.pool, 3).await;
+    // 2. Exclusivité : les 3 'running' (bail 900 s valide) sont sautés →
+    //    seul le 4e sort.
+    let again = claim_jobs(&ctx.state.pool, "test-instance", 900, 3).await;
     let ids2: Vec<&str> = again.iter().map(|(id, _, _, _)| id.as_str()).collect();
     assert_eq!(ids2, vec![jobs[3].as_str()], "SKIP LOCKED : {ids2:?}");
 
-    // 3. Puis plus rien (les 4 sont running).
+    // 3. Puis plus rien (les 4 sont running, baux valides).
     assert!(
-        claim_jobs(&ctx.state.pool, 3).await.is_empty(),
+        claim_jobs(&ctx.state.pool, "test-instance", 900, 3)
+            .await
+            .is_empty(),
         "aucun pending restant"
     );
 
@@ -274,17 +306,20 @@ async fn claim_jobs_batch_exclusive_and_ordered() {
         reset_pending(&ctx, job).await;
     }
     assert!(
-        claim_jobs(&ctx.state.pool, 0).await.is_empty(),
+        claim_jobs(&ctx.state.pool, "test-instance", 900, 0)
+            .await
+            .is_empty(),
         "limit=0 : rien n'est claimé"
     );
 
     ctx.teardown().await;
 }
 
-/// `run_batch(state, batch_size, concurrency)` : UN cycle avale TOUTE la
-/// file sous `batch_size` (dépôt massif : plus 1 job/poll), les jobs du
-/// batch sont traités sous sémaphore (concurrency), le backoff reste
-/// effectif et `batch_size` borne le cycle (les plus anciens d'abord).
+/// `run_batch(state, instance_id, lease_secs, batch_size, concurrency)` :
+/// UN cycle avale TOUTE la file sous `batch_size` (dépôt massif : plus 1
+/// job/poll), les jobs du batch sont traités sous sémaphore (concurrency),
+/// le backoff reste effectif et `batch_size` borne le cycle (les plus
+/// anciens d'abord).
 #[tokio::test]
 async fn run_batch_drains_pending_in_one_cycle() {
     let Some(ctx) = mount().await else { return };
@@ -297,7 +332,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
     }
 
     // Un cycle (batch 8 > 5) traite TOUTE la file.
-    let processed = run_batch(&ctx.state, 8, 2).await;
+    let processed = run_batch(&ctx.state, "test-instance", 900, 8, 2).await;
     assert_eq!(processed, 5, "un cycle avale les 5 pending");
     for job in &jobs {
         let (state, attempts, _) = job_row(&ctx, job).await;
@@ -307,7 +342,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
 
     // Backoff intact : re-queués à l'instant → aucun re-claim immédiat.
     assert_eq!(
-        run_batch(&ctx.state, 8, 2).await,
+        run_batch(&ctx.state, "test-instance", 900, 8, 2).await,
         0,
         "backoff attempts*10 s après le drain"
     );
@@ -318,7 +353,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
     for job in &jobs {
         reset_pending(&ctx, job).await;
     }
-    let processed = run_batch(&ctx.state, 2, 2).await;
+    let processed = run_batch(&ctx.state, "test-instance", 900, 2, 2).await;
     assert_eq!(processed, 2, "batch_size borne le nombre de jobs du cycle");
     // attempts est CUMULATIF : après le drain initial chaque job est à 1 ;
     // le batch borné re-traite SEULEMENT les 2 plus anciens → 2, les 3
@@ -352,6 +387,166 @@ fn worker_knobs_parse_env() {
     );
     assert_eq!(parse_usize_env(Some("1000"), 8, 1, 100), 100, "borné au max");
     assert_eq!(parse_usize_env(Some("3"), 8, 1, 100), 3, "valeur dans les bornes");
+}
+
+// ---------------------------------------------------------------------------
+// Lease de jobs (vague 2 « montée en charge », migration 005) — claim
+// instance-scopé, reprise par bail expiré, boot SANS reset global
+// ---------------------------------------------------------------------------
+
+/// `claim_jobs(pool, "inst-a", 900, 1)` : le claim pose `claimed_by` +
+/// `lease_until` DANS LE FUTUR (bail ≈ lease_secs) — deux instances ne
+/// travaillent jamais le même job tant que le bail tient (ownership
+/// visible en base, jamais purgée : diagnostic).
+#[tokio::test]
+async fn claim_sets_owner_and_lease() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "lease/owner.pdf").await;
+    let job = insert_job(&ctx, &doc, "extract", 0).await;
+
+    let claimed = claim_jobs(&ctx.state.pool, "inst-a", 900, 1).await;
+    let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    assert_eq!(ids, vec![job.as_str()], "le job pending est claimé : {ids:?}");
+
+    let (claimed_by, lease_until): (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT claimed_by, lease_until FROM jobs WHERE id = $1")
+            .bind(&job)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture job");
+    assert_eq!(claimed_by.as_deref(), Some("inst-a"), "claimed_by posé");
+    let lease = lease_until.expect("lease_until posé au claim");
+    let now = chrono::Utc::now();
+    assert!(lease > now, "lease_until dans le futur : {lease}");
+    assert!(
+        lease <= now + chrono::Duration::seconds(905),
+        "bail ≈ lease_secs (900 s + marge scheduling) : {lease}"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Job 'running' d'une instance à bail EXPIRÉ (instance crashée ou hangée)
+/// → re-claimable par une AUTRE instance (id distinct), qui devient la
+/// nouvelle propriétaire en base.
+#[tokio::test]
+async fn expired_lease_reclaimable() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "lease/expired.pdf").await;
+    let job = insert_running_job(
+        &ctx,
+        &doc,
+        "old",
+        Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+    )
+    .await;
+
+    let claimed = claim_jobs(&ctx.state.pool, "inst-b", 900, 1).await;
+    let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    assert_eq!(ids, vec![job.as_str()], "bail expiré → re-claimable : {ids:?}");
+
+    let (claimed_by,): (Option<String>,) =
+        sqlx::query_as("SELECT claimed_by FROM jobs WHERE id = $1")
+            .bind(&job)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture job");
+    assert_eq!(claimed_by.as_deref(), Some("inst-b"), "propriété transférée");
+
+    ctx.teardown().await;
+}
+
+/// Job 'running' d'une AUTRE instance à bail VALIDE → NON claimable : le
+/// bail protège le job en vol (zéro collision entre instances saines).
+#[tokio::test]
+async fn valid_lease_protects() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "lease/valid.pdf").await;
+    let _job = insert_running_job(
+        &ctx,
+        &doc,
+        "other",
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+    )
+    .await;
+
+    let claimed = claim_jobs(&ctx.state.pool, "me", 900, 1).await;
+    assert!(
+        claimed.is_empty(),
+        "bail valide d'une autre instance : NON claimable"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Orphelin d'un déploiement 0.5.x (upgrade) : job 'running' SANS lease
+/// (les lignes existantes ont `lease_until` NULL après migration 005) →
+/// claimable immédiatement (ruling contrôleur : reprise sans attendre un
+/// bail qui n'existe pas — le reset global au boot n'existe plus).
+#[tokio::test]
+async fn null_lease_running_reclaimable() {
+    let Some(ctx) = mount().await else { return };
+    let doc = insert_document(&ctx, "lease/null.pdf").await;
+    let job = insert_running_job(&ctx, &doc, "old", None).await;
+
+    let claimed = claim_jobs(&ctx.state.pool, "inst-b", 900, 1).await;
+    let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    assert_eq!(ids, vec![job.as_str()], "running sans lease → claimable : {ids:?}");
+
+    let (claimed_by,): (Option<String>,) =
+        sqlx::query_as("SELECT claimed_by FROM jobs WHERE id = $1")
+            .bind(&job)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture job");
+    assert_eq!(claimed_by.as_deref(), Some("inst-b"), "propriété transférée");
+
+    ctx.teardown().await;
+}
+
+/// Le boot ([`boot_worker`]) ne reset PLUS les jobs 'running' (reset
+/// global supprimé — vague 2) : le job running d'une autre instance à bail
+/// valide reste 'running'. Le backfill extraction reste effectif : doc
+/// pending sans job → 1 job créé, et le doc du job étranger (déjà en vol)
+/// n'est PAS dupliqué.
+#[tokio::test]
+async fn boot_does_not_reset_foreign_running() {
+    let Some(ctx) = mount().await else { return };
+    let doc_foreign = insert_document(&ctx, "boot/foreign.pdf").await;
+    let foreign = insert_running_job(
+        &ctx,
+        &doc_foreign,
+        "other-instance",
+        Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+    )
+    .await;
+    // Doc pending SANS job extract : le backfill du boot doit l'enqueuer.
+    let doc_backfill = insert_document(&ctx, "boot/backfill.pdf").await;
+
+    let created = boot_worker(&ctx.state.pool).await;
+    assert_eq!(created, 1, "backfill : le doc sans job est en file : {created}");
+
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM jobs WHERE id = $1")
+        .bind(&foreign)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture job étranger");
+    assert_eq!(
+        state, "running",
+        "boot SANS reset global : le running d'une autre instance reste en vol"
+    );
+    assert_eq!(
+        extract_job_count(&ctx, &doc_foreign).await,
+        1,
+        "job extract déjà en vol : pas de doublon de backfill"
+    );
+    assert_eq!(
+        extract_job_count(&ctx, &doc_backfill).await,
+        1,
+        "backfill enqueue toujours les docs pending sans job"
+    );
+
+    ctx.teardown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -819,7 +1014,7 @@ async fn bench_ingestion_throughput() {
     let started = std::time::Instant::now();
     let mut batched_jobs = 0usize;
     loop {
-        let processed = run_batch(&ctx.state, 8, 2).await;
+        let processed = run_batch(&ctx.state, "test-instance", 900, 8, 2).await;
         if processed == 0 {
             break;
         }

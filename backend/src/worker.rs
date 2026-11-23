@@ -6,17 +6,22 @@
 //! JAMAIS de la vitesse des subprocess poppler/tesseract).
 //!
 //! Boucle ([`spawn`], no-op si `GED_WORKER_ENABLED=0`) :
-//! 1. boot : reset des jobs 'running' orphelins d'un crash (→ 'pending',
-//!    immédiatement re-claimables) puis PREMIER passage du sweep rétention
-//!    — stateless, rejoué toutes les 24 h (aucune table d'état, ruling 2) ;
+//! 1. boot : backfill extraction (documents hérités sans job, [`boot_worker`])
+//!    puis PREMIER passage du sweep rétention — stateless, rejoué toutes les
+//!    24 h (aucune table d'état, ruling 2) ;
 //! 2. claim d'UN BATCH de jobs ([`claim_jobs`] : `FOR UPDATE SKIP LOCKED`
 //!    — exclusif entre workers concurrents, ordre `created_at`, backoff
-//!    `attempts * 10 s`), traitement CONCURRENT borné ([`run_batch`] :
-//!    sémaphore tokio — tesseract est CPU-bound), sleep
+//!    `attempts * 10 s`, LEASE instance-scopé : bail `claimed_by` +
+//!    `lease_until` posé à chaque claim, un job 'running' à bail expiré —
+//!    ou sans bail, orphelin 0.5.x — est re-claimable par n'importe quelle
+//!    instance, PLUS de reset global au boot), traitement CONCURRENT borné
+//!    ([`run_batch`] : sémaphore tokio — tesseract est CPU-bound), sleep
 //!    `ged_worker_poll_ms`. Batch-claimer (vague 1 « ingestion ») : un
 //!    dépôt initial massif n'attend plus 1 job par poll — knobs
-//!    `GED_WORKER_BATCH_SIZE` (défaut 8, borné 1..=100) et
-//!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8), lus côté app.
+//!    `GED_WORKER_BATCH_SIZE` (défaut 8, borné 1..=100),
+//!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8),
+//!    `GED_WORKER_LEASE_SECONDS` (défaut 900, borné 60..=3600) et
+//!    `GED_WORKER_INSTANCE_ID` (défaut hostname), lus côté app.
 //!
 //! Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path`),
 //! extraction embarquée ([`crate::extraction`]) puis `text_content` +
@@ -29,9 +34,9 @@
 //! intact).
 //!
 //! `claim_job` / `run_once` (UN job, run « manuel de la boucle ») et
-//! `claim_jobs` / `run_batch` (batch production) sont `pub` pour le
-//! harness d'intégration — en production seul [`spawn`] est appelé
-//! (main.rs).
+//! `claim_jobs` / `run_batch` (batch production, lease instance-scopé)
+//! sont `pub` pour le harness d'intégration — en production seul [`spawn`]
+//! est appelé (main.rs).
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -72,8 +77,9 @@ pub fn spawn(state: Arc<AppState>) {
 /// par construction (tout est `Err(String)`), mais l'isolation est
 /// structurelle : une panic future (régression, dépendance) ne tuerait
 /// ni l'ingestion ni le sweep RGPD. Sur panic : log + `None` (le job
-/// `running` courant sera repris au boot par l'orphan-reset ; le sweep
-/// repartira au prochain tick 24 h) et la boucle CONTINUE.
+/// `running` courant sera repris à l'expiration de son bail par n'importe
+/// quelle instance ; le sweep repartira au prochain tick 24 h) et la
+/// boucle CONTINUE.
 async fn isolated<T>(future: AssertUnwindSafe<impl Future<Output = T>>) -> Option<T> {
     match future.catch_unwind().await {
         Ok(value) => Some(value),
@@ -129,28 +135,51 @@ pub async fn enqueue_pending_backfill(pool: &sqlx::PgPool) -> usize {
     }
 }
 
-/// Boucle infinie du worker : boot (orphelins + backfill extraction + sweep),
-/// puis claim / traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché
+/// Boot du worker (vague 2) : backfill extraction UNIQUEMENT — le reset
+/// orphelin global d'antan (`UPDATE jobs SET state='pending' WHERE
+/// state='running'`) est SUPPRIMÉ, remplacé par la reprise par bail expiré
+/// dans [`claim_jobs`] : un job d'une instance crashée est repris
+/// automatiquement par n'importe quelle instance dès l'expiration du bail,
+/// SANS repartir en vol les jobs 'running' des instances saines (que le
+/// reset global écrasait, justement). Idempotent (NOT EXISTS). Retourne le
+/// nombre de jobs backfillés (tests/logs). `pub` : harness test_worker
+/// (production : appelé par [`worker_loop`]).
+pub async fn boot_worker(pool: &sqlx::PgPool) -> usize {
+    enqueue_pending_backfill(pool).await
+}
+
+/// Id d'instance du worker (vague 2) : `GED_WORKER_INSTANCE_ID`, défaut le
+/// hostname du container (env HOSTNAME posée par docker, repli
+/// /etc/hostname pour un run hors container) — porté par `claimed_by` à
+/// chaque claim, jamais purgé (diagnostic), ignoré par le reste du code.
+fn instance_id() -> String {
+    std::env::var("GED_WORKER_INSTANCE_ID")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| "ged-worker".to_string())
+}
+
+/// Boucle infinie du worker : boot (backfill extraction + sweep), puis
+/// claim / traitement / sleep `ged_worker_poll_ms`, sweep re-déclenché
 /// toutes les 24 h. Chaque tick (claim/process ET sweep) est isolé par
 /// [`isolated`] : aucun incident — erreur loggée OU panic — ne sort de
 /// la boucle (le worker ne crash jamais).
 async fn worker_loop(state: Arc<AppState>) {
     info!("worker GED démarré");
 
-    // Jobs 'running' restés d'un crash précédent → 'pending' : un job
-    // interrompu en vol est rejoué au boot (l'extraction est idempotente).
-    if let Err(err) =
-        sqlx::query("UPDATE jobs SET state='pending' WHERE state='running'")
-            .execute(&state.pool)
-            .await
-    {
-        error!("❌ Reset jobs orphelins : {err}");
-    }
-
     // Backfill extraction (review finale I3) : les documents hérités v1→v2
     // (pending sans job extract) rejoignent la file — idempotent (NOT
-    // EXISTS), un redémarrage ne duplique pas.
-    enqueue_pending_backfill(&state.pool).await;
+    // EXISTS), un redémarrage ne duplique pas. AUCUN reset des jobs
+    // 'running' (vague 2 : reprise par bail expiré dans [`claim_jobs`]).
+    boot_worker(&state.pool).await;
 
     // Premier passage immédiat (ruling 2), puis toutes les 24 h.
     let mut last_sweep = Instant::now();
@@ -182,15 +211,34 @@ async fn worker_loop(state: Arc<AppState>) {
     );
     let concurrency =
         parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(), 2, 1, 8);
+    // Lease (vague 2) : GED_WORKER_LEASE_SECONDS (défaut 900, borné
+    // 60..=3600 — le traitement le plus long observé ≈ 25 min pour un PDF
+    // de 50 pages : calibrer le bail ou accepter une seule reprise) et
+    // GED_WORKER_INSTANCE_ID (défaut hostname) — lus au démarrage de la
+    // boucle (l'env est stable en runtime), parse défensif
+    // [`parse_usize_env`] (config hostile → défauts, jamais bail absurde).
+    let lease_secs =
+        parse_usize_env(std::env::var("GED_WORKER_LEASE_SECONDS").ok().as_deref(), 900, 60, 3600)
+            as u64;
+    let instance = instance_id();
     info!(
-        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms",
+        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms, \
+         instance={instance}, lease={lease_secs} s",
         state.cfg.ged_worker_poll_ms
     );
 
     loop {
         // Tick claim/process — panic isolée par itération (plan) : log +
-        // reprise, les jobs 'running' en vol seront repris au boot.
-        let _ = isolated(AssertUnwindSafe(run_batch(&state, batch_size, concurrency))).await;
+        // reprise, les jobs 'running' en vol seront repris à l'expiration
+        // de leur bail par n'importe quelle instance.
+        let _ = isolated(AssertUnwindSafe(run_batch(
+            &state,
+            &instance,
+            lease_secs,
+            batch_size,
+            concurrency,
+        )))
+        .await;
         tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
         if last_sweep.elapsed() >= SWEEP_INTERVAL {
             // Tick sweep RGPD — même isolation (une panic ici ne doit pas
@@ -244,13 +292,27 @@ pub async fn claim_job(pool: &sqlx::PgPool) -> Option<(String, String, String, i
     .flatten()
 }
 
-/// Claim EXCLUSIF d'UN BATCH de jobs pending — même SQL canonique que
-/// [`claim_job`] (`FOR UPDATE SKIP LOCKED`, ordre `created_at`, backoff
-/// `attempts * 10 s`) en UNE requête `UPDATE … WHERE id IN (SELECT …
-/// LIMIT $1 … FOR UPDATE SKIP LOCKED) RETURNING` (pattern admin reindex,
-/// atomique au niveau statement). `limit <= 0` → vecteur vide (garde-fou
-/// config). `pub` : harness test_worker.
-pub async fn claim_jobs(pool: &sqlx::PgPool, limit: i64) -> Vec<(String, String, String, i32)> {
+/// Claim EXCLUSIF d'UN BATCH de jobs (vague 2 : LEASE instance-scopé) —
+/// même SQL canonique que [`claim_job`] (`FOR UPDATE SKIP LOCKED`, ordre
+/// `created_at`, backoff `attempts * 10 s`) en UNE requête `UPDATE … WHERE
+/// id IN (SELECT … LIMIT … FOR UPDATE SKIP LOCKED) RETURNING` (pattern
+/// admin reindex, atomique au niveau statement). Chaque job claimé reçoit
+/// `claimed_by = $instance_id` + un bail `lease_until = NOW() + lease_secs`
+/// ; le WHERE élargi re-claim aussi les jobs 'running' à bail EXPIRÉ
+/// (instance crashée/hangée) ou SANS bail (`lease_until IS NULL` — orphelins
+/// d'un déploiement 0.5.x pendant l'upgrade), un bail VALIDE protège le job
+/// en vol. Dépassement de lease = double traitement possible : l'extraction
+/// est idempotente (ré-écrit le même `text_content`), le sync re-push la
+/// même ligne Meili — risque assumé (spec vague 2 §2.2), calibré par
+/// `GED_WORKER_LEASE_SECONDS` (60..=3600), pas de heartbeat (complexité non
+/// justifiée). `limit <= 0` → vecteur vide (garde-fou config). `pub` :
+/// harness test_worker.
+pub async fn claim_jobs(
+    pool: &sqlx::PgPool,
+    instance_id: &str,
+    lease_secs: u64,
+    limit: i64,
+) -> Vec<(String, String, String, i32)> {
     if limit <= 0 {
         return Vec::new();
     }
@@ -262,12 +324,16 @@ pub async fn claim_jobs(pool: &sqlx::PgPool, limit: i64) -> Vec<(String, String,
     // < batch_size).
     let mut rows =
         sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
-            "UPDATE jobs SET state='running', updated_at=NOW() WHERE id IN ( \
+            "UPDATE jobs SET state='running', updated_at=NOW(), claimed_by=$1, \
+              lease_until=NOW()+make_interval(secs=>$2) WHERE id IN ( \
               SELECT id FROM jobs WHERE state='pending' \
               AND (attempts = 0 OR updated_at < NOW() - make_interval(secs => attempts * 10)) \
-              ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED) \
+              OR (state='running' AND (lease_until IS NULL OR lease_until < NOW())) \
+              ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING id, document_id, job_type, attempts, created_at",
         )
+        .bind(instance_id)
+        .bind(lease_secs as f64)
         .bind(limit)
         .fetch_all(pool)
         .await
@@ -290,16 +356,24 @@ pub fn parse_usize_env(raw: Option<&str>, default: usize, min: usize, max: usize
 }
 
 /// UN cycle de la boucle production : claim d'UN BATCH
-/// (`GED_WORKER_BATCH_SIZE`) + traitement CONCURRENT sous sémaphore tokio
-/// (`GED_WORKER_CONCURRENCY` — tesseract/pdftoppm sont CPU-bound, container
-/// api limité à 512M). Un dépôt initial massif n'attend plus 1 job par
-/// poll : la file est avalée par tranches de `batch_size`. Retourne le
-/// nombre de jobs pris en charge (claimés) — 0 = file vide ou backoff.
-/// Une panic dans un job est déjà isolée par tokio (JoinHandle Err), la
-/// boucle ne crash jamais ; le job en vol serait repris au boot
-/// (orphan-reset, l'extraction est idempotente).
-pub async fn run_batch(state: &Arc<AppState>, batch_size: usize, concurrency: usize) -> usize {
-    let jobs = claim_jobs(&state.pool, batch_size as i64).await;
+/// (`GED_WORKER_BATCH_SIZE`) sous lease instance-scopé
+/// (`GED_WORKER_INSTANCE_ID` / `GED_WORKER_LEASE_SECONDS`) + traitement
+/// CONCURRENT sous sémaphore tokio (`GED_WORKER_CONCURRENCY` —
+/// tesseract/pdftoppm sont CPU-bound, container api limité à 512M). Un
+/// dépôt initial massif n'attend plus 1 job par poll : la file est avalée
+/// par tranches de `batch_size`. Retourne le nombre de jobs pris en charge
+/// (claimés) — 0 = file vide ou backoff. Une panic dans un job est déjà
+/// isolée par tokio (JoinHandle Err), la boucle ne crash jamais ; le job
+/// en vol serait repris par n'importe quelle instance à l'expiration de
+/// son bail (l'extraction est idempotente).
+pub async fn run_batch(
+    state: &Arc<AppState>,
+    instance_id: &str,
+    lease_secs: u64,
+    batch_size: usize,
+    concurrency: usize,
+) -> usize {
+    let jobs = claim_jobs(&state.pool, instance_id, lease_secs, batch_size as i64).await;
     if jobs.is_empty() {
         return 0;
     }
