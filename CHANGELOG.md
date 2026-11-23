@@ -1,3 +1,23 @@
+## [0.5.1] - 23 novembre 2026
+
+### ⚡ Outillage — `make lint-classes` fonctionnel (rattrapage template)
+
+- La cible `make lint-classes` référençait `npm run lint:classes`, absent du
+  `package.json` de l'app (et `frontend/scripts/lint-classes.mjs` jamais copié
+  à l'instanciation depuis HUBapp_TEMPLATE_base) — la cible échouait depuis
+  l'origine (constat lors de la vague 1).
+- Rattrapage ciblé (miroir du template courant) : `frontend/scripts/
+  lint-classes.mjs` (zéro dépendance externe ; contrat HUBCSS/CASCADE :
+  classes JSX absentes du build seed `design-system/current/global.css` +
+  CSS applicatif, et resets universels hors `@layer`) + entrée npm
+  `lint:classes`.
+- Premier passage : 294 classes connues · 21 fichiers scannés · 60 utilisées —
+  ✅ aucune classe fantôme.
+- Pas de changement runtime (outillage dev uniquement) — pas de rebuild
+  d'image requis.
+
+---
+
 ## [0.5.0] - 23 novembre 2026
 
 ### ⚡ Vague 1 « ouverture » — BUG-01 type_code, ingestion batch, supervision deps
