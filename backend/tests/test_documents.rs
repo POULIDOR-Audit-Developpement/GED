@@ -37,9 +37,12 @@ use wiremock::MockServer;
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 22 clés exactes (les 15 colonnes documents + search_status/
-/// retention_until/metadata v2 Task 4 + person_* et type_* du JOIN) —
-/// `stored_path` JAMAIS exposé (shape unique, Tasks 8/10/11/12).
+/// DocumentItem : 24 clés exactes (colonnes documents exposées +
+/// search_status/retention_until/metadata v2 Task 4 + identité externe
+/// Task 5 : extKind/extId/extNom/extPrenom/personName — camelCase, miroir
+/// du lookup persons — + type_* du type) — `stored_path` JAMAIS exposé,
+/// `person_id`/`person_*` du JOIN persons disparus (shape unique, Tasks
+/// 8/10/11/12).
 fn assert_document_item_shape(item: &Value) {
     let obj = item.as_object().expect("objet DocumentItem");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -50,14 +53,16 @@ fn assert_document_item_shape(item: &Value) {
             "created_at",
             "date_debut",
             "date_fin",
+            "extId",
+            "extKind",
+            "extNom",
+            "extPrenom",
             "filename",
             "id",
             "metadata",
             "mime_type",
             "notes",
-            "person_id",
-            "person_nom",
-            "person_prenom",
+            "personName",
             "retention_until",
             "search_status",
             "sha256",
@@ -72,6 +77,7 @@ fn assert_document_item_shape(item: &Value) {
         ],
         "shape DocumentItem exacte : {item}"
     );
+    assert_eq!(obj.len(), 24, "set de clés épinglé (aucune extra) : {item}");
     assert!(
         obj.get("stored_path").is_none(),
         "stored_path jamais exposé : {item}"
@@ -82,6 +88,7 @@ fn assert_document_item_shape(item: &Value) {
 struct Ctx {
     router: axum::Router,
     state: Arc<AppState>,
+    key: rsa::RsaPrivateKey,
     manager: String,
     user: String,
     uploads: tempfile::TempDir,
@@ -116,6 +123,7 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
     Some(Ctx {
         router: app_router(state.clone()),
         state,
+        key,
         manager,
         user,
         uploads,
@@ -127,6 +135,11 @@ impl Ctx {
     async fn teardown(self) {
         self.state.pool.close().await;
         teardown_db(&self.db_name).await;
+    }
+
+    /// Token d'un sub/rôle arbitraire (fixtures de cloisonnement par sub).
+    fn token_for(&self, sub: &str, role: &str) -> String {
+        common::token_for(&self.key, sub, role)
     }
 }
 
@@ -176,6 +189,38 @@ fn expected_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// INSERT direct d'un document rattaché à une identité externe Philia
+/// (fixtures lecture Task 5 — l'upload typé arrive Task 6) : retourne l'id.
+async fn insert_ext_document(
+    ctx: &Ctx,
+    type_id: &str,
+    ext_kind: &str,
+    ext_id: &str,
+    nom: &str,
+    prenom: Option<&str>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
+         VALUES ($1, $2, $3, $3, $4, 'application/pdf', 10, $5, 'tester', \
+         'philia', $6, $7, $8, $9)",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(format!("Doc {ext_id}"))
+    .bind(format!("bulk/{id}.pdf"))
+    .bind("0".repeat(64))
+    .bind(ext_kind)
+    .bind(ext_id)
+    .bind(nom)
+    .bind(prenom)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document ext");
+    id
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +287,6 @@ async fn upload_single_document_201() {
     let item = &items[0];
     assert_document_item_shape(item);
 
-    assert_eq!(item["person_id"], person_id);
     assert_eq!(item["type_id"], SEED_CONTRAT);
     assert_eq!(item["titre"], "Contrat de Dupont");
     assert_eq!(item["filename"], "contrat-dupont.pdf");
@@ -253,8 +297,6 @@ async fn upload_single_document_201() {
     assert_eq!(item["date_fin"], "2027-01-01");
     assert_eq!(item["notes"], "Contrat initial signé");
     assert_eq!(item["uploaded_by"], "chef", "username Hub du token");
-    assert_eq!(item["person_nom"], "Dupont");
-    assert_eq!(item["person_prenom"], "Bernard");
     assert_eq!(item["type_code"], "contrat");
     assert_eq!(item["type_libelle"], "Contrat");
 
@@ -499,19 +541,16 @@ async fn streamed_upload_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// Liste — filtres combinables, q ILIKE sur le nom de PERSONNE
+// Liste — filtres combinables, q ILIKE sur le nom de l'identité externe,
+// filtre ext_id (Task 5 : lecture ext-based, fixtures SQL)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn list_filters_q_across_person_name() {
+async fn list_filters_q_ext_name_and_ext_id() {
     let Some(ctx) = mount(&[]).await else { return };
-    let dupont_id = create_person(&ctx, "client", "Dupont", "Bernard").await;
-    let martin_id = create_person(&ctx, "salarie", "Martin", "Claire").await;
-
-    let (_, body) = upload_one(&ctx, Some(&dupont_id), SEED_CONTRAT, "contrat-b.pdf", b"b1").await;
-    let contrat_dupont = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (_, body) = upload_one(&ctx, Some(&martin_id), SEED_DIPLOME, "diplome-c.pdf", b"c1").await;
-    let diplome_martin = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let dupont_id = insert_ext_document(&ctx, SEED_CONTRAT, "client", "101", "Dupont", Some("Bernard")).await;
+    let diplome_martin =
+        insert_ext_document(&ctx, SEED_DIPLOME, "salarie", "202", "Martin", Some("Claire")).await;
 
     // Shape paginée + total.
     let (status, list) = serve(
@@ -528,14 +567,14 @@ async fn list_filters_q_across_person_name() {
         assert_document_item_shape(item);
     }
 
-    // q sur le nom de personne (ILIKE, fragment, casse).
+    // q sur le nom de l'identité (ILIKE, fragment, casse).
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents?q=dupont", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "q ILIKE nom personne : {list}");
-    assert_eq!(list["items"][0]["person_nom"], "Dupont");
+    assert_eq!(list["total"], 1, "q ILIKE nom ext : {list}");
+    assert_eq!(list["items"][0]["extNom"], "Dupont");
 
     let (_, list) = serve(
         ctx.router.clone(),
@@ -547,24 +586,24 @@ async fn list_filters_q_across_person_name() {
     // q sur filename.
     let (_, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?q=diplome-c", Some(&ctx.user), None),
+        request("GET", "/api/documents?q=Doc%20202", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "q filename : {list}");
+    assert_eq!(list["total"], 1, "q titre : {list}");
 
-    // Filtres exacts combinables : person_id + type_id.
+    // Filtres exacts combinables : ext_id + type_id.
     let (_, list) = serve(
         ctx.router.clone(),
         request(
             "GET",
-            &format!("/api/documents?person_id={dupont_id}&type_id={SEED_CONTRAT}"),
+            &format!("/api/documents?ext_id=101&type_id={SEED_CONTRAT}"),
             Some(&ctx.user),
             None,
         ),
     )
     .await;
-    assert_eq!(list["total"], 1, "person_id+type_id : {list}");
-    assert_eq!(list["items"][0]["id"], contrat_dupont);
+    assert_eq!(list["total"], 1, "ext_id+type_id : {list}");
+    assert_eq!(list["items"][0]["id"], dupont_id);
 
     let (_, list) = serve(
         ctx.router.clone(),
@@ -579,14 +618,14 @@ async fn list_filters_q_across_person_name() {
     assert_eq!(list["total"], 1);
     assert_eq!(list["items"][0]["id"], diplome_martin);
 
-    // Tri created_at DESC : le plus récent d'abord (Claire déposée en second).
+    // Tri created_at DESC : le plus récent d'abord (Martin déposé en second).
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
     assert_eq!(
-        list["items"][0]["person_nom"], "Martin",
+        list["items"][0]["extNom"], "Martin",
         "tri created_at DESC : {list}"
     );
 
@@ -597,6 +636,207 @@ async fn list_filters_q_across_person_name() {
     )
     .await;
     assert_eq!(list["total"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — filtre de liste ext_kind : seuls les documents de CE kind sortent
+// (les documents généraux, sans identité, sortent du filtre)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_filters_by_ext_kind() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let _client = insert_ext_document(&ctx, SEED_CONTRAT, "client", "101", "Dupont", Some("Eve")).await;
+    let salarie =
+        insert_ext_document(&ctx, SEED_CONTRAT, "salarie", "202", "Martin", Some("Claire")).await;
+    // Document général (sans identité) : hors filtre ext_kind.
+    let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "general.pdf", b"g").await;
+    assert_eq!(body.as_array().unwrap().len(), 1, "{body}");
+
+    // ext_kind=salarie → le 2e document seul.
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?ext_kind=salarie", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 1, "filtre ext_kind=salarie : {list}");
+    assert_eq!(list["items"][0]["id"], salarie);
+    assert_eq!(list["items"][0]["extKind"], "salarie");
+
+    // ext_kind=client → le 1er seul (le général sort).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?ext_kind=client", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 1, "filtre ext_kind=client : {list}");
+    assert_eq!(list["items"][0]["extKind"], "client");
+
+    // Hors enum → 422 (jamais de filtre ignoré silencieusement).
+    let (status, body) = serve(
+        ctx.router,
+        request("GET", "/api/documents?ext_kind=bogus", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Kind invalide : client ou salarie attendu"}),
+        "{body}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — DocumentItem expose l'identité externe : personName = ext_nom +
+// ext_prenom (trim), null si aucune identité (clés épinglées camelCase)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn item_exposes_person_name_from_ext() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let doc_id =
+        insert_ext_document(&ctx, SEED_CONTRAT, "client", "201", "DUPONT", Some("Eve")).await;
+
+    // DocumentItem NU (liste — le détail ajoute text_content par-dessus).
+    let (status, list) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents?ext_id=201"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["total"], 1, "{list}");
+    let body = &list["items"][0];
+    assert_eq!(body["id"], doc_id, "{list}");
+    assert_document_item_shape(body);
+    assert_eq!(body["extKind"], "client", "{body}");
+    assert_eq!(body["extId"], "201");
+    assert_eq!(body["extNom"], "DUPONT");
+    assert_eq!(body["extPrenom"], "Eve");
+    assert_eq!(body["personName"], "DUPONT Eve", "nom concaténé trim : {body}");
+
+    // Prénom absent → personName = ext_nom seul (trim, pas d'espace fin).
+    let doc2 =
+        insert_ext_document(&ctx, SEED_CONTRAT, "salarie", "202", "MARTIN", None).await;
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?ext_id=202", Some(&ctx.user), None),
+    )
+    .await;
+    let body = &list["items"][0];
+    assert_eq!(body["id"], doc2, "{list}");
+    assert_eq!(body["personName"], "MARTIN", "prenom NULL → nom seul : {body}");
+    assert!(body["extPrenom"].is_null(), "{body}");
+
+    // Document général (upload sans identité) → personName null.
+    let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "gen.pdf", b"g").await;
+    let gen_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents?ext_id={gen_id}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(list["total"], 0, "un général ne matche jamais ext_id : {list}");
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents?type_id={SEED_CONTRAT}&q=gen"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    let body = &list["items"][0];
+    assert_eq!(body["id"], gen_id, "{list}");
+    assert!(body["personName"].is_null(), "sans ext → null : {body}");
+    assert!(body["extKind"].is_null(), "{body}");
+    assert!(body["extId"].is_null(), "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — régression fail-closed domaines : un doc salarié (type rh) reste
+// invisible pour un user medicosocial-only (clause domaine inchangée)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn salarie_doc_hidden_without_rh_domain() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // Type rh + document salarié ; un sub « med-only » n'a QUE medicosocial
+    // (mount attribue rh+medicosocial à alice/chef, pas à ce sub).
+    let rh_type = {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain) \
+             VALUES ($1, 'dossier-rh', 'Dossier RH', 'both', 60, 'rh')",
+        )
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("INSERT type rh");
+        id
+    };
+    let doc_id =
+        insert_ext_document(&ctx, &rh_type, "salarie", "202", "Martin", Some("Claire")).await;
+    common::grant_domains(&ctx.state.pool, "med-only", &["medicosocial"]).await;
+    let med_only = ctx.token_for("med-only", "user");
+
+    // Liste (user medicosocial-only) → VIDE (fail-closed, sans le domaine rh).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&med_only), None),
+    )
+    .await;
+    assert_eq!(list["total"], 0, "doc salarié invisible sans rh : {list}");
+
+    // Détail direct → 403 « Domaine non habilité » (garde miroir download).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&med_only),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["detail"], "Domaine non habilité", "{body}");
+
+    // Téléchargement → 403 aussi.
+    let (status, _, _) = serve_raw(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}/download"),
+            Some(&med_only),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "download hors domaine → 403");
+
+    // Habilité (alice, rh+medicosocial) → visible (le type est rh, pas both :
+    // la clause domaine est inchangée, seul l'habillage ext est neuf).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list["total"], 1, "visible pour un user rh : {list}");
+
+    ctx.teardown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -782,15 +1022,17 @@ async fn general_document_requires_both_type_422() {
         "{body}"
     );
 
-    // Type « both » sans fiche → 201, person_* null, arbo general/none/.
+    // Type « both » sans fiche → 201, ext_*/personName null, arbo general/none/.
     let (status, body) =
         upload_one(&ctx, None, SEED_CONTRAT, "info-pratique.pdf", b"i").await;
     assert_eq!(status, 201, "{body}");
     let item = &body.as_array().unwrap()[0];
     assert_document_item_shape(item);
-    assert!(item["person_id"].is_null(), "document général : {item}");
-    assert!(item["person_nom"].is_null());
-    assert!(item["person_prenom"].is_null());
+    assert!(item["personName"].is_null(), "document général : {item}");
+    assert!(item["extKind"].is_null());
+    assert!(item["extId"].is_null());
+    assert!(item["extNom"].is_null());
+    assert!(item["extPrenom"].is_null());
     assert_eq!(item["type_code"], "contrat");
     let doc_id = item["id"].as_str().unwrap();
     let ym = chrono::Utc::now().date_naive().format("%Y/%m").to_string();
@@ -846,7 +1088,6 @@ async fn put_updates_metadata_and_revalidates_kind() {
     assert_eq!(body["date_debut"], "2026-02-01");
     assert_eq!(body["date_fin"], "2027-02-01");
     assert_eq!(body["notes"], "mise à jour");
-    assert_eq!(body["person_id"], client_id, "person inchangée par défaut");
 
     // Date invalide au PUT → 422 « Date invalide : date_fin ».
     let (status, body) = serve(
@@ -892,11 +1133,8 @@ async fn put_updates_metadata_and_revalidates_kind() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["person_id"], salarie_id);
     assert_eq!(body["type_id"], SEED_DIPLOME);
     assert_eq!(body["type_code"], "diplome");
-    assert_eq!(body["person_nom"], "Muta");
-    assert_eq!(body["person_prenom"], "Tor");
 
     // type_id inconnu au PUT → 404 « Type introuvable ».
     let (status, body) = serve(

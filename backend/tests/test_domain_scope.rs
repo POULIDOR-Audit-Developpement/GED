@@ -628,55 +628,49 @@ async fn admin_and_service_bypass() {
 }
 
 // ---------------------------------------------------------------------------
-// G3 (spec §10) — filtres liste `domain=` / `person_kind=` (intersection
-// habilitation : un user rh demandant domain=medicosocial → vide)
+// G3 (spec §10) — filtres liste `domain=` / `ext_kind=` (intersection
+// habilitation : un user rh demandant domain=medicosocial → vide).
+// Task 5 : le filtre kind cible l'identité externe (fixtures : rattachement
+// ext posé en SQL direct — l'upload typé arrive Task 6).
 // ---------------------------------------------------------------------------
 
+/// Rattache un document (déjà uploadé) à une identité externe Philia.
+async fn attach_ext(ctx: &Ctx, doc_id: &str, ext_kind: &str, ext_id: &str) {
+    sqlx::query(
+        "UPDATE documents SET ext_source = 'philia', ext_kind = $2, ext_id = $3, \
+         ext_nom = $4, ext_prenom = 'Test' WHERE id = $1",
+    )
+    .bind(doc_id)
+    .bind(ext_kind)
+    .bind(ext_id)
+    .bind(format!("Nom{ext_id}"))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("UPDATE identité externe");
+}
+
 #[tokio::test]
-async fn list_filters_domain_and_person_kind() {
+async fn list_filters_domain_and_ext_kind() {
     let Some(ctx) = mount().await else { return };
     grant_domains(&ctx.state.pool, "u-rh", &["rh"]).await;
     let med_id = insert_type(&ctx, "dossier-med", "medicosocial").await;
     let rh_id = insert_type(&ctx, "dossier-rh", "rh").await;
 
-    // Fiches (client / salarié) via l'API manager.
-    let (status, body) = serve(
-        ctx.router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&ctx.manager),
-            Some(json!({"kind": "client", "nom": "Clientk", "prenom": "Claire"})),
-        ),
-    )
-    .await;
-    assert_eq!(status, 201, "{body}");
-    let client_id = body["id"].as_str().unwrap().to_string();
-    let (status, body) = serve(
-        ctx.router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&ctx.manager),
-            Some(json!({"kind": "salarie", "nom": "Salariel", "prenom": "Simon"})),
-        ),
-    )
-    .await;
-    assert_eq!(status, 201, "{body}");
-    let salarie_id = body["id"].as_str().unwrap().to_string();
-
-    // Seed : contrat (both) sur fiche client, rh sur fiche salarié, médico
-    // sur fiche client — tous déposés par l'ADMIN (bypass cloisonnement au
-    // dépôt, le test cible la LECTURE).
-    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&client_id), SEED_CONTRAT, "both.pdf", b"a").await;
+    // Seed : contrat (both) sur identité client, rh sur identité salarié,
+    // médico sur identité client — tous déposés par l'ADMIN (bypass
+    // cloisonnement au dépôt, le test cible la LECTURE).
+    let (status, body) = upload_one(&ctx, &ctx.admin, None, SEED_CONTRAT, "both.pdf", b"a").await;
     assert_eq!(status, 201, "{body}");
     let both_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&salarie_id), &rh_id, "rh.pdf", b"b").await;
+    attach_ext(&ctx, &both_id, "client", "101").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, None, &rh_id, "rh.pdf", b"b").await;
     assert_eq!(status, 201, "{body}");
     let rh_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (status, body) = upload_one(&ctx, &ctx.admin, Some(&client_id), &med_id, "med.pdf", b"c").await;
+    attach_ext(&ctx, &rh_doc_id, "salarie", "202").await;
+    let (status, body) = upload_one(&ctx, &ctx.admin, None, &med_id, "med.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
     let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    attach_ext(&ctx, &med_doc_id, "client", "103").await;
 
     let rh = ctx.token_for("u-rh", "user");
 
@@ -730,13 +724,13 @@ async fn list_filters_domain_and_person_kind() {
     assert_eq!(body["total"], 1, "{body}");
     assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
 
-    // person_kind=salarie → le doc de la fiche salarié seul ;
-    // person_kind=client en u-rh → le contrat (le médico est masqué).
+    // ext_kind=salarie → le doc de l'identité salarié seul ;
+    // ext_kind=client en u-rh → le contrat (le médico est masqué).
     let (_, body) = serve(
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents?person_kind=salarie",
+            "/api/documents?ext_kind=salarie",
             Some(&rh),
             None,
         ),
@@ -748,7 +742,7 @@ async fn list_filters_domain_and_person_kind() {
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents?person_kind=client",
+            "/api/documents?ext_kind=client",
             Some(&rh),
             None,
         ),
@@ -760,7 +754,7 @@ async fn list_filters_domain_and_person_kind() {
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents?person_kind=client&domain=medicosocial",
+            "/api/documents?ext_kind=client&domain=medicosocial",
             Some(&ctx.admin),
             None,
         ),
@@ -781,7 +775,7 @@ async fn list_filters_domain_and_person_kind() {
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents?person_kind=bogus",
+            "/api/documents?ext_kind=bogus",
             Some(&rh),
             None,
         ),

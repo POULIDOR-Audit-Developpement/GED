@@ -150,12 +150,13 @@ async fn deadlines_include_overdue_and_upcoming() {
     assert_eq!(items[0]["titre"], "Contrat dépassé");
     assert_eq!(items[1]["titre"], "Contrat imminent");
 
-    // Shape DocumentItem (réutilisation Task 7) : JOIN peuplé, stored_path
-    // jamais exposé.
+    // Shape DocumentItem (réutilisation Task 7) : identité externe absente
+    // (document général), stored_path jamais exposé.
     let first = &items[0];
     assert_eq!(first["type_code"], "contrat");
     assert_eq!(first["type_libelle"], "Contrat");
-    assert!(first["person_nom"].is_null());
+    assert!(first["personName"].is_null());
+    assert!(first["extKind"].is_null());
     assert!(first.get("stored_path").is_none(), "stored_path exposé : {first}");
     assert_eq!(first["date_fin"], (today - chrono::Duration::days(1)).to_string());
 

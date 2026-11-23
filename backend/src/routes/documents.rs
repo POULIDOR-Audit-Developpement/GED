@@ -8,9 +8,10 @@
 //! - Rôles (miroir persons/document_types) : GET + download =
 //!   `require_role(USER)` en `route_layer` ; POST/PUT/PATCH/DELETE =
 //!   sous-router `require_role(MANAGER)` — 401/403 byte-exact hub-client.
-//! - `DocumentItem` : shape unique du plan (15 colonnes documents + person_*
-//!   et type_* du JOIN), centralisée dans [`document_item_json`] et
-//!   réutilisée par Tasks 8/10/11/12 ; `stored_path` JAMAIS exposé.
+//! - `DocumentItem` : shape unique du plan (colonnes documents exposées +
+//!   identité externe ext*/personName et type_*), centralisée dans
+//!   [`document_item_json`] et réutilisée par Tasks 8/10/11/12 ;
+//!   `stored_path` JAMAIS exposé.
 //! - Upload (ordre de validations FIXÉ par le plan, FIX I-1 streaming) :
 //!   lecture multipart STREAMÉE (chunks → fichier temporaire sous
 //!   UPLOADS_DIR, taille + SHA-256 incrémentaux — jamais d'octets complets
@@ -182,11 +183,13 @@ pub fn documents_router(state: Arc<AppState>) -> Router {
 // Représentation — DocumentItem, shape UNIQUE (Tasks 8/10/11/12)
 // ---------------------------------------------------------------------------
 
-/// Ligne document + champs des JOIN (miroir SELECT_DOCUMENT) — jamais
+/// Ligne document + champs du type (miroir SELECT_DOCUMENT) — jamais
 /// sérialisée directement : passer par [`document_item_json`].
 #[derive(Debug, sqlx::FromRow)]
 pub struct DocumentRow {
     pub id: String,
+    /// Fiche interne legacy (avant identités externes — Task 7 nettoie ;
+    /// l'upload n'écrit plus cette colonne depuis Task 6).
     pub person_id: Option<String>,
     pub type_id: String,
     pub titre: String,
@@ -206,11 +209,14 @@ pub struct DocumentRow {
     pub search_status: String,
     pub retention_until: Option<NaiveDate>,
     pub metadata: Option<Value>,
-    pub person_nom: Option<String>,
-    pub person_prenom: Option<String>,
-    /// `kind` de la fiche liée (LEFT JOIN — NULL pour un document général).
-    /// v2 Task 7 : projeté par SELECT_DOCUMENT, consommé par le doc Meili.
-    pub person_kind: Option<String>,
+    /// Identité externe Philia (Task 1) : source toujours "philia", kind
+    /// client|salarie, id amont, snapshot nom/prénom — tout NULL = document
+    /// général (ou, legacy, fiche interne person_id).
+    pub ext_source: Option<String>,
+    pub ext_kind: Option<String>,
+    pub ext_id: Option<String>,
+    pub ext_nom: Option<String>,
+    pub ext_prenom: Option<String>,
     pub type_code: String,
     pub type_libelle: String,
     /// Domaine métier du type (`rh` | `medicosocial` | `both`) — v2 Task 7,
@@ -218,29 +224,36 @@ pub struct DocumentRow {
     pub type_domain: String,
 }
 
-/// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
-/// PATCH, deadlines Task 8) — LEFT JOIN persons (document général) +
-/// JOIN document_types. `pub` : partagée avec `routes::deadlines` (une
-/// seule définition, shape DocumentItem unique). v2 (Task 4) : +
-/// `search_status` (worker Task 6, défaut colonne 'pending'),
-/// `retention_until` (Task 5) et `metadata` (JSONB).
+/// Projection utilisée par toutes les lectures (listes, fiche, PUT, PATCH,
+/// deadlines Task 8) — JOIN document_types SANS join persons (Task 5 : les
+/// documents portent leur identité en colonnes ext_*). `pub` : partagée
+/// avec `routes::deadlines` et `routes::ft_shares` (une seule définition,
+/// shape DocumentRow unique). `person_id` reste projeté (colonne legacy
+/// jusqu'à la migration 004, consommée par documents_for_person/PUT).
 pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, \
-     p.nom AS person_nom, p.prenom AS person_prenom, p.kind AS person_kind, \
+     d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
-     LEFT JOIN persons p ON p.id = d.person_id \
      JOIN document_types t ON t.id = d.type_id";
 
 /// Shape `DocumentItem` du plan — centralisée UNE fois, utilisée partout
 /// (stored_path volontairement absent : jamais exposé, spec §8). v2
-/// (Task 4) : + `search_status`, `retention_until`, `metadata`.
+/// (Task 4) : + `search_status`, `retention_until`, `metadata`. Task 5 :
+/// identité externe en clés camelCase `extKind`/`extId`/`extNom`/`extPrenom`
+/// (miroir du lookup persons) + `personName` = ext_nom + " " + ext_prenom
+/// (null si aucune identité) — les champs person_* du JOIN persons
+/// disparaissent.
 pub fn document_item_json(row: &DocumentRow) -> Value {
+    let person_name = row.ext_nom.as_deref().map(|nom| {
+        format!("{nom} {}", row.ext_prenom.as_deref().unwrap_or_default())
+            .trim()
+            .to_string()
+    });
     json!({
         "id": row.id,
-        "person_id": row.person_id,
         "type_id": row.type_id,
         "titre": row.titre,
         "filename": row.filename,
@@ -257,16 +270,20 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "search_status": row.search_status,
         "retention_until": row.retention_until.map(|d| d.to_string()),
         "metadata": row.metadata,
-        "person_nom": row.person_nom,
-        "person_prenom": row.person_prenom,
+        "extKind": row.ext_kind,
+        "extId": row.ext_id,
+        "extNom": row.ext_nom,
+        "extPrenom": row.ext_prenom,
+        "personName": person_name,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
     })
 }
 
 /// Shape du DOCUMENT Meilisearch (Task 7, spec v2 §7) — id = id SQL
-/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `domain`
-/// portant le cloisonnement (champ indexé attendu par le filtre serveur
+/// (VARCHAR(36)), `person_name` concaténé pour la recherche (Task 5 :
+/// depuis les colonnes ext_nom/ext_prenom), `domain` portant le
+/// cloisonnement (champ indexé attendu par le filtre serveur
 /// `domain IN [...]`, la facette `domain` et le front `facets?.domain` —
 /// review finale C1 : un nom « type_domain » n'était ciblé par AUCUN
 /// filterableAttribute → recherche vide pour tout utilisateur habilité),
@@ -280,8 +297,8 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
 pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
     let person_name = format!(
         "{} {}",
-        row.person_nom.as_deref().unwrap_or_default(),
-        row.person_prenom.as_deref().unwrap_or_default(),
+        row.ext_nom.as_deref().unwrap_or_default(),
+        row.ext_prenom.as_deref().unwrap_or_default(),
     )
     .trim()
     .to_string();
@@ -289,12 +306,11 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "id": row.id,
         "titre": row.titre,
         "filename": row.filename,
-        "person_id": row.person_id,
+        // Task 5 : l'identité externe est indexée sous ext_id/ext_kind
+        // (les anciens attributs person_id/kind n'existent plus).
+        "ext_id": row.ext_id,
         "person_name": person_name,
-        // spec v2 §7 : attribut indexé « kind » (G1) — la valeur reste
-        // `row.person_kind` (champ struct inchangé), seul le NOM indexé a
-        // changé ; le param API de recherche reste `person_kind`.
-        "kind": row.person_kind,
+        "ext_kind": row.ext_kind,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
@@ -1047,7 +1063,8 @@ async fn upload_documents(
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
-    person_id: Option<String>,
+    /// Filtre identité externe (Task 5) : id amont exact.
+    ext_id: Option<String>,
     type_id: Option<String>,
     status: Option<String>,
     q: Option<String>,
@@ -1055,9 +1072,9 @@ pub struct ListQuery {
     /// Filtre domaine métier du type (spec §10, G3) : `rh` | `medicosocial`
     /// | `both` (422 sinon) — intersecté à l'habilitation.
     domain: Option<String>,
-    /// Filtre kind de la fiche liée (spec §10, G3) : `client` | `salarie`
-    /// (422 sinon) — les documents généraux (sans fiche) sortent du filtre.
-    person_kind: Option<String>,
+    /// Filtre kind de l'identité externe (spec §10, G3) : `client` |
+    /// `salarie` (422 sinon) — les documents généraux sortent du filtre.
+    ext_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -1069,15 +1086,16 @@ const PAGE_SIZE_CAP: i64 = 100;
 /// 002) — « both » reste une valeur de filtre légitime (« types des deux
 /// domaines »).
 const LIST_DOMAINS: [&str; 3] = ["rh", "medicosocial", "both"];
-/// Kinds de fiche filtrables (contrainte `persons.kind`, miroir persons.rs).
-const LIST_PERSON_KINDS: [&str; 2] = ["client", "salarie"];
+/// Kinds d'identité externe filtrables (CHECK `documents_ext_kind`,
+/// miroir persons.rs).
+const LIST_EXT_KINDS: [&str; 2] = ["client", "salarie"];
 
 /// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
 /// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
 /// `from_query` (défaut 20, cap 100 silencieux — contrat du plan).
 #[derive(Debug, Default)]
 pub struct ListParams {
-    pub person_id: Option<String>,
+    pub ext_id: Option<String>,
     pub type_id: Option<String>,
     pub status: Option<String>,
     pub q: Option<String>,
@@ -1087,8 +1105,8 @@ pub struct ListParams {
     /// Filtre domaine métier du type (spec §10, G3) — enum validé côté
     /// [`list_documents_sql`] (422), intersecté à l'habilitation.
     pub domain: Option<String>,
-    /// Filtre kind de la fiche liée (spec §10, G3) — enum validé (422).
-    pub person_kind: Option<String>,
+    /// Filtre kind de l'identité externe (spec §10, G3) — enum validé (422).
+    pub ext_kind: Option<String>,
     pub page: i64,
     pub page_size: i64,
 }
@@ -1109,7 +1127,7 @@ impl ListParams {
         }
     }
 
-    /// Valide les filtres enum G3 (`domain`, `person_kind`) — hors enum →
+    /// Valide les filtres enum G3 (`domain`, `ext_kind`) — hors enum →
     /// `Err(422 {"detail": "…"})` (jamais de filtre ignoré silencieusement).
     fn validate_enums(&self) -> Result<(), Response> {
         if let Some(domain) = self.domain.as_deref().filter(|d| !d.is_empty()) {
@@ -1120,8 +1138,8 @@ impl ListParams {
                 ));
             }
         }
-        if let Some(kind) = self.person_kind.as_deref().filter(|k| !k.is_empty()) {
-            if !LIST_PERSON_KINDS.contains(&kind) {
+        if let Some(kind) = self.ext_kind.as_deref().filter(|k| !k.is_empty()) {
+            if !LIST_EXT_KINDS.contains(&kind) {
                 return Err(detail_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Kind invalide : client ou salarie attendu".to_string(),
@@ -1133,13 +1151,13 @@ impl ListParams {
 
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
-            person_id: query.person_id.clone(),
+            ext_id: query.ext_id.clone(),
             type_id: query.type_id.clone(),
             status: query.status.clone(),
             q: query.q.clone(),
             meta: query.meta.clone(),
             domain: query.domain.clone(),
-            person_kind: query.person_kind.clone(),
+            ext_kind: query.ext_kind.clone(),
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -1175,11 +1193,11 @@ pub async fn list_documents_sql(
     // toute requête).
     params.validate_enums()?;
     let mut filter = "d.deleted_at IS NULL \
-         AND ($1::text IS NULL OR d.person_id = $1) \
+         AND ($1::text IS NULL OR d.ext_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
          AND ($3::text IS NULL OR d.status = $3) \
          AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
-         OR (p.nom || ' ' || p.prenom) ILIKE $4)"
+         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE $4)"
         .to_string();
     // Paramètres positionnels : les clauses optionnelles (meta @> Task 4,
     // domaine Task 3) se numérotent à la suite, LIMIT/OFFSET en dernier.
@@ -1195,10 +1213,10 @@ pub async fn list_documents_sql(
         filter.push_str(&format!(" AND t.domain = ${next_param}"));
         next_param += 1;
     }
-    // Filtre utilisateur person_kind= (spec §10, G3) : kind de la fiche
-    // liée (LEFT JOIN) — les documents généraux (person_id NULL) sortent.
-    if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-        filter.push_str(&format!(" AND p.kind = ${next_param}"));
+    // Filtre utilisateur ext_kind= (spec §10, G3) : kind de l'identité
+    // externe liée — les documents généraux (ext NULL) sortent du filtre.
+    if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND d.ext_kind = ${next_param}"));
         next_param += 1;
     }
     if domains.is_some() {
@@ -1215,7 +1233,7 @@ pub async fn list_documents_sql(
              ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i} OFFSET ${offset_i}"
         );
         let mut query = sqlx::query_as::<_, DocumentRow>(&rows_sql)
-            .bind(&params.person_id)
+            .bind(&params.ext_id)
             .bind(&params.type_id)
             .bind(&params.status)
             .bind(&pattern);
@@ -1226,8 +1244,8 @@ pub async fn list_documents_sql(
         if params.domain.as_deref().map(str::is_empty) == Some(false) {
             query = query.bind(params.domain.as_deref().unwrap_or_default());
         }
-        if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-            query = query.bind(params.person_kind.as_deref().unwrap_or_default());
+        if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.ext_kind.as_deref().unwrap_or_default());
         }
         if let Some(list) = domains {
             query = query.bind(list);
@@ -1244,11 +1262,10 @@ pub async fn list_documents_sql(
             // clause domaine ; FK 1:1 → aucune multiplication de lignes).
             let count_sql = format!(
                 "SELECT count(*) FROM documents d \
-                 LEFT JOIN persons p ON p.id = d.person_id \
                  JOIN document_types t ON t.id = d.type_id WHERE {filter}"
             );
             let mut count = sqlx::query_as::<_, (i64,)>(&count_sql)
-                .bind(&params.person_id)
+                .bind(&params.ext_id)
                 .bind(&params.type_id)
                 .bind(&params.status)
                 .bind(&pattern);
@@ -1258,8 +1275,8 @@ pub async fn list_documents_sql(
             if params.domain.as_deref().map(str::is_empty) == Some(false) {
                 count = count.bind(params.domain.as_deref().unwrap_or_default());
             }
-            if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-                count = count.bind(params.person_kind.as_deref().unwrap_or_default());
+            if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.ext_kind.as_deref().unwrap_or_default());
             }
             if let Some(list) = domains {
                 count = count.bind(list);
@@ -1807,8 +1824,9 @@ struct SearchQuery {
     type_code: Option<String>,
     domain: Option<String>,
     status: Option<String>,
-    person_id: Option<String>,
-    person_kind: Option<String>,
+    /// Filtre identité externe (Task 5) : id amont exact / kind.
+    ext_id: Option<String>,
+    ext_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -1878,13 +1896,13 @@ async fn search_documents(
     if let Some(value) = query.status.as_deref().filter(|v| !v.is_empty()) {
         clauses.push(format!("status = {}", meili_quote(value)));
     }
-    if let Some(value) = query.person_id.as_deref().filter(|v| !v.is_empty()) {
-        clauses.push(format!("person_id = {}", meili_quote(value)));
+    if let Some(value) = query.ext_id.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("ext_id = {}", meili_quote(value)));
     }
-    if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
-        // G1 (spec v2 §7) : le param API reste `person_kind`, mais le
-        // filtre Meili cible l'attribut indexé renommé `kind`.
-        clauses.push(format!("kind = {}", meili_quote(value)));
+    if let Some(value) = query.ext_kind.as_deref().filter(|v| !v.is_empty()) {
+        // Task 5 : le filtre cible l'attribut indexé `ext_kind` (identité
+        // externe) — l'ancien attribut `kind` n'existe plus.
+        clauses.push(format!("ext_kind = {}", meili_quote(value)));
     }
     // G2 : attributesToRetrieve — les hits n'embarquent JAMAIS
     // text_content (jusqu'à 2 Mo/doc × 20 hits pour un front qui ne
@@ -1894,9 +1912,9 @@ async fn search_documents(
         "id",
         "titre",
         "filename",
-        "person_id",
+        "ext_id",
         "person_name",
-        "kind",
+        "ext_kind",
         "type_code",
         "type_libelle",
         "domain",
@@ -1958,16 +1976,16 @@ async fn search_documents(
                 None => None,
             };
             let params = ListParams {
-                person_id: query.person_id.clone(),
+                ext_id: query.ext_id.clone(),
                 type_id,
                 status: query.status.clone(),
                 q: query.q.clone(),
                 meta: None,
                 // G3 : le repli dégradé applique les MÊMES filtres que la
-                // liste v1 (domain intersecté à l'habilitation, kind de la
-                // fiche) — validation enum 422 incluse.
+                // liste v1 (domain intersecté à l'habilitation, kind de
+                // l'identité externe) — validation enum 422 incluse.
                 domain: query.domain.clone(),
-                person_kind: query.person_kind.clone(),
+                ext_kind: query.ext_kind.clone(),
                 page,
                 page_size,
             };
