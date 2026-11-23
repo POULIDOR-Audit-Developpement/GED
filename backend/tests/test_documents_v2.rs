@@ -84,6 +84,12 @@ impl Ctx {
     }
 }
 
+/// Nombre d'items d'une réponse de liste — la shape keyset (vague 2
+/// Task 6) n'a plus de `total` ni de `page`.
+fn list_len(list: &Value) -> usize {
+    list["items"].as_array().expect("items présents").len()
+}
+
 /// Upload (manager) avec champs libres (metadata, dates…) — (status, body).
 async fn upload_parts(ctx: &Ctx, parts: &[MpPart]) -> (axum::http::StatusCode, Value) {
     serve(
@@ -156,7 +162,7 @@ async fn upload_duplicate_sha256_409() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "rien d'écrit par le 409 : {list}");
+    assert_eq!(list_len(&list), 1, "rien d'écrit par le 409 : {list}");
 
     // Batch : 1 nouveau fichier + 1 doublon → TOUT le batch refusé (le
     // nouveau non plus n'est pas écrit).
@@ -173,7 +179,7 @@ async fn upload_duplicate_sha256_409() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "batch refusé entier : {list}");
+    assert_eq!(list_len(&list), 1, "batch refusé entier : {list}");
 
     // Soft delete du premier → le même contenu re-déposable (201).
     let (status, _) = serve(
@@ -189,7 +195,7 @@ async fn upload_duplicate_sha256_409() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "le deleted reste invisible : {list}");
+    assert_eq!(list_len(&list), 1, "le deleted reste invisible : {list}");
 
     ctx.teardown().await;
 }
@@ -275,7 +281,7 @@ async fn metadata_validation() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 2, "les 422 n'écrivent rien : {list}");
+    assert_eq!(list_len(&list), 2, "les 422 n'écrivent rien : {list}");
 
     ctx.teardown().await;
 }
@@ -314,7 +320,7 @@ async fn upload_intra_batch_duplicate_409() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien d'écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien d'écrit : {list}");
     let volume = std::fs::read_dir(
         std::path::Path::new(&ctx.state.cfg.uploads_dir),
     )
@@ -390,7 +396,7 @@ async fn list_meta_filter() {
     )
     .await;
     assert_eq!(status, 200, "{list}");
-    assert_eq!(list["total"], 1, "@> containment : {list}");
+    assert_eq!(list_len(&list), 1, "@> containment : {list}");
     assert_eq!(list["items"][0]["id"], cdad_id, "{list}");
 
     // Sans filtre : les deux.
@@ -399,7 +405,7 @@ async fn list_meta_filter() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 2, "{list}");
+    assert_eq!(list_len(&list), 2, "{list}");
 
     // Filtre sans correspondance → 0 (pas d'erreur).
     let query = format!("/api/documents?meta={}", qs(r#"{"financeur":"Inconnu"}"#));
@@ -408,7 +414,7 @@ async fn list_meta_filter() {
         request("GET", &query, Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "{list}");
+    assert_eq!(list_len(&list), 0, "{list}");
 
     // JSON invalide dans le filtre → 422 propre (jamais panic/500).
     let query = format!("/api/documents?meta={}", qs("{invalide"));
@@ -460,7 +466,7 @@ async fn statuses_four_states() {
             ),
         )
         .await;
-        assert_eq!(list["total"], 1, "filtre status={wanted} : {list}");
+        assert_eq!(list_len(&list), 1, "filtre status={wanted} : {list}");
     }
 
     // État inconnu → 422 (shape pydantic enum, miroir v1).

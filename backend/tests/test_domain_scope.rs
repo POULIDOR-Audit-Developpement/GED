@@ -64,6 +64,12 @@ impl Ctx {
     }
 }
 
+/// Nombre d'items d'une réponse de liste — la shape keyset (vague 2
+/// Task 6) n'a plus de `total` ni de `page`.
+fn list_len(list: &Value) -> usize {
+    list["items"].as_array().expect("items présents").len()
+}
+
 /// Montage complet : DB jetable + JWKS wiremock + UPLOADS_DIR tempdir +
 /// router de l'app. `None` → DB absente (skip gracieux).
 async fn mount() -> Option<Ctx> {
@@ -327,10 +333,10 @@ async fn user_without_domains_sees_nothing() {
     )
     .await;
     assert_eq!(status, 200, "pas 500 : {list}");
-    assert_eq!(list["total"], 0, "fail-closed : {list}");
+    assert_eq!(list_len(&list), 0, "fail-closed : {list}");
     assert_eq!(list["items"], json!([]), "{list}");
-    assert_eq!(list["page"], 1);
-    assert_eq!(list["page_size"], 20);
+    assert_eq!(list["has_more"], false, "fail-closed : {list}");
+    assert!(list["next_cursor"].is_null(), "{list}");
 
     // Échéances : 200 vide aussi.
     let (status, body) = serve(
@@ -393,7 +399,7 @@ async fn user_without_domains_sees_nothing() {
         request("GET", "/api/documents", Some(&ctx.admin), None),
     )
     .await;
-    assert_eq!(list["total"], 2, "rien d'écrit par les 403 : {list}");
+    assert_eq!(list_len(&list), 2, "rien d'écrit par les 403 : {list}");
 
     // Upload avec un token SANS rôle suffisant (user) → 403 rôle (gate
     // hub-client byte-exact, indépendante du cloisonnement).
@@ -465,7 +471,7 @@ async fn rh_cannot_see_medicosocial() {
         request("GET", "/api/documents", Some(&ctx.admin), None),
     )
     .await;
-    assert_eq!(list["total"], 3, "{list}");
+    assert_eq!(list_len(&list), 3, "{list}");
 
     // Liste u-rh : le contrat (both) oui, les médico-social NON.
     let (_, list) = serve(
@@ -473,7 +479,7 @@ async fn rh_cannot_see_medicosocial() {
         request("GET", "/api/documents", Some(&rh), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "u-rh ne voit pas le médico-social : {list}");
+    assert_eq!(list_len(&list), 1, "u-rh ne voit pas le médico-social : {list}");
     assert_eq!(list["items"][0]["id"], contrat_id, "{list}");
 
     // GET direct (download) du doc hors domaine → 403, PAS 404.
@@ -540,7 +546,7 @@ async fn upload_type_outside_domain_403() {
         request("GET", "/api/documents", Some(&ctx.admin), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
 
     // Le MÊME manager vers un type rh → 201 (habilitation suffisante).
     let rh_id = insert_type(&ctx, "prise-service", "rh").await;
@@ -585,7 +591,7 @@ async fn admin_and_service_bypass() {
         request("GET", "/api/documents", Some(&ctx.admin), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "admin bypass : {list}");
+    assert_eq!(list_len(&list), 1, "admin bypass : {list}");
 
     // Service (type=service) SANS ligne user_domains → voit tout aussi.
     let (_, list) = serve(
@@ -593,7 +599,7 @@ async fn admin_and_service_bypass() {
         request("GET", "/api/documents", Some(&ctx.service), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "service bypass : {list}");
+    assert_eq!(list_len(&list), 1, "service bypass : {list}");
 
     // Types listés : bypass → TOUS les types (y compris medicosocial).
     let (_, types) = serve(
@@ -678,7 +684,7 @@ async fn list_filters_domain_and_ext_kind() {
         request("GET", "/api/documents", Some(&rh), None),
     )
     .await;
-    assert_eq!(body["total"], 2, "{body}");
+    assert_eq!(list_len(&body), 2, "{body}");
 
     // domain=rh → le doc rh seul ; domain=both → le contrat seul.
     let (_, body) = serve(
@@ -686,14 +692,14 @@ async fn list_filters_domain_and_ext_kind() {
         request("GET", "/api/documents?domain=rh", Some(&rh), None),
     )
     .await;
-    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], rh_doc_id, "{body}");
     let (_, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents?domain=both", Some(&rh), None),
     )
     .await;
-    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], both_id, "{body}");
 
     // domain=medicosocial en user rh → VIDE (habilitation intersectée,
@@ -708,7 +714,7 @@ async fn list_filters_domain_and_ext_kind() {
         ),
     )
     .await;
-    assert_eq!(body["total"], 0, "intersection habilitation : {body}");
+    assert_eq!(list_len(&body), 0, "intersection habilitation : {body}");
     let (_, body) = serve(
         ctx.router.clone(),
         request(
@@ -719,7 +725,7 @@ async fn list_filters_domain_and_ext_kind() {
         ),
     )
     .await;
-    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
 
     // ext_kind=salarie → le doc de l'identité salarié seul ;
@@ -734,7 +740,7 @@ async fn list_filters_domain_and_ext_kind() {
         ),
     )
     .await;
-    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], rh_doc_id, "{body}");
     let (_, body) = serve(
         ctx.router.clone(),
@@ -746,7 +752,7 @@ async fn list_filters_domain_and_ext_kind() {
         ),
     )
     .await;
-    assert_eq!(body["total"], 1, "{body}");
+    assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], both_id, "{body}");
     let (_, body) = serve(
         ctx.router.clone(),
@@ -758,7 +764,7 @@ async fn list_filters_domain_and_ext_kind() {
         ),
     )
     .await;
-    assert_eq!(body["total"], 1, "filtres combinés : {body}");
+    assert_eq!(list_len(&body), 1, "filtres combinés : {body}");
     assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
 
     // Valeurs hors enum → 422 (pas de 500 ni de filtre ignoré).

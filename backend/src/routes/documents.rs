@@ -1097,7 +1097,8 @@ async fn upload_documents(
 }
 
 // ---------------------------------------------------------------------------
-// GET /api/documents — liste filtrée paginée (user)
+// GET /api/documents — liste filtrée, fenêtrage keyset pur (user, vague 2
+// Task 6) : cursor opaque, plus de OFFSET ni de COUNT
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
@@ -1114,7 +1115,12 @@ pub struct ListQuery {
     /// Filtre kind de l'identité externe (spec §10, G3) : `client` |
     /// `salarie` (422 sinon) — les documents généraux sortent du filtre.
     ext_kind: Option<String>,
-    page: Option<i64>,
+    /// Curseur opaque de fenêtrage ([`keyset_encode_cursor`]) : absent =
+    /// première page. L'ancien param `page` a DISPARU de la query (breaking
+    /// assumé, spec vague 2 §3.1) : un ancien client qui l'envoie le voit
+    /// ignoré par le déserialiseur (pas de 422 dédié) et reçoit une
+    /// première page keyset normale (breaking doux, documenté API.md).
+    cursor: Option<String>,
     page_size: Option<i64>,
 }
 
@@ -1151,6 +1157,20 @@ pub struct ListFilters {
 }
 
 impl ListFilters {
+    /// Filtres de la liste keyset depuis [`ListQuery`] (vague 2 Task 6) —
+    /// le repli `/search` construit les siens (SearchQuery ≠ ListQuery).
+    fn from_query(query: &ListQuery) -> Self {
+        ListFilters {
+            ext_id: query.ext_id.clone(),
+            type_id: query.type_id.clone(),
+            status: query.status.clone(),
+            q: query.q.clone(),
+            meta: query.meta.clone(),
+            domain: query.domain.clone(),
+            ext_kind: query.ext_kind.clone(),
+        }
+    }
+
     /// Parse/valide le filtre `meta` (JSON invalide → `Err(422 propre)`,
     /// jamais panic — miroir Review Focus 3).
     fn meta_filter(&self) -> Result<Option<Value>, Response> {
@@ -1191,36 +1211,15 @@ impl ListFilters {
 
 /// Paramètres de liste — shape partagée [`list_documents_sql`] (repli
 /// dégradé Task 7, construction identique côté `/search`). Le fenêtrage
-/// OFFSET (`page`/`page_size` NORMALISÉS : défaut 20, cap 100 silencieux —
-/// contrat du plan) reste propre au repli : la liste paginée passe au
-/// keyset (vague 2, Task 6) et ne consomme plus que les filtres.
+/// OFFSET (`page`/`page_size` NORMALISÉS par le handler `/search` : défaut
+/// 20, cap 100 silencieux — contrat du plan) est propre au repli : la
+/// liste paginée est passée au keyset (vague 2, Task 6), seule la
+/// construction des filtres ([`build_documents_filters`]) reste commune.
 #[derive(Debug, Default)]
 pub struct ListParams {
     pub filters: ListFilters,
     pub page: i64,
     pub page_size: i64,
-}
-
-impl ListParams {
-    pub fn from_query(query: &ListQuery) -> Self {
-        ListParams {
-            filters: ListFilters {
-                ext_id: query.ext_id.clone(),
-                type_id: query.type_id.clone(),
-                status: query.status.clone(),
-                q: query.q.clone(),
-                meta: query.meta.clone(),
-                domain: query.domain.clone(),
-                ext_kind: query.ext_kind.clone(),
-            },
-            page: query.page.filter(|p| *p >= 1).unwrap_or(1),
-            page_size: query
-                .page_size
-                .filter(|s| *s >= 1)
-                .unwrap_or(PAGE_SIZE_DEFAULT)
-                .min(PAGE_SIZE_CAP),
-        }
-    }
 }
 
 /// Valeur de bind d'un filtre de liste — l'ordre d'apparition des clauses
@@ -1407,22 +1406,161 @@ pub async fn list_documents_sql(
     }
 }
 
+/// Curseur keyset illisible → 422 body exact (jamais 500, jamais une page
+/// silencieusement fausse).
+fn invalid_cursor() -> Response {
+    detail_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Curseur invalide".to_string(),
+    )
+}
+
+/// Encode le curseur keyset : `{created_at en microsecondes epoch, 16
+/// caractères hex minuscules}{id}` — 52 caractères à largeur fixe, opaque
+/// pour le client, zéro dépendance (décision contrôleur vague 2 : hex SANS
+/// séparateur plutôt que base64 — le décodage splitte à 16+36). Les
+/// microsecondes (i64) évitent toute perte de précision à la
+/// re-sérialisation : un curseur RFC3339 string risquerait d'inclure deux
+/// fois la ligne frontière (spec vague 2 §3.1).
+fn keyset_encode_cursor(created_at: chrono::DateTime<Utc>, id: &str) -> String {
+    format!("{:016x}{}", created_at.timestamp_micros(), id)
+}
+
+/// Décode STRICTEMENT un curseur keyset : exactement 52 caractères (16+36),
+/// les 16 premiers hex → i64 (microsecondes epoch), la suite = id — tout
+/// écart (longueur, hex illisible, frontière multioctet — slicing via
+/// `get`, jamais de panic sur un curseur hostile) → `Err(())` → 422 côté
+/// handler. Le curseur est falsifiable mais inoffensif : lecture seule,
+/// habilitations réappliquées server-side à chaque page (fail-closed
+/// inchangé).
+fn keyset_decode_cursor(raw: &str) -> Result<(i64, String), ()> {
+    if raw.len() != 52 {
+        return Err(());
+    }
+    let (hex_micros, id) = match (raw.get(..16), raw.get(16..)) {
+        (Some(hex), Some(id)) => (hex, id),
+        _ => return Err(()),
+    };
+    let micros = i64::from_str_radix(hex_micros, 16).map_err(|_| ())?;
+    Ok((micros, id.to_string()))
+}
+
+/// Fenêtrage keyset PUR de la liste (vague 2, Task 6 — spec §3.2) :
+/// `WHERE (d.created_at, d.id) < (cursor)` + `ORDER BY created_at DESC,
+/// id DESC LIMIT page_size + 1`, servi par l'index partiel
+/// `idx_documents_keyset` (migration 005) — ni OFFSET (coût O(n) à page
+/// profonde) ni COUNT (le total disparaît avec son bug : count avalé →
+/// `total=0` silencieux). Tuple STRICT + tiebreaker `id` : ni trou ni
+/// recouvrement même à `created_at` identique, et insensibilité aux
+/// insertions concurrentes (la fenêtre avance sur le curseur, pas sur un
+/// rang). `has_more` = n+1 lignes reçues ; `next_cursor` est construit sur
+/// la page_size-IÈME ligne de la fenêtre (jamais la n+1-ième — décision
+/// contrôleur). Les filtres sont construits par
+/// [`build_documents_filters`] (Task 5, partagés avec le repli `/search`)
+/// ; `domains` = habilitations du porteur du token : `None`
+/// (admin/service) → aucun filtrage, `Some([])` → page vide SANS requête
+/// (fail-closed, miroir [`list_documents_sql`]). Retourne
+/// `(items, next_cursor, has_more)`.
+async fn list_documents_keyset(
+    pool: &sqlx::PgPool,
+    filters: &ListFilters,
+    cursor: Option<&str>,
+    page_size: i64,
+    domains: Option<&Vec<String>>,
+) -> Result<(Vec<Value>, Option<String>, bool), Response> {
+    if let Some(list) = domains {
+        if list.is_empty() {
+            return Ok((Vec::new(), None, false));
+        }
+    }
+    let mut next_param = 1usize;
+    let (filter, binds) = build_documents_filters(filters, domains, &mut next_param)?;
+    // LIMIT page_size + 1 : la n+1-ième ligne ne sert qu'au has_more.
+    let rows = match cursor {
+        Some(raw) => {
+            let (micros, id) = keyset_decode_cursor(raw).map_err(|_| invalid_cursor())?;
+            // Un i64 de micros déborde rarement (dates plausibles) mais un
+            // curseur forgé peut porter n'importe quoi → 422, pas de panic.
+            let created_at = chrono::DateTime::from_timestamp_micros(micros)
+                .ok_or_else(invalid_cursor)?;
+            let ts_i = next_binding(&mut next_param);
+            let id_i = next_binding(&mut next_param);
+            let limit_i = next_binding(&mut next_param);
+            let rows_sql = format!(
+                "{SELECT_DOCUMENT} WHERE {filter} \
+                 AND (d.created_at, d.id) < (${ts_i}::timestamptz, ${id_i}::text) \
+                 ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i}"
+            );
+            bind_filters(sqlx::query_as::<_, DocumentRow>(&rows_sql), &binds)
+                .bind(created_at)
+                .bind(&id)
+                .bind(page_size + 1)
+                .fetch_all(pool)
+                .await
+        }
+        None => {
+            // Première page : pas de clause tuple, tri identique (les plus
+            // récents d'abord — comportement visible inchangé).
+            let limit_i = next_binding(&mut next_param);
+            let rows_sql = format!(
+                "{SELECT_DOCUMENT} WHERE {filter} \
+                 ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i}"
+            );
+            bind_filters(sqlx::query_as::<_, DocumentRow>(&rows_sql), &binds)
+                .bind(page_size + 1)
+                .fetch_all(pool)
+                .await
+        }
+    };
+    let rows = rows.map_err(|err| db_error("Liste documents", err))?;
+    let has_more = rows.len() as i64 > page_size;
+    let items: Vec<Value> = rows
+        .iter()
+        .take(page_size as usize)
+        .map(document_item_json)
+        .collect();
+    let next_cursor = has_more.then(|| {
+        // Pivot = page_size-IÈME ligne (rows[page_size - 1]) — JAMAIS la
+        // ligne n+1, qui n'entre pas dans la page rendue.
+        let pivot = &rows[page_size as usize - 1];
+        keyset_encode_cursor(pivot.created_at, &pivot.id)
+    });
+    Ok((items, next_cursor, has_more))
+}
+
 async fn list_documents(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListQuery>,
     guard: RoleGuard,
 ) -> Response {
-    let params = ListParams::from_query(&query);
+    // Défauts/caps inchangés (défaut 20, cap 100 silencieux — contrat du
+    // plan). Le param legacy `page` n'existe plus dans [`ListQuery`] : un
+    // ancien client qui l'envoie reçoit une première page keyset normale
+    // (ruling vague 2 : pas de 422 dédié, le déserialiseur ignore
+    // l'inconnu — breaking doux).
+    let page_size = query
+        .page_size
+        .filter(|s| *s >= 1)
+        .unwrap_or(PAGE_SIZE_DEFAULT)
+        .min(PAGE_SIZE_CAP);
+    let filters = ListFilters::from_query(&query);
     // Cloisonnement fail-closed (Task 3 v2) : habilitations en base, bypass
     // admin/service — `Some([])` → page vide sans requête.
     let domains =
         allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
-    match list_documents_sql(&state.pool, &params, domains.as_ref()).await {
-        Ok((items, total)) => Json(json!({
+    match list_documents_keyset(
+        &state.pool,
+        &filters,
+        query.cursor.as_deref(),
+        page_size,
+        domains.as_ref(),
+    )
+    .await
+    {
+        Ok((items, next_cursor, has_more)) => Json(json!({
             "items": items,
-            "total": total,
-            "page": params.page,
-            "page_size": params.page_size,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
         }))
         .into_response(),
         Err(response) => response,

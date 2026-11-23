@@ -88,6 +88,13 @@ fn assert_document_item_shape(item: &Value) {
     );
 }
 
+/// Nombre d'items d'une réponse de liste — la shape keyset (vague 2
+/// Task 6) n'a plus de `total` ni de `page` : les comptes d'items se lisent
+/// sur `items` (fenêtres ≤ 100 items, le COUNT a disparu).
+fn list_len(list: &Value) -> usize {
+    list["items"].as_array().expect("items présents").len()
+}
+
 /// Contexte de test : router + state + tokens + tempdir uploads + DB jetable.
 /// `pm` = faux proxy-metier (Task 6 : résolution serveur à l'upload) ; `hub`
 /// sert JWKS + endpoints M2M (register/token/discover → pm).
@@ -535,7 +542,7 @@ async fn upload_typed_unverifiable_is_422() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
     let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
     assert_eq!(entries.count(), 0, "aucun fichier écrit");
 
@@ -563,7 +570,7 @@ async fn upload_typed_unknown_id_is_422() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
     let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
     assert_eq!(entries.count(), 0, "aucun fichier écrit");
 
@@ -622,7 +629,7 @@ async fn upload_partial_ext_fields_is_422() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
 }
 
 /// Cohérence applies_to du type vs kind de l'identité externe (422, miroir
@@ -650,7 +657,7 @@ async fn upload_applies_to_vs_ext_kind_is_422() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
     let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
     assert_eq!(entries.count(), 0, "aucun fichier écrit");
 
@@ -712,7 +719,7 @@ async fn sha256_409_mixed_typed_and_general() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "rien d'écrit par les 409 : {list}");
+    assert_eq!(list_len(&list), 1, "rien d'écrit par les 409 : {list}");
 
     ctx.teardown().await;
 }
@@ -746,7 +753,7 @@ async fn upload_oversize_422() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
 }
 
 #[tokio::test]
@@ -807,7 +814,7 @@ async fn upload_too_many_files_aborts_early() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
     let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
     assert_eq!(entries.count(), 0, "aucun fichier temporaire résiduel");
 }
@@ -894,17 +901,17 @@ async fn list_filters_q_ext_name_and_ext_id() {
     let diplome_martin =
         insert_ext_document(&ctx, SEED_DIPLOME, "salarie", "202", "Martin", Some("Claire")).await;
 
-    // Shape paginée + total.
+    // Shape keyset : première page complète (2 items ≤ défaut 20), pas de
+    // fenêtrage (has_more=false, cursor absent).
     let (status, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(list["total"], 2);
-    assert_eq!(list["page"], 1);
-    assert_eq!(list["page_size"], 20);
-    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert_eq!(list["has_more"], false);
+    assert!(list["next_cursor"].is_null());
+    assert_eq!(list_len(&list), 2);
     for item in list["items"].as_array().unwrap() {
         assert_document_item_shape(item);
     }
@@ -915,7 +922,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         request("GET", "/api/documents?q=dupont", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "q ILIKE nom ext : {list}");
+    assert_eq!(list_len(&list), 1, "q ILIKE nom ext : {list}");
     assert_eq!(list["items"][0]["extNom"], "Dupont");
 
     let (_, list) = serve(
@@ -923,7 +930,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         request("GET", "/api/documents?q=berna", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "q fragment prenom : {list}");
+    assert_eq!(list_len(&list), 1, "q fragment prenom : {list}");
 
     // q sur filename.
     let (_, list) = serve(
@@ -931,7 +938,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         request("GET", "/api/documents?q=Doc%20202", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "q titre : {list}");
+    assert_eq!(list_len(&list), 1, "q titre : {list}");
 
     // Filtres exacts combinables : ext_id + type_id.
     let (_, list) = serve(
@@ -944,7 +951,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         ),
     )
     .await;
-    assert_eq!(list["total"], 1, "ext_id+type_id : {list}");
+    assert_eq!(list_len(&list), 1, "ext_id+type_id : {list}");
     assert_eq!(list["items"][0]["id"], dupont_id);
 
     let (_, list) = serve(
@@ -957,7 +964,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         ),
     )
     .await;
-    assert_eq!(list["total"], 1);
+    assert_eq!(list_len(&list), 1);
     assert_eq!(list["items"][0]["id"], diplome_martin);
 
     // Tri created_at DESC : le plus récent d'abord (Martin déposé en second).
@@ -977,7 +984,7 @@ async fn list_filters_q_ext_name_and_ext_id() {
         request("GET", "/api/documents?q=introuvable", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0);
+    assert_eq!(list_len(&list), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +1008,7 @@ async fn list_filters_by_ext_kind() {
         request("GET", "/api/documents?ext_kind=salarie", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "filtre ext_kind=salarie : {list}");
+    assert_eq!(list_len(&list), 1, "filtre ext_kind=salarie : {list}");
     assert_eq!(list["items"][0]["id"], salarie);
     assert_eq!(list["items"][0]["extKind"], "salarie");
 
@@ -1011,7 +1018,7 @@ async fn list_filters_by_ext_kind() {
         request("GET", "/api/documents?ext_kind=client", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "filtre ext_kind=client : {list}");
+    assert_eq!(list_len(&list), 1, "filtre ext_kind=client : {list}");
     assert_eq!(list["items"][0]["extKind"], "client");
 
     // Hors enum → 422 (jamais de filtre ignoré silencieusement).
@@ -1051,7 +1058,7 @@ async fn item_exposes_person_name_from_ext() {
     )
     .await;
     assert_eq!(status, 200, "{list}");
-    assert_eq!(list["total"], 1, "{list}");
+    assert_eq!(list_len(&list), 1, "{list}");
     let body = &list["items"][0];
     assert_eq!(body["id"], doc_id, "{list}");
     assert_document_item_shape(body);
@@ -1087,7 +1094,7 @@ async fn item_exposes_person_name_from_ext() {
         ),
     )
     .await;
-    assert_eq!(list["total"], 0, "un général ne matche jamais ext_id : {list}");
+    assert_eq!(list_len(&list), 0, "un général ne matche jamais ext_id : {list}");
     let (_, list) = serve(
         ctx.router.clone(),
         request(
@@ -1140,7 +1147,7 @@ async fn salarie_doc_hidden_without_rh_domain() {
         request("GET", "/api/documents", Some(&med_only), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "doc salarié invisible sans rh : {list}");
+    assert_eq!(list_len(&list), 0, "doc salarié invisible sans rh : {list}");
 
     // Détail direct → 403 « Domaine non habilité » (garde miroir download).
     let (status, body) = serve(
@@ -1176,7 +1183,7 @@ async fn salarie_doc_hidden_without_rh_domain() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "visible pour un user rh : {list}");
+    assert_eq!(list_len(&list), 1, "visible pour un user rh : {list}");
 
     ctx.teardown().await;
 }
@@ -1285,7 +1292,7 @@ async fn soft_delete_hides_from_lists() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "soft delete masque de la liste : {list}");
+    assert_eq!(list_len(&list), 1, "soft delete masque de la liste : {list}");
     assert_eq!(list["items"][0]["id"], keep_id);
 
     // download du deleted → 404.
@@ -1522,7 +1529,7 @@ async fn patch_status_lifecycle() {
         request("GET", "/api/documents?status=archive", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 1, "filtre status : {list}");
+    assert_eq!(list_len(&list), 1, "filtre status : {list}");
 
     // Retour actif.
     let (status, body) = serve(
@@ -1720,7 +1727,7 @@ async fn upload_path_escape_message() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list["total"], 0, "rien d'écrit : {list}");
+    assert_eq!(list_len(&list), 0, "rien d'écrit : {list}");
 
     ctx.teardown().await;
 }
