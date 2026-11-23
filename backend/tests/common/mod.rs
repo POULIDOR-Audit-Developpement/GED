@@ -168,7 +168,7 @@ pub fn file_part(
     }
 }
 
-/// Champ texte du formulaire (person_id, type_id, dates, notes, titre…).
+/// Champ texte du formulaire (ext_id, type_id, dates, notes, titre…).
 pub fn text_part(name: &str, value: &str) -> MpPart {
     MpPart {
         name: name.to_string(),
@@ -298,11 +298,13 @@ pub async fn state_with_jwks_isolated(
 
 /// Routes HUB simulées pour le M2M sortant (Task 9) : register (200 +
 /// credentials), mint `client_credentials` (200 + access_token — sans
-/// `expires_at` le fallback socle 28 min s'applique) et discovery
-/// listant `file-transfert` vers `ft_uri` (2e wiremock = faux FT).
-/// Clé `services` acceptée par le discover hub-client (parité :
-/// shared_services | services | apps).
-pub async fn mount_hub_m2m(server: &MockServer, ft_uri: &str) {
+/// `expires_at` le fallback socle 28 min s'applique) et discovery listant
+/// les services demandés — `ft_uri` : file-transfert (Task 9), `pm` :
+/// proxy-metier (Task 2, plan 2026-11-22-ged-identities-ged-am ; l'entrée
+/// n'est ajoutée à la réponse discover QUE si `Some`). 2e/3e wiremock =
+/// faux service. Clé `services` acceptée par le discover hub-client
+/// (parité : shared_services | services | apps).
+pub async fn mount_hub_m2m(server: &MockServer, ft_uri: Option<&str>, pm: Option<&str>) {
     Mock::given(method("POST"))
         .and(path("/api/apps/register"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -318,16 +320,29 @@ pub async fn mount_hub_m2m(server: &MockServer, ft_uri: &str) {
         })))
         .mount(server)
         .await;
+    let mut services: Vec<Value> = Vec::new();
+    if let Some(ft_uri) = ft_uri {
+        services.push(json!({
+            "slug": "file-transfert",
+            "name": "FileTransfert",
+            "api_url": ft_uri,
+            "is_shared": true,
+            "is_healthy": true,
+        }));
+    }
+    if let Some(pm) = pm {
+        services.push(json!({
+            "slug": "proxy-metier",
+            "name": "Proxy Métier",
+            "api_url": pm,
+            "is_shared": true,
+            "is_healthy": true,
+        }));
+    }
     Mock::given(method("GET"))
         .and(path("/api/apps/discover"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "services": [{
-                "slug": "file-transfert",
-                "name": "FileTransfert",
-                "api_url": ft_uri,
-                "is_shared": true,
-                "is_healthy": true,
-            }],
+            "services": services,
         })))
         .mount(server)
         .await;

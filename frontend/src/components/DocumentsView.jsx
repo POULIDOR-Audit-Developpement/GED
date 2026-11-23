@@ -17,22 +17,24 @@ import Pagination from './Pagination.jsx'
 //   chip « Recherche dégradée » DISCRÈTE quand le repli SQL est actif
 //   (degraded:true — ruling 1, jamais de bannière pleine largeur).
 // Filtres combinables : type (id canonique, résolu en type_code en mode
-// recherche), statut 4 états, domaine (recherche uniquement), fiche, et
-// « Bientôt purgeables » (liste uniquement, v2 §9/§11 : FILTRE CLIENT sur
+// recherche), statut 4 états, domaine (recherche uniquement), identité
+// client/salarié (ext_kind — Task 9 : plus de filtre fiche, le chip
+// libellé lit personName depuis les items côté tableau), et « Bientôt
+// purgeables » (liste uniquement, v2 §9/§11 : FILTRE CLIENT sur
 // les items de la page affichée via isRetentionWarning — aucun filtre
 // rétention serveur ; la pagination reste serveur, la limite est documentée
 // en title de la chip).
 // Actions par ligne : télécharger, modifier, archiver/désarchiver,
 // supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
 export default function DocumentsView({ canWrite, searchSeed }) {
-  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, person_id, retention_warning }
+  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
   const [uploadOpen, setUploadOpen] = useState(false)
   const actions = useDocumentActions()
 
-  // Seed (recherche globale dashboard / lien depuis une fiche ou une
-  // échéance) : remplace les filtres et repart à la page 1.
+  // Seed (recherche globale dashboard / lien depuis une échéance) :
+  // remplace les filtres et repart à la page 1.
   useEffect(() => {
     if (searchSeed?.nonce === undefined) return
     const seedFilters = searchSeed.filters || {}
@@ -87,7 +89,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           type_code: selectedTypeCode,
           domain: listFilters.domain,
           status: listFilters.status,
-          person_id: listFilters.person_id,
+          ext_kind: listFilters.ext_kind,
           page,
           page_size: 20,
         }
@@ -95,7 +97,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           q: listFilters.q,
           type_id: listFilters.type_id,
           status: listFilters.status,
-          person_id: listFilters.person_id,
+          ext_kind: listFilters.ext_kind,
           page,
           page_size: 20,
         },
@@ -106,17 +108,6 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // les badges restent cliquables, sans compteurs).
   const facets = searchMode ? documentsQuery.data?.facets ?? null : null
   const degraded = searchMode && documentsQuery.data?.degraded === true
-
-  // Chip fiche : libellé lisible via le cache partagé ['person', id].
-  const chipPersonQuery = useApiQuery({
-    queryKey: ['person', filters.person_id],
-    endpoint: `/api/persons/${filters.person_id}`,
-    auth: true,
-    enabled: Boolean(filters.person_id),
-  })
-  const personLabel = chipPersonQuery.data
-    ? `${chipPersonQuery.data.nom} ${chipPersonQuery.data.prenom}`
-    : undefined
 
   const changeFilters = (next) => {
     setFilters(next)
@@ -178,7 +169,6 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           filters={filters}
           onFiltersChange={changeFilters}
           types={types}
-          personLabel={personLabel}
           facets={facets}
           showRetention={!searchMode}
         />

@@ -6,15 +6,16 @@ import { downloadDocumentFile } from '../lib/download.js'
 // supprimer (soft), réessayer l'indexation (v2 Task 9 — POST /reindex sur
 // les documents search_status='failed', manager+ : bouton gated canWrite
 // côté vues), ouvrir la boîte d'édition / (Task 12) de partage. Hook partagé
-// par DocumentsView et PersonDetail (une seule implémentation des mutations,
-// invalidation identique).
+// par DocumentsView et DeadlinesView (une seule implémentation des
+// mutations, invalidation identique).
 //
 // Invalidation : ['documents'] (listes v1 + recherche v2 ['documents',
-// 'search', …] — préfixe commun), ['person'] (documents de la fiche), et
-// ['document'] / ['document-versions'] (détail + chaîne de versions v2 —
-// Review E : ces clés ne matchent AUCUN préfixe précédent, le panneau
-// Versions ouvert restait périmé après mutation). État immuable partout.
-const INVALIDATE_KEYS = [['documents'], ['person'], ['document'], ['document-versions']]
+// 'search', …] — préfixe commun, y compris les documents rattachés à une
+// identité depuis la suppression des fiches, Task 9) et ['document'] /
+// ['document-versions'] (détail + chaîne de versions v2 — Review E : ces
+// clés ne matchent AUCUN préfixe précédent, le panneau Versions ouvert
+// restait périmé après mutation). État immuable partout.
+const INVALIDATE_KEYS = [['documents'], ['document'], ['document-versions']]
 
 export function useDocumentActions({ onInfo } = {}) {
   const { authFetch } = useAuth()

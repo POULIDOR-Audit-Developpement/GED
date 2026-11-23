@@ -7,12 +7,11 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
 - API : `http://localhost:46903` (port alloué, cf. `make sync-env`)
 - Front : `http://localhost:46956` (React + @poulidor/hub-socle + HUBCSS)
 
-## Fonctionnalités (v1 « Fiche + documents »)
+## Fonctionnalités (v1 « documents »)
 
-- **Fiches** clients / salariés (garde anti-doublon homonymes à la création)
-- **Documents** rattachés à une fiche avec type paramétrable (Contrat, Avenant, Justificatif, Diplôme), dates début/fin, statut actif/archivé
+- **Documents** clients / salariés avec type paramétrable (Contrat, Avenant, Justificatif, Diplôme), dates début/fin, statut actif/archivé
 - **Upload multipart** multi-fichiers (limites : `GED_MAX_FILE_SIZE_BYTES` 50 Mo/fichier, `GED_MAX_FILES_PER_UPLOAD` 10, SHA-256 vérifiée)
-- **Recherche par badges** (type, statut, personne) + vue globale paginée
+- **Recherche par badges** (type, statut, domaine, identité client/salarié) + vue globale paginée
 - **Échéances** de contrats (J-30, regroupement en retard / semaine / mois)
 - **Partage externe** via FileTransfert (dispatch M2M, traçabilité `ft_shares`)
 
@@ -26,7 +25,7 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
   vides (jamais 500), documents hors domaine → 403.
 - **Recherche plein-texte à facettes** : conteneur **Meilisearch** sur le réseau
   interne du compose (**aucun port public**), index `documents` avec facettes
-  `type_code` / `domain` / `status` et contenu extrait. `MEILI_MASTER_KEY` est
+  `type_code` / `domain` / `status` / `ext_kind` / `ext_id` et contenu extrait. `MEILI_MASTER_KEY` est
   **requise** au démarrage du compose — la générer une fois :
 
   ```bash
@@ -52,7 +51,7 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
   calculée automatiquement et prolongeable (PUT `retention_until` future stricte),
   route détail avec aperçu `text_content` (10 000 caractères), chaîne de versions,
   réindexation unitaire (manager) et rebuild global (admin).
-- **Nommage UUID pur du stockage** : `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{uuid}.{ext}`
+- **Nommage UUID pur du stockage** : `{kind}/{ext_id}/{type_code}/{YYYY}/{MM}/{uuid}.{ext}`
   (partition année/mois du dépôt, le nom original n'entre plus dans le chemin).
 
 ### Backfill optionnel du nommage v2
@@ -75,6 +74,34 @@ Code de sortie wrapper-détectable : `0` sans avertissement, `1` si au moins un
 UPDATE sans effet — soft-delete concurrent), `2` en erreur d'environnement
 (volume ou base indisponible).
 
+## Identités externes (proxy-metier) — rattachement des documents
+
+Les documents ne sont plus rattachés à des fiches internes : ils portent une
+**identité externe Philia** résolue via l'app **proxy-metier** (dépendance
+déclarée dans `backend/depends.yaml`) — colonnes `ext_kind`/`ext_id`
+(`client` | `salarie`) + snapshot nom/prénom **écrit par le serveur** (jamais
+lu depuis le client) :
+
+- **Upload typé** : champs multipart `ext_kind` + `ext_id` fournis **ensemble
+  ou absents** (document général sinon). Résolution serveur : proxy-metier
+  (snapshot frais) → cache local (snapshot en cache) → **422 fail-closed**
+  (« ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue
+  côté proxy-metier », « Identité non vérifiable : proxy-metier injoignable
+  et identité absente du cache local ») — jamais de document rattaché à une
+  identité non vérifiée.
+- **Recherche d'identités** `GET /api/persons/lookup?q=&kind=&limit=`
+  (rôle `manager`) : proxy OK → résultats frais (`"degraded": false`) ;
+  proxy injoignable → **repli cache local** (`"degraded": true`, `cachedAt`
+  renseigné). `limit` borné 1..50 (défaut 15).
+- **Cache `person_cache`** : alimenté automatiquement à chaque recherche
+  d'identité réussie (l'upload réutilise le cache sans l'alimenter —
+  aucune saisie manuelle) ; si le nom/prénom change côté
+  proxy-metier, la propagation met à jour les documents rattachés et
+  re-planifie leur réindexation Meilisearch.
+- **Fiches internes supprimées** (migration 004) : le CRUD `/api/persons*`
+  et la table `persons` ont disparu ; les anciens documents liés à une fiche
+  conservent leur identité en `metadata.legacy_person` (filet de migration).
+
 ## Stockage externe (obligatoire)
 
 Les fichiers sont stockés sur un **volume hôte en bind mount** — `docker-compose.yml`
@@ -90,15 +117,15 @@ GED_STORAGE_DIR=/mnt/data2/ged/uploads
 
 Sans `GED_STORAGE_DIR` défini, le compose **refuse de démarrer** (fail-fast `:?`).
 Arborescence interne (toujours générée serveur, confinement anti-traversée) —
-nommage UUID pur v2 : `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}`,
-`kind` ∈ client | salarie | general (document général → `person_id="none"`).
+nommage UUID pur v2 : `{kind}/{ext_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}`,
+`kind` ∈ client | salarie | general (document général → `ext_id="none"`).
 Les anciens chemins v1 (`{doc_id}_{filename}`) restent valides ; le script
 optionnel `scripts/backfill_paths.py` permet de les homogénéiser (dry-run par défaut).
 
 ## Partage externe (FileTransfert)
 
-La dépendance est déclarée dans `backend/depends.yaml` (slug `file-transfert`), poussée
-au Hub au register. Côté **FileTransfert**, créer une fois le flux `ged-share`
+La dépendance est déclarée dans `backend/depends.yaml` (slug `file-transfert`,
+aux côtés de `proxy-metier`), poussée au Hub au register. Côté **FileTransfert**, créer une fois le flux `ged-share`
 (Admin → Dispatch → Flux, app émettrice `ged-am`) avec sa destination (dépôt NAS/SFTP/HTTP
 du tiers). La GED liste les flux via `GET /api/ft/flux` et pousse via
 `POST /api/dispatch/m2m/flux/{flux_id}/push` (header `X-App-Slug: ged-am`) ; chaque envoi
@@ -132,7 +159,8 @@ docker compose build && docker compose up -d
 make health                         # GET /api/health
 ```
 
-Rôles Hub : `user` consulte/télécharge · `manager+` dépose/modifie/partage · `admin` gère les types.
+Rôles Hub : `user` consulte/télécharge · `manager+` dépose/modifie/partage et
+recherche les identités (`/api/persons/lookup`) · `admin` gère les types.
 
 ## Développement
 

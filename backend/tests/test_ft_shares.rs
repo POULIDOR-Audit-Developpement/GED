@@ -97,7 +97,7 @@ async fn mount() -> Option<Ctx> {
         "UPLOADS_DIR".to_string(),
         uploads.path().to_string_lossy().to_string(),
     );
-    common::mount_hub_m2m(&hub, &ft.uri()).await;
+    common::mount_hub_m2m(&hub, Some(&ft.uri()), None).await;
     let state = state_with_jwks_isolated(&hub, pool, &key, cfg, registry_storage).await;
     // Cloisonnement v2 (Task 3) : fixtures v1 en visibilité complète.
     grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
@@ -145,25 +145,28 @@ async fn mock_ft_push(ctx: &Ctx, flux_id: &str, body: Value) {
         .await;
 }
 
-/// Crée une fiche via l'API (manager) et retourne son id.
-async fn create_person(ctx: &Ctx, nom: &str) -> String {
-    let (_, body) = serve(
-        ctx.router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&ctx.manager),
-            Some(json!({"kind": "client", "nom": nom, "prenom": "Bernard"})),
-        ),
+/// Seed direct d'une identité client dans `person_cache` (état dégradé
+/// pré-existant — ce harness n'expose PAS proxy-metier à la découverte,
+/// l'upload résout donc l'identité via le cache, Task 6). Retourne
+/// l'ext_id ('42').
+async fn seed_client(ctx: &Ctx, nom: &str) -> String {
+    sqlx::query(
+        "INSERT INTO person_cache (ext_source, ext_kind, ext_id, nom, prenom) \
+         VALUES ('philia', 'client', '42', $1, 'Bernard') \
+         ON CONFLICT (ext_source, ext_kind, ext_id) \
+         DO UPDATE SET nom = EXCLUDED.nom, cached_at = NOW()",
     )
-    .await;
-    body["id"].as_str().unwrap().to_string()
+    .bind(nom)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("seed person_cache");
+    "42".to_string()
 }
 
-/// Upload un document (contrat sur une fiche) et retourne son id. Le
-/// contenu est dérivé du nom de fichier : deux dépôts ne partagent JAMAIS
-/// le même sha256 (dédoublonnage 409, Task 4 v2).
-async fn upload_document(ctx: &Ctx, person_id: &str, filename: &str) -> String {
+/// Upload un document (contrat sur une identité externe client) et retourne
+/// son id. Le contenu est dérivé du nom de fichier : deux dépôts ne
+/// partagent JAMAIS le même sha256 (dédoublonnage 409, Task 4 v2).
+async fn upload_document(ctx: &Ctx, ext_id: &str, filename: &str) -> String {
     let content = format!("%PDF-1.4 contrat de test ({filename})").into_bytes();
     let parts: Vec<MpPart> = vec![
         file_part(
@@ -172,7 +175,8 @@ async fn upload_document(ctx: &Ctx, person_id: &str, filename: &str) -> String {
             "application/pdf",
             content,
         ),
-        text_part("person_id", person_id),
+        text_part("ext_kind", "client"),
+        text_part("ext_id", ext_id),
         text_part("type_id", SEED_CONTRAT),
         text_part("date_fin", "2027-06-30"),
     ];
@@ -272,8 +276,8 @@ async fn share_document_pushes_multipart() {
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
-    let person_id = create_person(&ctx, "Dupont").await;
-    let doc_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+    let ext_id = seed_client(&ctx, "Dupont").await;
+    let doc_id = upload_document(&ctx, &ext_id, "contrat-dupont.pdf").await;
 
     let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.user), FLUX_ID).await;
     assert_eq!(status, 403, "{body}");
@@ -374,8 +378,8 @@ async fn share_ft_down_503_no_row() {
         .mount(&ctx.ft)
         .await;
 
-    let person_id = create_person(&ctx, "Martin").await;
-    let doc_id = upload_document(&ctx, &person_id, "contrat-martin.pdf").await;
+    let ext_id = seed_client(&ctx, "Martin").await;
+    let doc_id = upload_document(&ctx, &ext_id, "contrat-martin.pdf").await;
 
     let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 503, "{body}");
@@ -408,9 +412,9 @@ async fn ft_shares_listed_by_document() {
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
     mock_ft_push(&ctx, FLUX_ID_2, json!({"id": "t-999"})).await;
 
-    let person_id = create_person(&ctx, "Rossi").await;
-    let doc1 = upload_document(&ctx, &person_id, "contrat-1.pdf").await;
-    let doc2 = upload_document(&ctx, &person_id, "contrat-2.pdf").await;
+    let ext_id = seed_client(&ctx, "Rossi").await;
+    let doc1 = upload_document(&ctx, &ext_id, "contrat-1.pdf").await;
+    let doc2 = upload_document(&ctx, &ext_id, "contrat-2.pdf").await;
 
     // 401 sans token sur la lecture aussi.
     let (status, body) = serve(
@@ -557,8 +561,8 @@ async fn share_ft_document_deleted_404() {
     let Some(ctx) = mount().await else { return };
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
 
-    let person_id = create_person(&ctx, "Bernard").await;
-    let doc_id = upload_document(&ctx, &person_id, "contrat-bernard.pdf").await;
+    let ext_id = seed_client(&ctx, "Bernard").await;
+    let doc_id = upload_document(&ctx, &ext_id, "contrat-bernard.pdf").await;
 
     // Document inconnu → 404.
     let (status, body) =
@@ -599,8 +603,8 @@ async fn refresh_updates_status() {
     // Le faux FT expose le suivi du transfert t-123 → « sent ».
     mock_ft_transfer(&ctx, "t-123", 200, json!({"status": "sent"})).await;
 
-    let person_id = create_person(&ctx, "Dupont").await;
-    let doc_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+    let ext_id = seed_client(&ctx, "Dupont").await;
+    let doc_id = upload_document(&ctx, &ext_id, "contrat-dupont.pdf").await;
     let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201, "{body}");
     let share_id = body["share_id"].as_str().unwrap().to_string();
@@ -670,8 +674,8 @@ async fn refresh_ft_down_503_status_kept() {
     // Le suivi FT répond 500 (FT en erreur).
     mock_ft_transfer(&ctx, "t-123", 500, json!({"error": "boom"})).await;
 
-    let person_id = create_person(&ctx, "Martin").await;
-    let doc_id = upload_document(&ctx, &person_id, "contrat-martin.pdf").await;
+    let ext_id = seed_client(&ctx, "Martin").await;
+    let doc_id = upload_document(&ctx, &ext_id, "contrat-martin.pdf").await;
     let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201, "{body}");
     let share_id = body["share_id"].as_str().unwrap().to_string();
@@ -798,8 +802,8 @@ async fn ft_shares_domain_scoped() {
     }
 
     // Le doc contrat (both) reste visible à u-rh dans l'historique.
-    let person_id = create_person(&ctx, "Dupont").await;
-    let contrat_id = upload_document(&ctx, &person_id, "contrat-dupont.pdf").await;
+    let ext_id = seed_client(&ctx, "Dupont").await;
+    let contrat_id = upload_document(&ctx, &ext_id, "contrat-dupont.pdf").await;
     let (status, body) = share_ft(&ctx, &contrat_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201, "{body}");
     let (_, list) = serve(
@@ -825,9 +829,9 @@ async fn ft_shares_list_hides_deleted_documents() {
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
     mock_ft_push(&ctx, FLUX_ID_2, json!({"id": "t-999"})).await;
 
-    let person_id = create_person(&ctx, "Gone").await;
-    let doc_alive = upload_document(&ctx, &person_id, "contrat-vivant.pdf").await;
-    let doc_gone = upload_document(&ctx, &person_id, "contrat-supprime.pdf").await;
+    let ext_id = seed_client(&ctx, "Gone").await;
+    let doc_alive = upload_document(&ctx, &ext_id, "contrat-vivant.pdf").await;
+    let doc_gone = upload_document(&ctx, &ext_id, "contrat-supprime.pdf").await;
     let (status, _) = share_ft(&ctx, &doc_alive, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 201);
     let (status, _) = share_ft(&ctx, &doc_gone, Some(&ctx.manager), FLUX_ID_2).await;

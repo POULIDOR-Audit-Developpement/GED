@@ -180,13 +180,13 @@ async fn search_injects_domain_filter() {
         .mount(&ctx.server)
         .await;
 
-    // `person_kind=salarie` ajouté : pin du mapping G1 (param API
-    // `person_kind` → filtre Meili sur l'attribut indexé `kind`).
+    // `ext_kind=salarie` ajouté : pin du mapping Task 5 (param API
+    // `ext_kind` → filtre Meili sur l'attribut indexé `ext_kind`).
     let (status, body) = serve(
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents/search?q=contrat&type_code=contrat&person_kind=salarie&page=1&page_size=20",
+            "/api/documents/search?q=contrat&type_code=contrat&ext_kind=salarie&page=1&page_size=20",
             Some(&ctx.user),
             None,
         ),
@@ -226,15 +226,16 @@ async fn search_injects_domain_filter() {
         filter.contains("type_code = \"contrat\""),
         "filtre user transmis : {filter}"
     );
-    // G1 (spec v2 §7) : le PARAM API reste `person_kind`, mais l'attribut
-    // indexé est désormais `kind` — le filtre Meili cible l'attribut indexé.
+    // Task 5 : le filtre cible l'attribut indexé `ext_kind` (identité
+    // externe) — les attributs `kind`/`person_kind` n'existent plus.
     assert!(
-        filter.contains("kind = \"salarie\""),
-        "filtre person_kind → attribut indexé kind : {filter}"
+        filter.contains("ext_kind = \"salarie\""),
+        "filtre ext_kind transmis : {filter}"
     );
+    let clauses: Vec<&str> = filter.split(" AND ").collect();
     assert!(
-        !filter.contains("person_kind ="),
-        "l'attribut person_kind n'existe plus dans l'index : {filter}"
+        clauses.iter().all(|c| !c.starts_with("kind") && !c.contains("person_kind")),
+        "les attributs kind/person_kind n'existent plus : {filter}"
     );
     // G2 : attributesToRetrieve — la recherche ne rapporcche JAMAIS
     // text_content (jusqu'à 2 Mo/doc × 20 hits inutiles côté front).
@@ -246,9 +247,9 @@ async fn search_injects_domain_filter() {
             "id",
             "titre",
             "filename",
-            "person_id",
+            "ext_id",
             "person_name",
-            "kind",
+            "ext_kind",
             "type_code",
             "type_libelle",
             "domain",
@@ -338,30 +339,16 @@ async fn search_degraded_fallback() {
     ctx.teardown().await;
 }
 
-/// G3 (spec §10) : les filtres `domain=` et `person_kind=` du /search sont
+/// G3 (spec §10) : les filtres `domain=` / `ext_kind=` du /search sont
 /// appliqués AUSSI par le repli SQL dégradé (`ListParams` partagés) —
 /// intersection avec l'habilitation (un user rh demandant domain=medicosocial
-/// → vide), person_kind filtre la fiche liée.
+/// → vide), ext_kind filtre l'identité externe liée.
 #[tokio::test]
-async fn search_degraded_fallback_applies_domain_and_person_kind() {
+async fn search_degraded_fallback_applies_domain_and_ext_kind() {
     let Some(ctx) = mount().await else { return };
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
-    // Seed SQL : un type rh, un type médico ; un document rh sur fiche
-    // salarié, un document both sur fiche client, un document médico.
-    let (salarie_id, client_id): (String, String) = {
-        let mut out = Vec::new();
-        for kind in ["salarie", "client"] {
-            let id = uuid::Uuid::new_v4().to_string();
-            sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ($1, $2, 'Doe', 'J')")
-                .bind(&id)
-                .bind(kind)
-                .execute(&ctx.state.pool)
-                .await
-                .expect("INSERT person");
-            out.push(id);
-        }
-        (out[0].clone(), out[1].clone())
-    };
+    // Seed SQL : un type rh, un type médico ; un document rh sur identité
+    // salarié, un document both sur identité client, un document médico.
     let med_type = {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
@@ -375,13 +362,23 @@ async fn search_degraded_fallback_applies_domain_and_person_kind() {
         id
     };
     let doc_rh = insert_document(&ctx, SEED_CONTRAT, Some("texte contrat")).await;
-    sqlx::query("UPDATE documents SET person_id = $2 WHERE id = $1")
-        .bind(&doc_rh)
-        .bind(&salarie_id)
-        .execute(&ctx.state.pool)
-        .await
-        .expect("personne salarié");
+    sqlx::query(
+        "UPDATE documents SET ext_source = 'philia', ext_kind = 'salarie', ext_id = '202', \
+         ext_nom = 'Martin', ext_prenom = 'Claire' WHERE id = $1",
+    )
+    .bind(&doc_rh)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("identité salarié");
     let doc_med = insert_document(&ctx, &med_type, Some("texte médical")).await;
+    sqlx::query(
+        "UPDATE documents SET ext_source = 'philia', ext_kind = 'client', ext_id = '101', \
+         ext_nom = 'Dupont', ext_prenom = 'Eve' WHERE id = $1",
+    )
+    .bind(&doc_med)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("identité client");
 
     // Meili EN PANNE (500) → repli SQL dégradé sur toutes les requêtes.
     Mock::given(method("POST"))
@@ -407,12 +404,12 @@ async fn search_degraded_fallback_applies_domain_and_person_kind() {
     assert_eq!(body["total"], 1, "{body}");
     assert_eq!(body["items"][0]["id"], doc_rh, "{body}");
 
-    // person_kind=salarie → filtre la fiche liée (le contrat salarié seul).
+    // ext_kind=salarie → l'identité salarié seule (le contrat).
     let (status, body) = serve(
         ctx.router.clone(),
         request(
             "GET",
-            "/api/documents/search?person_kind=salarie",
+            "/api/documents/search?ext_kind=salarie",
             Some(&ctx.user),
             None,
         ),
@@ -451,7 +448,56 @@ async fn search_degraded_fallback_applies_domain_and_person_kind() {
     assert_eq!(body["total"], 1, "{body}");
     assert_eq!(body["items"][0]["id"], doc_med, "{body}");
 
-    let _ = client_id;
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — filtre Meili ext_kind/ext_id : transmis tel quel (valeurs
+// échappées) aux clauses du body
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn search_meili_filters_ext_kind() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh", "medicosocial"]).await;
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "hits": [], "totalHits": 0, "facetDistribution": {},
+        })))
+        .mount(&ctx.server)
+        .await;
+
+    let (status, _) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/search?ext_kind=salarie&ext_id=202",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // Le filtre transmis à Meili porte les DEUX clauses ext (identité
+    // externe) en plus du domaine injecté serveur.
+    let searches = received_json(&ctx.server, "POST", SEARCH_ROUTE).await;
+    assert_eq!(searches.len(), 1, "{searches:?}");
+    let filter = searches[0]["filter"].as_str().expect("filter string");
+    assert!(
+        filter.contains("ext_kind = \"salarie\""),
+        "filtre ext_kind transmis : {filter}"
+    );
+    assert!(
+        filter.contains("ext_id = \"202\""),
+        "filtre ext_id transmis : {filter}"
+    );
+    assert!(
+        !filter.contains("person_id") && !filter.contains("\"kind\""),
+        "les filtres person_id/kind n'existent plus : {filter}"
+    );
+
     ctx.teardown().await;
 }
 
@@ -510,9 +556,14 @@ async fn sync_pushes_meili_doc() {
     // (`facets?.domain`) — « type_domain » n'existe plus dans l'index.
     assert_eq!(pushed["domain"], "both", "{pushed}");
     assert_eq!(pushed["status"], "actif", "{pushed}");
-    // G1 : l'attribut indexé de la fiche est « kind » (param API inchangé
-    // `person_kind`) — document général → null.
-    assert_eq!(pushed["kind"], Value::Null, "{pushed}");
+    // Task 5 : les attributs indexés de l'identité sont `ext_kind`/`ext_id`
+    // (l'ancien `kind` n'existe plus) — document général → null.
+    assert_eq!(pushed["ext_kind"], Value::Null, "{pushed}");
+    assert_eq!(pushed["ext_id"], Value::Null, "{pushed}");
+    assert!(
+        pushed.get("kind").is_none() && pushed.get("person_id").is_none(),
+        "les attributs kind/person_id n'existent plus : {pushed}"
+    );
     assert_eq!(pushed["person_name"], "", "{pushed}");
     assert!(
         pushed["text_content"]
@@ -815,11 +866,10 @@ async fn purge_log_endpoint_paginates() {
 fn pushed_doc_exposes_all_filterable_attributes() {
     let row = DocumentRow {
         id: "d1".to_string(),
-        person_id: Some("p1".to_string()),
         type_id: "t1".to_string(),
         titre: "Titre".to_string(),
         filename: "fichier.pdf".to_string(),
-        stored_path: "client/p1/contrat/2026/11/d1.pdf".to_string(),
+        stored_path: "client/201/contrat/2026/11/d1.pdf".to_string(),
         mime_type: Some("application/pdf".to_string()),
         size_bytes: 12,
         sha256: "0".repeat(64),
@@ -834,9 +884,11 @@ fn pushed_doc_exposes_all_filterable_attributes() {
         search_status: "indexed".to_string(),
         retention_until: NaiveDate::from_ymd_opt(2031, 1, 1),
         metadata: None,
-        person_nom: Some("Dupont".to_string()),
-        person_prenom: Some("Jean".to_string()),
-        person_kind: Some("client".to_string()),
+        ext_source: Some("philia".to_string()),
+        ext_kind: Some("client".to_string()),
+        ext_id: Some("201".to_string()),
+        ext_nom: Some("DUPONT".to_string()),
+        ext_prenom: Some("Eve".to_string()),
         type_code: "contrat".to_string(),
         type_libelle: "Contrat".to_string(),
         type_domain: "rh".to_string(),
@@ -852,13 +904,14 @@ fn pushed_doc_exposes_all_filterable_attributes() {
     assert_eq!(doc["domain"], "rh", "habilitation portée par « domain » : {doc}");
     assert_eq!(doc["type_code"], "contrat", "{doc}");
     assert_eq!(doc["status"], "actif", "{doc}");
-    assert_eq!(doc["person_id"], "p1", "{doc}");
-    // G1 (spec v2 §7) : l'attribut indexé est « kind » (la valeur vient de
-    // `row.person_kind` — champ struct inchangé, seul le NOM indexé change).
-    assert_eq!(doc["kind"], "client", "{doc}");
+    // Task 5 : l'identité externe est indexée sous ext_kind/ext_id —
+    // person_name concaténé (recherche nominative).
+    assert_eq!(doc["ext_kind"], "client", "{doc}");
+    assert_eq!(doc["ext_id"], "201", "{doc}");
+    assert_eq!(doc["person_name"], "DUPONT Eve", "{doc}");
     assert!(
-        doc.get("person_kind").is_none(),
-        "l'attribut indexé person_kind n'existe plus : {doc}"
+        doc.get("kind").is_none() && doc.get("person_id").is_none(),
+        "les attributs kind/person_id n'existent plus : {doc}"
     );
 }
 

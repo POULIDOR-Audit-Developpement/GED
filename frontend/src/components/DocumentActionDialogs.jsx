@@ -4,7 +4,7 @@ import ShareFtDialog from './ShareFtDialog.jsx'
 
 // Boîtes d'action associées à useDocumentActions (Tasks 11-12) : confirmation
 // de suppression, édition de métadonnées, partage FileTransfert. Rendu unique
-// partagé par DocumentsView et PersonDetail (l'erreur éventuelle est affichée
+// partagé par DocumentsView et DeadlinesView (l'erreur éventuelle est affichée
 // par la vue hôte via actions.error).
 export default function DocumentActionDialogs({ actions, types = [] }) {
   return (

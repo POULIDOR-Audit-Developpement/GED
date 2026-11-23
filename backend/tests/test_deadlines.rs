@@ -83,9 +83,9 @@ async fn insert_document(
     let id = uuid::Uuid::new_v4().to_string();
     let stored_path = format!("test/{id}/contrat.pdf");
     sqlx::query(
-        "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
          mime_type, size_bytes, sha256, date_fin, uploaded_by) \
-         VALUES ($1, NULL, $2, $3, $3, $4, 'application/pdf', 100, $5, $6, 'tester')",
+         VALUES ($1, $2, $3, $3, $4, 'application/pdf', 100, $5, $6, 'tester')",
     )
     .bind(&id)
     .bind(SEED_CONTRAT)
@@ -150,12 +150,13 @@ async fn deadlines_include_overdue_and_upcoming() {
     assert_eq!(items[0]["titre"], "Contrat dépassé");
     assert_eq!(items[1]["titre"], "Contrat imminent");
 
-    // Shape DocumentItem (réutilisation Task 7) : JOIN peuplé, stored_path
-    // jamais exposé.
+    // Shape DocumentItem (réutilisation Task 7) : identité externe absente
+    // (document général), stored_path jamais exposé.
     let first = &items[0];
     assert_eq!(first["type_code"], "contrat");
     assert_eq!(first["type_libelle"], "Contrat");
-    assert!(first["person_nom"].is_null());
+    assert!(first["personName"].is_null());
+    assert!(first["extKind"].is_null());
     assert!(first.get("stored_path").is_none(), "stored_path exposé : {first}");
     assert_eq!(first["date_fin"], (today - chrono::Duration::days(1)).to_string());
 

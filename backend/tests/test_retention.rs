@@ -143,25 +143,6 @@ fn plus_years(base: NaiveDate, years: u32) -> NaiveDate {
         .expect("addition années")
 }
 
-/// Fiche créée via l'API (manager) — retourne son id.
-async fn create_person(ctx: &Ctx, nom: &str) -> String {
-    create_person_kind(ctx, "client", nom).await
-}
-
-async fn create_person_kind(ctx: &Ctx, kind: &str, nom: &str) -> String {
-    let (_, body) = serve(
-        ctx.router.clone(),
-        request(
-            "POST",
-            "/api/persons",
-            Some(&ctx.manager),
-            Some(json!({"kind": kind, "nom": nom, "prenom": "Test"})),
-        ),
-    )
-    .await;
-    body["id"].as_str().unwrap().to_string()
-}
-
 // ---------------------------------------------------------------------------
 // Upload — base date_fin, base created_at, retention_years NULL
 // ---------------------------------------------------------------------------
@@ -215,78 +196,26 @@ async fn upload_retention_years_null_means_never() {
     .expect("type diplome seedé")
     .0;
 
-    // NB : diplome applies_to salarie → upload AVEC fiche salarié.
-    let person_id = create_person_kind(&ctx, "salarie", "Salarié").await;
-    let parts = vec![
-        file_part("files", "diplome.pdf", "application/pdf", b"d".to_vec()),
-        text_part("person_id", &person_id),
-        text_part("type_id", &diplome_id),
-    ];
-    let (status, body) = serve(
-        ctx.router.clone(),
-        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    // NB : diplome applies_to salarie — l'upload typé exige une résolution
+    // proxy-metier (hors périmètre de ce test rétention) : document inséré
+    // en DIRECT avec une identité salarié (CHECK ext_complete respecté).
+    let doc_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom) \
+         VALUES ($1, $2, 'diplome', 'diplome.pdf', 'bulk/diplome.pdf', 'application/pdf', \
+         10, $3, 'tester', 'philia', 'salarie', '77', 'Salarié')",
     )
-    .await;
-    assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    .bind(&doc_id)
+    .bind(&diplome_id)
+    .bind("0".repeat(64))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document diplome");
 
     assert!(
         retention_of(&ctx, &doc_id).await.is_none(),
         "retention_years NULL → retention_until NULL (jamais purgée)"
-    );
-
-    ctx.teardown().await;
-}
-
-// ---------------------------------------------------------------------------
-// Clôture fiche — base = date de clôture (docs sans dates)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn person_closure_rebases_open_documents() {
-    let Some(ctx) = mount().await else { return };
-    let type_id = insert_type(&ctx, "dossier-5ans", Some(5)).await;
-    let person_id = create_person(&ctx, "Fermé").await;
-
-    // Doc sans dates, créé il y a 10 jours (INSERT direct — backdate du
-    // created_at pour DISTINGUER la base created_at de la base clôture).
-    let doc_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
-         mime_type, size_bytes, sha256, uploaded_by, created_at, updated_at) \
-         VALUES ($1, $2, $3, 'ancien', 'ancien.pdf', 'test/ancien.pdf', \
-         'application/pdf', 10, $4, 'tester', NOW() - interval '10 days', \
-         NOW() - interval '10 days')",
-    )
-    .bind(&doc_id)
-    .bind(&person_id)
-    .bind(&type_id)
-    .bind("0".repeat(64))
-    .execute(&ctx.state.pool)
-    .await
-    .expect("INSERT direct document backdaté");
-
-    // DELETE fiche → soft (documents liés) → clôture = aujourd'hui.
-    let (status, body) = serve(
-        ctx.router.clone(),
-        request(
-            "DELETE",
-            &format!("/api/persons/{person_id}"),
-            Some(&ctx.manager),
-            None,
-        ),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body, json!({"message": "Fiche archivée"}), "{body}");
-
-    // Base = date de CLÔTURE (+5 ans), PAS created_at (+5 ans) : les deux
-    // diffèrent de 10 jours — la vérification les distingue.
-    let attendu = plus_years(chrono::Utc::now().date_naive(), 5);
-    assert_eq!(
-        retention_of(&ctx, &doc_id).await,
-        Some(attendu),
-        "clôture fiche → base = date de clôture"
     );
 
     ctx.teardown().await;

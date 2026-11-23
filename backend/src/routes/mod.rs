@@ -6,7 +6,8 @@
 //! DERNIER, miroir de l'assemblage items du squelette).
 //!
 //! Task 3 : `ged_router` vide ; enrichi par les Tasks 5-9 :
-//! - Task 5 : [`persons`] (fiches, garde homonymes) ;
+//! - Task 5 : [`persons`] — réduit en Task 7 (plan 2026-11-22) au seul
+//!   `GET /api/persons/lookup` (le CRUD fiches est supprimé) ;
 //! - Tasks 6-9 : [`document_types`], [`documents`], [`deadlines`], [`ft_shares`].
 
 use std::sync::Arc;

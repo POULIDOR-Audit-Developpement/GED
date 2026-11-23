@@ -12,8 +12,8 @@
 //!   silencieuse). `days` défaut 30 ; hors 1..365 (0, négatif, non
 //!   numérique, > 365) → défaut 30. Borne incluse.
 //! - UNE seule requête JOIN (projection [`super::documents::SELECT_DOCUMENT`]
-//!   : LEFT JOIN persons + JOIN document_types), tri `date_fin` ASC,
-//!   tableau nu de `DocumentItem` (shape unique Task 7).
+//!   : JOIN document_types — le LEFT JOIN fiches a disparu en Task 5), tri
+//!   `date_fin` ASC, tableau nu de `DocumentItem` (shape unique Task 7).
 
 use std::sync::Arc;
 

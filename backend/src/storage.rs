@@ -4,12 +4,12 @@
 //! Stockage confiné des documents (Task 4 plan v1, Task 2 plan v2
 //! 2026-11-22) — spec GED §8 (confinement anti-traversée, même modèle que
 //! `StorageManager` socle) et spec v2 §4 (nommage UUID pur partitionné :
-//! `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` sous
+//! `{kind}/{ext_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` sous
 //! `UPLOADS_DIR`).
 //!
 //! Règles de sécurité (Review Focus 1 du plan) :
 //! - le chemin est TOUJOURS généré serveur : aucune entrée utilisateur n'est
-//!   concaténée telle quelle dans un path — `person_id`/`type_code`/`doc_id`
+//!   concaténée telle quelle dans un path — `ext_id`/`type_code`/`doc_id`
 //!   (et l'extension) sont validés strictement (alnum + dash), le nom
 //!   original n'entre plus dans le chemin (seul [`safe_extension`] survit,
 //!   figé en `[a-z0-9]` ≤ 8 car.) ;
@@ -185,15 +185,15 @@ fn canonical_ancestor(path: &Path) -> PathBuf {
 
 /// Construit le chemin serveur complet d'un document (nommage UUID pur,
 /// spec v2 §4) :
-/// `base/{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` —
+/// `base/{kind}/{ext_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` —
 /// partition année/mois du dépôt (`on_date`, `%Y` zéro-pad 4, `%m` pad 2),
 /// nom = id serveur + extension sûre [`safe_extension`]. Les validations de
 /// confinement v1 sont conservées à l'identique.
 ///
 /// Défensif (spec §8) : `kind` doit valoir `client`, `salarie` — ou
-/// `general`, arbo des documents sans fiche (`person_id="none"`,
+/// `general`, arbo des documents sans identité (`ext_id="none"`,
 /// cohérence fixée et pinée par test) — sinon
-/// [`StorageError::InvalidFilename`] ; `person_id`/`type_code`/`doc_id`
+/// [`StorageError::InvalidFilename`] ; `ext_id`/`type_code`/`doc_id`
 /// doivent être alnum+dash non vides — l'extension aussi (l'appelant
 /// contractuel est [`safe_extension`], mais toute valeur hors alnum est
 /// traitée comme une tentative d'évasion) — sinon
@@ -202,7 +202,7 @@ fn canonical_ancestor(path: &Path) -> PathBuf {
 pub fn build_stored_path(
     base: &Path,
     kind: &str,
-    person_id: &str,
+    ext_id: &str,
     type_code: &str,
     doc_id: &str,
     ext: &str,
@@ -212,7 +212,7 @@ pub fn build_stored_path(
         return Err(StorageError::InvalidFilename);
     }
     for (label, value) in [
-        ("person_id", person_id),
+        ("ext_id", ext_id),
         ("type_code", type_code),
         ("doc_id", doc_id),
         ("ext", ext),
@@ -226,7 +226,7 @@ pub fn build_stored_path(
     // %Y zero-pad 4, %m zero-pad 2 (chrono) — partition {YYYY}/{MM}/.
     let full = base
         .join(kind)
-        .join(person_id)
+        .join(ext_id)
         .join(type_code)
         .join(on_date.format("%Y/%m").to_string())
         .join(format!("{doc_id}.{ext}"));
@@ -246,7 +246,7 @@ pub fn build_stored_path(
 // ---------------------------------------------------------------------------
 
 /// Écrit les octets du document à `full`, en créant les répertoires parents
-/// (`base/{kind}/{person_id}/{type_code}/{YYYY}/{MM}/` n'existe pas au
+/// (`base/{kind}/{ext_id}/{type_code}/{YYYY}/{MM}/` n'existe pas au
 /// premier dépôt).
 pub fn write_document(full: &Path, bytes: &[u8]) -> Result<(), StorageError> {
     if let Some(parent) = full.parent() {
@@ -317,7 +317,7 @@ mod tests {
         );
     }
 
-    /// Documents généraux (Task 7) : kind `general` + person_id `none` —
+    /// Documents généraux (Task 7) : kind `general` + ext_id `none` —
     /// arbo `{base}/general/none/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}`,
     /// toujours confinée (cohérence fixée une fois, pinée ici — pin miroir
     /// test_storage : `2026/11/d9.pdf`).

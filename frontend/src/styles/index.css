@@ -17,14 +17,6 @@
   gap: var(--hub-space-4);
 }
 
-/* Détail fiche : grille d'informations */
-.ged-detail-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: var(--hub-space-4);
-  margin-top: var(--hub-space-3);
-}
-
 /* Dépôt : zone de drag & drop native (état, pas d'animation) */
 .ged-dropzone {
   display: flex;

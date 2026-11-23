@@ -108,19 +108,19 @@ fn safe_extension_lowercase_filtered_and_fallback() {
 
 // ---------------------------------------------------------------------------
 // build_stored_path — arborescence UUID pure
-// {kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}
+// {kind}/{ext_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}
 // ---------------------------------------------------------------------------
 
 #[test]
 fn build_stored_path_rejects_traversal_in_ids() {
     let base = std::env::temp_dir().join("ged-storage-test-ids");
     let d = deposit_date();
-    // person_id hostile : JAMAIS concaténé — erreur de confinement.
+    // ext_id hostile : JAMAIS concaténé — erreur de confinement.
     let err = build_stored_path(&base, "client", "../../x", "contrat", "doc-1", "pdf", d)
         .expect_err("traversée refusée");
     assert!(matches!(err, StorageError::PathEscape), "reçu : {err:?}");
 
-    for hostile in [("../x", "person_id"), ("a/b", "person_id")] {
+    for hostile in [("../x", "ext_id"), ("a/b", "ext_id")] {
         let (value, _) = hostile;
         let err = build_stored_path(&base, "client", value, "contrat", "doc-1", "pdf", d)
             .expect_err("composant invalide refusé");
@@ -188,7 +188,7 @@ fn build_stored_path_shape_uuid_pure() {
             .join("2026")
             .join("11")
             .join("d9.pdf"),
-        "arbo kind/person_id/type_code/YYYY/MM/doc_id.ext : {path:?}"
+        "arbo kind/ext_id/type_code/YYYY/MM/doc_id.ext : {path:?}"
     );
 
     // Zéro-pad : janvier → "2026/01" (MM sur 2 chiffres).

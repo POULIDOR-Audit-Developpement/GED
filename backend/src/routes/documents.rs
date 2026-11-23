@@ -8,25 +8,30 @@
 //! - Rôles (miroir persons/document_types) : GET + download =
 //!   `require_role(USER)` en `route_layer` ; POST/PUT/PATCH/DELETE =
 //!   sous-router `require_role(MANAGER)` — 401/403 byte-exact hub-client.
-//! - `DocumentItem` : shape unique du plan (15 colonnes documents + person_*
-//!   et type_* du JOIN), centralisée dans [`document_item_json`] et
-//!   réutilisée par Tasks 8/10/11/12 ; `stored_path` JAMAIS exposé.
+//! - `DocumentItem` : shape unique du plan (colonnes documents exposées +
+//!   identité externe ext*/personName et type_*), centralisée dans
+//!   [`document_item_json`] et réutilisée par Tasks 8/10/11/12 ;
+//!   `stored_path` JAMAIS exposé.
 //! - Upload (ordre de validations FIXÉ par le plan, FIX I-1 streaming) :
 //!   lecture multipart STREAMÉE (chunks → fichier temporaire sous
 //!   UPLOADS_DIR, taille + SHA-256 incrémentaux — jamais d'octets complets
 //!   en RAM) avec abort early au fil des parts : nb fichiers > limite (422
 //!   « Trop de fichiers ») ou taille > limite (422 « Fichier trop
 //!   volumineux ») arrêtent la lecture dès détection. Puis dates → type
-//!   existe (404) → fiche existe (404) → cohérence applies_to/kind (422),
-//!   toutes AVANT tout déplacement de temporaire. Enfin
-//!   [`crate::storage::build_stored_path`] (chemin serveur confiné),
+//!   existe (404) → identité externe résolue SERVEUR (422 fail-closed) →
+//!   cohérence applies_to/kind (422), toutes AVANT tout déplacement de
+//!   temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
+//!   ENSEMBLE, résolution 1) proxy-metier `resolve_by_id` (snapshot
+//!   ext_nom/ext_prenom frais) → 2) repli `person_cache::get` → 3) 422
+//!   « Identité inconnue » (404 amont) / « Identité non vérifiable » (proxy
+//!   KO + cache vide) ; les champs client ext_nom/ext_prenom sont IGNORÉS.
+//!   Enfin [`crate::storage::build_stored_path`] (chemin serveur confiné),
 //!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
 //!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
 //!   Arborescence UUID pure (spec v2 §4) :
-//!   `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ;
-//!   documents généraux (person_id NULL) → `kind="general"`,
-//!   `person_id="none"` (cohérence fixée une fois pour toutes, pinée par
-//!   test).
+//!   `{kind}/{identité}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ; documents
+//!   généraux → `kind="general"`, `identité="none"` (cohérence fixée une
+//!   fois pour toutes, pinée par test).
 //! - Download : stream (ReaderStream, pas de lecture complète en mémoire,
 //!   spec §8) ; fichier absent du volume → 404 « Document introuvable »,
 //!   jamais 500.
@@ -71,6 +76,8 @@ use super::detail_response;
 use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
+use crate::person_cache;
+use crate::proxy_metier::resolve_by_id;
 use crate::storage;
 
 // ---------------------------------------------------------------------------
@@ -103,26 +110,6 @@ pub async fn recompute_for_document(
          FROM document_types t WHERE d.type_id = t.id AND d.id = $1"
     ))
     .bind(document_id)
-    .execute(pool)
-    .await
-    .map(|_| ())
-}
-
-/// Recalcule les documents SANS dates d'une fiche à sa CLÔTURE (soft
-/// delete `actif=false`) : base = date de clôture (`NOW()::date`) — SQL
-/// canonique du plan (Task 5), `document_date` portée par `date_debut`.
-pub async fn recompute_for_person_closure(
-    pool: &sqlx::PgPool,
-    person_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE documents SET retention_until = \
-         (NOW()::date + make_interval(years => t.retention_years))::date \
-         FROM document_types t \
-         WHERE documents.type_id = t.id AND documents.person_id = $1 \
-         AND documents.date_fin IS NULL AND documents.date_debut IS NULL",
-    )
-    .bind(person_id)
     .execute(pool)
     .await
     .map(|_| ())
@@ -182,12 +169,11 @@ pub fn documents_router(state: Arc<AppState>) -> Router {
 // Représentation — DocumentItem, shape UNIQUE (Tasks 8/10/11/12)
 // ---------------------------------------------------------------------------
 
-/// Ligne document + champs des JOIN (miroir SELECT_DOCUMENT) — jamais
+/// Ligne document + champs du type (miroir SELECT_DOCUMENT) — jamais
 /// sérialisée directement : passer par [`document_item_json`].
 #[derive(Debug, sqlx::FromRow)]
 pub struct DocumentRow {
     pub id: String,
-    pub person_id: Option<String>,
     pub type_id: String,
     pub titre: String,
     pub filename: String,
@@ -206,11 +192,14 @@ pub struct DocumentRow {
     pub search_status: String,
     pub retention_until: Option<NaiveDate>,
     pub metadata: Option<Value>,
-    pub person_nom: Option<String>,
-    pub person_prenom: Option<String>,
-    /// `kind` de la fiche liée (LEFT JOIN — NULL pour un document général).
-    /// v2 Task 7 : projeté par SELECT_DOCUMENT, consommé par le doc Meili.
-    pub person_kind: Option<String>,
+    /// Identité externe Philia (Task 1) : source toujours "philia", kind
+    /// client|salarie, id amont, snapshot nom/prénom — tout NULL = document
+    /// général.
+    pub ext_source: Option<String>,
+    pub ext_kind: Option<String>,
+    pub ext_id: Option<String>,
+    pub ext_nom: Option<String>,
+    pub ext_prenom: Option<String>,
     pub type_code: String,
     pub type_libelle: String,
     /// Domaine métier du type (`rh` | `medicosocial` | `both`) — v2 Task 7,
@@ -218,29 +207,36 @@ pub struct DocumentRow {
     pub type_domain: String,
 }
 
-/// Projection JOIN utilisée par toutes les lectures (listes, fiche, PUT,
-/// PATCH, deadlines Task 8) — LEFT JOIN persons (document général) +
-/// JOIN document_types. `pub` : partagée avec `routes::deadlines` (une
-/// seule définition, shape DocumentItem unique). v2 (Task 4) : +
-/// `search_status` (worker Task 6, défaut colonne 'pending'),
-/// `retention_until` (Task 5) et `metadata` (JSONB).
-pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.person_id, d.type_id, d.titre, d.filename, \
+/// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
+/// deadlines Task 8) — JOIN document_types SANS join persons (Task 5 : les
+/// documents portent leur identité en colonnes ext_* ; la colonne legacy
+/// des fiches internes n'est plus projetée, Task 7). `pub` : partagée avec
+/// `routes::deadlines` et `routes::ft_shares` (une seule définition,
+/// shape DocumentRow unique).
+pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, \
-     p.nom AS person_nom, p.prenom AS person_prenom, p.kind AS person_kind, \
+     d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
-     LEFT JOIN persons p ON p.id = d.person_id \
      JOIN document_types t ON t.id = d.type_id";
 
 /// Shape `DocumentItem` du plan — centralisée UNE fois, utilisée partout
 /// (stored_path volontairement absent : jamais exposé, spec §8). v2
-/// (Task 4) : + `search_status`, `retention_until`, `metadata`.
+/// (Task 4) : + `search_status`, `retention_until`, `metadata`. Task 5 :
+/// identité externe en clés camelCase `extKind`/`extId`/`extNom`/`extPrenom`
+/// (miroir du lookup persons) + `personName` = ext_nom + " " + ext_prenom
+/// (null si aucune identité) — les champs person_* du JOIN persons
+/// disparaissent.
 pub fn document_item_json(row: &DocumentRow) -> Value {
+    let person_name = row.ext_nom.as_deref().map(|nom| {
+        format!("{nom} {}", row.ext_prenom.as_deref().unwrap_or_default())
+            .trim()
+            .to_string()
+    });
     json!({
         "id": row.id,
-        "person_id": row.person_id,
         "type_id": row.type_id,
         "titre": row.titre,
         "filename": row.filename,
@@ -257,16 +253,20 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "search_status": row.search_status,
         "retention_until": row.retention_until.map(|d| d.to_string()),
         "metadata": row.metadata,
-        "person_nom": row.person_nom,
-        "person_prenom": row.person_prenom,
+        "extKind": row.ext_kind,
+        "extId": row.ext_id,
+        "extNom": row.ext_nom,
+        "extPrenom": row.ext_prenom,
+        "personName": person_name,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
     })
 }
 
 /// Shape du DOCUMENT Meilisearch (Task 7, spec v2 §7) — id = id SQL
-/// (VARCHAR(36)), `person_name` concaténé pour la recherche, `domain`
-/// portant le cloisonnement (champ indexé attendu par le filtre serveur
+/// (VARCHAR(36)), `person_name` concaténé pour la recherche (Task 5 :
+/// depuis les colonnes ext_nom/ext_prenom), `domain` portant le
+/// cloisonnement (champ indexé attendu par le filtre serveur
 /// `domain IN [...]`, la facette `domain` et le front `facets?.domain` —
 /// review finale C1 : un nom « type_domain » n'était ciblé par AUCUN
 /// filterableAttribute → recherche vide pour tout utilisateur habilité),
@@ -280,8 +280,8 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
 pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
     let person_name = format!(
         "{} {}",
-        row.person_nom.as_deref().unwrap_or_default(),
-        row.person_prenom.as_deref().unwrap_or_default(),
+        row.ext_nom.as_deref().unwrap_or_default(),
+        row.ext_prenom.as_deref().unwrap_or_default(),
     )
     .trim()
     .to_string();
@@ -289,12 +289,11 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "id": row.id,
         "titre": row.titre,
         "filename": row.filename,
-        "person_id": row.person_id,
+        // Task 5 : l'identité externe est indexée sous ext_id/ext_kind
+        // (les anciens attributs de fiche interne n'existent plus).
+        "ext_id": row.ext_id,
         "person_name": person_name,
-        // spec v2 §7 : attribut indexé « kind » (G1) — la valeur reste
-        // `row.person_kind` (champ struct inchangé), seul le NOM indexé a
-        // changé ; le param API de recherche reste `person_kind`.
-        "kind": row.person_kind,
+        "ext_kind": row.ext_kind,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
@@ -385,36 +384,6 @@ fn db_error(context: &str, err: sqlx::Error) -> Response {
         StatusCode::INTERNAL_SERVER_ERROR,
         format!("Opération impossible : {err}"),
     )
-}
-
-/// Documents ACTIFS d'une fiche (branchement GET /api/persons/{id}) — tri
-/// date_fin ASC NULLS LAST puis created_at DESC (contrat du plan Task 7).
-/// Cloisonnement v2 (Task 3) : `domains` = habilitations du porteur du
-/// token (`allowed_domains`) — `Some([])` → aucune ligne (fail-closed,
-/// sans requête), sinon clause domaine (types `both` toujours visibles).
-pub async fn documents_for_person(
-    pool: &sqlx::PgPool,
-    person_id: &str,
-    domains: Option<&Vec<String>>,
-) -> Result<Vec<DocumentRow>, sqlx::Error> {
-    if let Some(list) = domains {
-        if list.is_empty() {
-            return Ok(Vec::new());
-        }
-    }
-    // $2 = habilitations (la requête JOIN déjà `t` via SELECT_DOCUMENT).
-    let mut sql = format!(
-        "{SELECT_DOCUMENT} WHERE d.person_id = $1 AND d.deleted_at IS NULL"
-    );
-    if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
-    }
-    sql.push_str(" ORDER BY d.date_fin ASC NULLS LAST, d.created_at DESC, d.id DESC");
-    let mut query = sqlx::query_as::<_, DocumentRow>(&sql).bind(person_id);
-    if let Some(list) = domains {
-        query = query.bind(list);
-    }
-    query.fetch_all(pool).await
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +571,20 @@ async fn stream_field_to_temp(
     })
 }
 
+/// Identité externe RÉSOLUE CÔTÉ SERVEUR (Task 6, specs D7/D8) — le
+/// snapshot nom/prénom vient du proxy-metier ou du cache local, JAMAIS des
+/// champs client. `ext_source` est épinglé à "philia" (contrat amont gelé).
+struct ResolvedIdentity {
+    ext_kind: String,
+    ext_id: String,
+    ext_nom: String,
+    ext_prenom: Option<String>,
+}
+
+impl ResolvedIdentity {
+    const EXT_SOURCE: &'static str = "philia";
+}
+
 async fn upload_documents(
     State(state): State<Arc<AppState>>,
     guard: RoleGuard,
@@ -782,28 +765,74 @@ async fn upload_documents(
             Err(err) => return db_error("Upload lecture type", err),
         };
 
-    // ---- 5. Fiche existe si fournie (404 « Fiche introuvable ») —
-    //         document général sinon (person_id NULL).
-    let person_id = fields.get("person_id").filter(|id| !id.is_empty()).cloned();
-    let person_kind: Option<String> = match &person_id {
-        Some(pid) => match sqlx::query_as::<_, (String,)>(
-            "SELECT kind FROM persons WHERE id = $1",
-        )
-        .bind(pid)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((kind,))) => Some(kind),
-            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string()),
-            Err(err) => return db_error("Upload lecture fiche", err),
-        },
-        None => None,
+    // ---- 5. Identité externe (Task 6, specs D7/D8) : champs texte
+    //         `ext_kind` + `ext_id` fournis ENSEMBLE ou absents ENSEMBLE
+    //         (422 « … ensemble ») — document général sinon. La résolution
+    //         est SERVEUR (jamais de confiance au client pour le snapshot) :
+    //         1) proxy-metier `resolve_by_id` → snapshot frais
+    //         (ext_source="philia", ext_nom/ext_prenom de l'amont) ;
+    //         2) proxy KO (Err) → repli `person_cache::get` → snapshot du
+    //         cache ;
+    //         3) id inconnu (Ok(None), 404 amont) → 422 « Identité inconnue
+    //         côté proxy-metier » ;
+    //         4) ni 1 ni 2 → 422 « Identité non vérifiable … » (fail-closed :
+    //         JAMAIS de doc rattaché à une identité non vérifiée).
+    //         Les champs client ext_nom/ext_prenom, s'ils existent, sont
+    //         IGNORÉS (jamais lus).
+    let identity = match (
+        fields.get("ext_kind").filter(|k| !k.is_empty()),
+        fields.get("ext_id").filter(|i| !i.is_empty()),
+    ) {
+        (Some(ext_kind), Some(ext_id)) => {
+            match resolve_by_id(&state, ext_kind, ext_id).await {
+                Ok(Some(person)) => Some(ResolvedIdentity {
+                    ext_kind: ext_kind.clone(),
+                    ext_id: ext_id.clone(),
+                    ext_nom: person.nom,
+                    ext_prenom: person.prenom,
+                }),
+                Ok(None) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Identité inconnue côté proxy-metier".to_string(),
+                    );
+                }
+                Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
+                    Ok(Some(rec)) => Some(ResolvedIdentity {
+                        ext_kind: ext_kind.clone(),
+                        ext_id: ext_id.clone(),
+                        ext_nom: rec.nom,
+                        ext_prenom: rec.prenom,
+                    }),
+                    Ok(None) => {
+                        return detail_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Identité non vérifiable : proxy-metier injoignable et identité \
+                             absente du cache local"
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => return db_error("Upload lecture cache identité", err),
+                },
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ext_kind et ext_id doivent être fournis ensemble".to_string(),
+            );
+        }
+        (None, None) => None,
     };
 
-    // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit).
-    if let Err(response) =
-        check_coherence(&applies_to, &type_code, person_kind.as_deref())
-    {
+    // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit)
+    //         : kind = celui de l'identité externe (doc typé), None pour un
+    //         document général — sémantique inchangée.
+    if let Err(response) = check_coherence(
+        &applies_to,
+        &type_code,
+        identity.as_ref().map(|identity| identity.ext_kind.as_str()),
+    ) {
         return response;
     }
 
@@ -868,11 +897,17 @@ async fn upload_documents(
     //         le streaming (abort early 422) — ici les temporaires (validés,
     //         empreinte et taille connus) rejoignent leur chemin final par
     //         rename, PUIS l'INSERT. Arbo UUID pure (spec v2 §4)
-    //         {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ — document
-    //         général : kind="general", person_id="none" (cohérence fixée,
-    //         pinée test).
-    let storage_kind = person_kind.clone().unwrap_or_else(|| "general".to_string());
-    let storage_person = person_id.clone().unwrap_or_else(|| "none".to_string());
+    //         {kind}/{identité}/{type_code}/{YYYY}/{MM}/ — doc typé :
+    //         kind=ext_kind, identité=ext_id ; document général :
+    //         kind="general", identité="none" (cohérence fixée, pinée test).
+    let storage_kind = identity
+        .as_ref()
+        .map(|identity| identity.ext_kind.clone())
+        .unwrap_or_else(|| "general".to_string());
+    let storage_identity = identity
+        .as_ref()
+        .map(|identity| identity.ext_id.clone())
+        .unwrap_or_else(|| "none".to_string());
     let base = StdPath::new(&state.cfg.uploads_dir);
     let titre = fields
         .get("titre")
@@ -908,7 +943,7 @@ async fn upload_documents(
         let full = match storage::build_stored_path(
             base,
             &storage_kind,
-            &storage_person,
+            &storage_identity,
             &type_code,
             &doc_id,
             &ext,
@@ -930,7 +965,7 @@ async fn upload_documents(
         // Validations passées → le temporaire rejoint son chemin final par
         // rename (même volume ; la cible n'existe jamais : doc_id uuid v4).
         // Répertoires parents créés d'abord (miroir write_document : l'arbo
-        // {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ n'existe pas au
+        // {kind}/{identité}/{type_code}/{YYYY}/{MM}/ n'existe pas au
         // premier dépôt).
         // En cas d'échec, le temporaire est supprimé par le drop de
         // l'erreur de persistance.
@@ -959,14 +994,34 @@ async fn upload_documents(
             .to_string();
         let sha256 = file.sha256;
         let size_bytes = file.size_bytes as i64;
+        // Rattachement (Task 6) : ext_source/ext_kind/ext_id/ext_nom/
+        // ext_prenom (l'upload n'écrit JAMAIS la colonne legacy des fiches
+        // internes ; snapshot nom/prénom résolu serveur, tout NULL pour un
+        // document général).
+        let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = match &identity {
+            Some(identity) => (
+                Some(ResolvedIdentity::EXT_SOURCE),
+                Some(identity.ext_kind.as_str()),
+                Some(identity.ext_id.as_str()),
+                Some(identity.ext_nom.as_str()),
+                identity.ext_prenom.as_deref(),
+            ),
+            None => (None, None, None, None, None),
+        };
         let inserted = sqlx::query(
-            "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+            "INSERT INTO documents (id, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
+             type_id, titre, filename, stored_path, \
              mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
              metadata, parent_document_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             $17, $18, $19)",
         )
         .bind(&doc_id)
-        .bind(&person_id)
+        .bind(ext_source)
+        .bind(ext_kind)
+        .bind(ext_id)
+        .bind(ext_nom)
+        .bind(ext_prenom)
         .bind(&type_id)
         // titre défaut : nom de fichier (du dépôt, sinon filename nettoyé).
         .bind(if titre.is_empty() {
@@ -1047,7 +1102,8 @@ async fn upload_documents(
 
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
-    person_id: Option<String>,
+    /// Filtre identité externe (Task 5) : id amont exact.
+    ext_id: Option<String>,
     type_id: Option<String>,
     status: Option<String>,
     q: Option<String>,
@@ -1055,9 +1111,9 @@ pub struct ListQuery {
     /// Filtre domaine métier du type (spec §10, G3) : `rh` | `medicosocial`
     /// | `both` (422 sinon) — intersecté à l'habilitation.
     domain: Option<String>,
-    /// Filtre kind de la fiche liée (spec §10, G3) : `client` | `salarie`
-    /// (422 sinon) — les documents généraux (sans fiche) sortent du filtre.
-    person_kind: Option<String>,
+    /// Filtre kind de l'identité externe (spec §10, G3) : `client` |
+    /// `salarie` (422 sinon) — les documents généraux sortent du filtre.
+    ext_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -1069,15 +1125,16 @@ const PAGE_SIZE_CAP: i64 = 100;
 /// 002) — « both » reste une valeur de filtre légitime (« types des deux
 /// domaines »).
 const LIST_DOMAINS: [&str; 3] = ["rh", "medicosocial", "both"];
-/// Kinds de fiche filtrables (contrainte `persons.kind`, miroir persons.rs).
-const LIST_PERSON_KINDS: [&str; 2] = ["client", "salarie"];
+/// Kinds d'identité externe filtrables (CHECK `documents_ext_kind`,
+/// miroir persons.rs).
+const LIST_EXT_KINDS: [&str; 2] = ["client", "salarie"];
 
 /// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
 /// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
 /// `from_query` (défaut 20, cap 100 silencieux — contrat du plan).
 #[derive(Debug, Default)]
 pub struct ListParams {
-    pub person_id: Option<String>,
+    pub ext_id: Option<String>,
     pub type_id: Option<String>,
     pub status: Option<String>,
     pub q: Option<String>,
@@ -1087,8 +1144,8 @@ pub struct ListParams {
     /// Filtre domaine métier du type (spec §10, G3) — enum validé côté
     /// [`list_documents_sql`] (422), intersecté à l'habilitation.
     pub domain: Option<String>,
-    /// Filtre kind de la fiche liée (spec §10, G3) — enum validé (422).
-    pub person_kind: Option<String>,
+    /// Filtre kind de l'identité externe (spec §10, G3) — enum validé (422).
+    pub ext_kind: Option<String>,
     pub page: i64,
     pub page_size: i64,
 }
@@ -1109,7 +1166,7 @@ impl ListParams {
         }
     }
 
-    /// Valide les filtres enum G3 (`domain`, `person_kind`) — hors enum →
+    /// Valide les filtres enum G3 (`domain`, `ext_kind`) — hors enum →
     /// `Err(422 {"detail": "…"})` (jamais de filtre ignoré silencieusement).
     fn validate_enums(&self) -> Result<(), Response> {
         if let Some(domain) = self.domain.as_deref().filter(|d| !d.is_empty()) {
@@ -1120,8 +1177,8 @@ impl ListParams {
                 ));
             }
         }
-        if let Some(kind) = self.person_kind.as_deref().filter(|k| !k.is_empty()) {
-            if !LIST_PERSON_KINDS.contains(&kind) {
+        if let Some(kind) = self.ext_kind.as_deref().filter(|k| !k.is_empty()) {
+            if !LIST_EXT_KINDS.contains(&kind) {
                 return Err(detail_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     "Kind invalide : client ou salarie attendu".to_string(),
@@ -1133,13 +1190,13 @@ impl ListParams {
 
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
-            person_id: query.person_id.clone(),
+            ext_id: query.ext_id.clone(),
             type_id: query.type_id.clone(),
             status: query.status.clone(),
             q: query.q.clone(),
             meta: query.meta.clone(),
             domain: query.domain.clone(),
-            person_kind: query.person_kind.clone(),
+            ext_kind: query.ext_kind.clone(),
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -1171,15 +1228,15 @@ pub async fn list_documents_sql(
     let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
     let meta_filter = params.meta_filter()?;
-    // G3 : filtres enum `domain` / `person_kind` (422 hors enum, avant
+    // G3 : filtres enum `domain` / `ext_kind` (422 hors enum, avant
     // toute requête).
     params.validate_enums()?;
     let mut filter = "d.deleted_at IS NULL \
-         AND ($1::text IS NULL OR d.person_id = $1) \
+         AND ($1::text IS NULL OR d.ext_id = $1) \
          AND ($2::text IS NULL OR d.type_id = $2) \
          AND ($3::text IS NULL OR d.status = $3) \
          AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
-         OR (p.nom || ' ' || p.prenom) ILIKE $4)"
+         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE $4)"
         .to_string();
     // Paramètres positionnels : les clauses optionnelles (meta @> Task 4,
     // domaine Task 3) se numérotent à la suite, LIMIT/OFFSET en dernier.
@@ -1195,10 +1252,10 @@ pub async fn list_documents_sql(
         filter.push_str(&format!(" AND t.domain = ${next_param}"));
         next_param += 1;
     }
-    // Filtre utilisateur person_kind= (spec §10, G3) : kind de la fiche
-    // liée (LEFT JOIN) — les documents généraux (person_id NULL) sortent.
-    if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-        filter.push_str(&format!(" AND p.kind = ${next_param}"));
+    // Filtre utilisateur ext_kind= (spec §10, G3) : kind de l'identité
+    // externe liée — les documents généraux (ext NULL) sortent du filtre.
+    if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+        filter.push_str(&format!(" AND d.ext_kind = ${next_param}"));
         next_param += 1;
     }
     if domains.is_some() {
@@ -1215,7 +1272,7 @@ pub async fn list_documents_sql(
              ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i} OFFSET ${offset_i}"
         );
         let mut query = sqlx::query_as::<_, DocumentRow>(&rows_sql)
-            .bind(&params.person_id)
+            .bind(&params.ext_id)
             .bind(&params.type_id)
             .bind(&params.status)
             .bind(&pattern);
@@ -1226,8 +1283,8 @@ pub async fn list_documents_sql(
         if params.domain.as_deref().map(str::is_empty) == Some(false) {
             query = query.bind(params.domain.as_deref().unwrap_or_default());
         }
-        if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-            query = query.bind(params.person_kind.as_deref().unwrap_or_default());
+        if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+            query = query.bind(params.ext_kind.as_deref().unwrap_or_default());
         }
         if let Some(list) = domains {
             query = query.bind(list);
@@ -1244,11 +1301,10 @@ pub async fn list_documents_sql(
             // clause domaine ; FK 1:1 → aucune multiplication de lignes).
             let count_sql = format!(
                 "SELECT count(*) FROM documents d \
-                 LEFT JOIN persons p ON p.id = d.person_id \
                  JOIN document_types t ON t.id = d.type_id WHERE {filter}"
             );
             let mut count = sqlx::query_as::<_, (i64,)>(&count_sql)
-                .bind(&params.person_id)
+                .bind(&params.ext_id)
                 .bind(&params.type_id)
                 .bind(&params.status)
                 .bind(&pattern);
@@ -1258,8 +1314,8 @@ pub async fn list_documents_sql(
             if params.domain.as_deref().map(str::is_empty) == Some(false) {
                 count = count.bind(params.domain.as_deref().unwrap_or_default());
             }
-            if params.person_kind.as_deref().map(str::is_empty) == Some(false) {
-                count = count.bind(params.person_kind.as_deref().unwrap_or_default());
+            if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+                count = count.bind(params.ext_kind.as_deref().unwrap_or_default());
             }
             if let Some(list) = domains {
                 count = count.bind(list);
@@ -1377,8 +1433,11 @@ fn document_not_found() -> Response {
 
 /// Champs optionnels PUT : absent = inchangé, null = remis à NULL,
 /// valeur = remplacement (shape `{titre?, date_debut?, date_fin?, notes?,
-/// person_id?, type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
+/// type_id?}` du plan, étendue v2 Task 4 : `status?` (4 états),
 /// `retention_until?` (DATE future libre, manager), `metadata?` (revalidé)).
+/// Task 7 : le champ legacy de fiche interne n'est plus accepté — le
+/// rattachement identité d'un document se GÈRE par upload/versioning
+/// (ext_*), pas par PUT.
 #[derive(Debug, Default, Deserialize)]
 struct DocumentUpdate {
     #[serde(default, deserialize_with = "dual_option")]
@@ -1389,8 +1448,6 @@ struct DocumentUpdate {
     date_fin: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     notes: Option<Option<String>>,
-    #[serde(default, deserialize_with = "dual_option")]
-    person_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     type_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
@@ -1541,15 +1598,16 @@ async fn update_document(
         }
     }
 
-    // ---- PAIRE EFFECTIVE (person, type) : fournie sinon existante, puis
+    // ---- PAIRE EFFECTIVE (type) : fournie sinon existante, puis
     //         re-validation complète cohérence (contrat du plan Task 7).
+    //         Task 7 : le kind de la cohérence vient UNIQUEMENT de
+    //         l'identité externe PORTÉE PAR LE DOCUMENT (`ext_kind`) — un
+    //         doc rattaché à une identité client garde la sémantique
+    //         « fiches client » au changement de type (général sans
+    //         identité → None, type « both » requis).
     let new_type_id = match &input.type_id {
         Some(v) => v.clone().unwrap_or_default(),
         None => row.type_id.clone(),
-    };
-    let new_person_id = match &input.person_id {
-        Some(v) => v.clone(),
-        None => row.person_id.clone(),
     };
 
     let (type_code, applies_to, new_type_domain) =
@@ -1564,23 +1622,8 @@ async fn update_document(
             Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
             Err(err) => return db_error("Édition lecture type", err),
         };
-    let person_kind: Option<String> = match &new_person_id {
-        Some(pid) => match sqlx::query_as::<_, (String,)>(
-            "SELECT kind FROM persons WHERE id = $1",
-        )
-        .bind(pid)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((kind,))) => Some(kind),
-            Ok(None) => {
-                return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string())
-            }
-            Err(err) => return db_error("Édition lecture fiche", err),
-        },
-        None => None,
-    };
-    if let Err(response) = check_coherence(&applies_to, &type_code, person_kind.as_deref()) {
+    let effective_kind = row.ext_kind.clone();
+    if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref()) {
         return response;
     }
 
@@ -1608,7 +1651,7 @@ async fn update_document(
     let metadata = new_metadata.unwrap_or(row.metadata.clone());
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
-         person_id = $6, type_id = $7, status = $8, retention_until = $9, metadata = $10, \
+         type_id = $6, status = $7, retention_until = $8, metadata = $9, \
          updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -1617,7 +1660,6 @@ async fn update_document(
     .bind(date_debut)
     .bind(date_fin)
     .bind(&notes)
-    .bind(&new_person_id)
     .bind(&new_type_id)
     .bind(&status)
     .bind(retention_until)
@@ -1807,8 +1849,9 @@ struct SearchQuery {
     type_code: Option<String>,
     domain: Option<String>,
     status: Option<String>,
-    person_id: Option<String>,
-    person_kind: Option<String>,
+    /// Filtre identité externe (Task 5) : id amont exact / kind.
+    ext_id: Option<String>,
+    ext_kind: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -1878,13 +1921,13 @@ async fn search_documents(
     if let Some(value) = query.status.as_deref().filter(|v| !v.is_empty()) {
         clauses.push(format!("status = {}", meili_quote(value)));
     }
-    if let Some(value) = query.person_id.as_deref().filter(|v| !v.is_empty()) {
-        clauses.push(format!("person_id = {}", meili_quote(value)));
+    if let Some(value) = query.ext_id.as_deref().filter(|v| !v.is_empty()) {
+        clauses.push(format!("ext_id = {}", meili_quote(value)));
     }
-    if let Some(value) = query.person_kind.as_deref().filter(|v| !v.is_empty()) {
-        // G1 (spec v2 §7) : le param API reste `person_kind`, mais le
-        // filtre Meili cible l'attribut indexé renommé `kind`.
-        clauses.push(format!("kind = {}", meili_quote(value)));
+    if let Some(value) = query.ext_kind.as_deref().filter(|v| !v.is_empty()) {
+        // Task 5 : le filtre cible l'attribut indexé `ext_kind` (identité
+        // externe) — l'ancien attribut `kind` n'existe plus.
+        clauses.push(format!("ext_kind = {}", meili_quote(value)));
     }
     // G2 : attributesToRetrieve — les hits n'embarquent JAMAIS
     // text_content (jusqu'à 2 Mo/doc × 20 hits pour un front qui ne
@@ -1894,9 +1937,9 @@ async fn search_documents(
         "id",
         "titre",
         "filename",
-        "person_id",
+        "ext_id",
         "person_name",
-        "kind",
+        "ext_kind",
         "type_code",
         "type_libelle",
         "domain",
@@ -1958,16 +2001,16 @@ async fn search_documents(
                 None => None,
             };
             let params = ListParams {
-                person_id: query.person_id.clone(),
+                ext_id: query.ext_id.clone(),
                 type_id,
                 status: query.status.clone(),
                 q: query.q.clone(),
                 meta: None,
                 // G3 : le repli dégradé applique les MÊMES filtres que la
-                // liste v1 (domain intersecté à l'habilitation, kind de la
-                // fiche) — validation enum 422 incluse.
+                // liste v1 (domain intersecté à l'habilitation, kind de
+                // l'identité externe) — validation enum 422 incluse.
                 domain: query.domain.clone(),
-                person_kind: query.person_kind.clone(),
+                ext_kind: query.ext_kind.clone(),
                 page,
                 page_size,
             };
@@ -2353,15 +2396,16 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
 }
 
 /// Ligne du journal des purges RGPD (`purge_log` — la ligne documents a
-/// disparu, le journal reste : document_id/titre/filename/person_id/sha256/
+/// disparu, le journal reste : document_id/titre/filename/sha256/
 /// retention_until/purged_at/details). `stored_path` volontairement absent.
+/// Task 7 : la colonne legacy de fiche interne n'est plus lue ni écrite (la
+/// purge journalise des DOCUMENTS, pas des fiches).
 #[derive(Debug, sqlx::FromRow)]
 struct PurgeLogRow {
     id: String,
     document_id: Option<String>,
     titre: String,
     filename: String,
-    person_id: Option<String>,
     sha256: Option<String>,
     retention_until: Option<NaiveDate>,
     purged_at: chrono::DateTime<Utc>,
@@ -2374,7 +2418,6 @@ fn purge_log_json(row: &PurgeLogRow) -> Value {
         "document_id": row.document_id,
         "titre": row.titre,
         "filename": row.filename,
-        "person_id": row.person_id,
         "sha256": row.sha256,
         "retention_until": row.retention_until.map(|d| d.to_string()),
         "purged_at": row.purged_at.to_rfc3339(),
@@ -2403,7 +2446,7 @@ async fn admin_purge_log(
     let offset = (page - 1) * page_size;
 
     let rows = sqlx::query_as::<_, PurgeLogRow>(
-        "SELECT id, document_id, titre, filename, person_id, sha256, retention_until, \
+        "SELECT id, document_id, titre, filename, sha256, retention_until, \
          purged_at, details FROM purge_log ORDER BY purged_at DESC, id DESC \
          LIMIT $1 OFFSET $2",
     )
