@@ -144,12 +144,18 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 | `MEILI_INDEX` | `documents` | nom de l'index de recherche |
 | `MEILI_TIMEOUT_MS` | 2000 | timeout des appels Meili → repli SQL `degraded` |
 | `GED_WORKER_ENABLED` | `1` | worker embarqué (extraction + purge) ; `0` = désactivé |
-| `GED_WORKER_POLL_MS` | 2000 | intervalle de polling de la file de jobs |
+| `GED_WORKER_POLL_MS` | 2000 | intervalle entre deux cycles de claim (ex. `500` pour réduire la latence d'indexation) |
+| `GED_WORKER_BATCH_SIZE` | 8 | jobs claimés PAR cycle (batch-claimer, SKIP LOCKED ; borné 1..=100) — un dépôt massif est avalé par tranches |
+| `GED_WORKER_CONCURRENCY` | 2 | traitements parallèles du batch (sémaphore tokio ; tesseract CPU-bound, container 512M — borné 1..=8) |
 | `GED_OCR_LANG` | `fra` | langue tesseract pour l'OCR des scans |
 | `GED_OCR_DPI` | 300 | résolution pdftoppm avant OCR |
 | `GED_TEXT_MAX_BYTES` | 2000000 | taille max du texte stocké/indexé (tronqué) |
 | `GED_METADATA_MAX_BYTES` | 8192 | taille max de la metadata JSONB (422 au-delà) |
 | `GED_RETENTION_WARNING_DAYS` | 30 | fenêtre d'alerte UI avant `retention_until` |
+
+> Toutes les variables `GED_*` du `.env` sont câblées dans `docker-compose.yml`
+> (`api.environment`) — un déploiement qui les change dans `.env` est effectif après
+> `docker compose up -d` (avant le fix, seul le défaut code s'appliquait).
 
 ## Démarrage
 
