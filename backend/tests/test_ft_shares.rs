@@ -97,7 +97,7 @@ async fn mount() -> Option<Ctx> {
         "UPLOADS_DIR".to_string(),
         uploads.path().to_string_lossy().to_string(),
     );
-    common::mount_hub_m2m(&hub, &ft.uri()).await;
+    common::mount_hub_m2m(&hub, Some(&ft.uri()), None).await;
     let state = state_with_jwks_isolated(&hub, pool, &key, cfg, registry_storage).await;
     // Cloisonnement v2 (Task 3) : fixtures v1 en visibilité complète.
     grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;

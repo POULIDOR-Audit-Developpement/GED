@@ -11,3 +11,5 @@
 depends_on:
   - slug: file-transfert
     note: "Partage externe de documents (POST /api/dispatch/m2m/flux/{flux_id}/push en multipart, header X-App-Slug: ged-am) + listing des flux (GET /api/dispatch/m2m/flux) ; trace locale ft_shares"
+  - slug: proxy-metier
+    note: "Rattachement des documents aux identités externes Philia (GET /api/persons/lookup — recherche q/kind/limit et résolution id/kind, headers X-Slug: proxy-metier + X-App-Slug: ged-am) ; cache local person_cache"

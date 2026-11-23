@@ -10,6 +10,7 @@
 
 pub mod extraction;
 pub mod meili;
+pub mod proxy_metier;
 pub mod routes;
 pub mod storage;
 pub mod worker;
