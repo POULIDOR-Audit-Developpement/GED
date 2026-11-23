@@ -948,6 +948,12 @@ POST /api/document-types
 **Rôle minimum** : `admin` — corps JSON (`code`, `libelle`, `applies_to` requis ;
 `sort_order` optionnel) + champs v2 **acceptés dès le POST (G16, miroir PUT)** :
 
+> **Format du `code`** (BUG-01) : `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` — lettres/chiffres
+> ASCII + tirets, 1ᵉʳ caractère alphanumérique, 64 max. Le code alimente le chemin de
+> stockage (`{kind}/{ext_id}/{type_code}/{YYYY}/{MM}`) : un code hors format est refusé
+> en `422 string_pattern_mismatch` au POST **et** au PUT (sinon le type serait créable
+> mais ses uploads échoueraient en 422 « Chemin hors du répertoire de stockage »).
+
 | Champ | Sémantique |
 |-------|------------|
 | `domain` | absent → `'both'` (comportement v1) · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide » sinon) |
@@ -971,7 +977,8 @@ PUT /api/document-types/{id}
 > documents du type.
 
 **Réponse** `200 OK` : type à jour.
-**Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, `applies_to`
+**Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, code hors format
+(`string_pattern_mismatch`, cf. BUG-01 au POST), `applies_to`
 hors enum (« Input should be 'client', 'salarie' or 'both' »), « Code déjà utilisé »,
 `retention_years` hors bornes.
 

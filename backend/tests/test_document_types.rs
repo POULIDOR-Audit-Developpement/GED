@@ -953,3 +953,175 @@ async fn create_type_accepts_domain_and_retention() {
     state.pool.close().await;
     teardown_db(&db.name).await;
 }
+
+// ---------------------------------------------------------------------------
+// BUG-01 — validation charset du `code` (composant du chemin de stockage)
+// ---------------------------------------------------------------------------
+
+/// Le `code` d'un type alimente le chemin de stockage (`build_stored_path`,
+/// arbo `{kind}/{ext_id}/{type_code}/{YYYY}/{MM}`) : sans validation à la
+/// création/édition, un type au code hostile est CRÉABLE mais ses uploads
+/// échouent plus tard en 422 « Chemin hors du répertoire de stockage »
+/// (PathEscape) — détecté tard, côté utilisateur (BUG-01). L'API refuse donc
+/// tout code hors `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` (alnum ASCII + tiret :
+/// miroir `is_safe_component` storage.rs ; 1ᵉʳ caractère alphanumérique et
+/// 64 max : composant de chemin lisible) — 422 shape pydantic v2
+/// `string_pattern_mismatch`, au POST comme au PUT.
+#[tokio::test]
+async fn type_code_charset_rejected() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    // Cas hostiles : espace, accents (non-ASCII), séparateurs de chemin,
+    // métacaractères, tiret en tête, longueur > 64.
+    let hostiles = [
+        "contrat spécial",
+        "àccents",
+        "../escape",
+        "CDI/CDD",
+        "code@x",
+        "-ledash",
+        &"a".repeat(65),
+    ];
+
+    // POST : 422 shape pydantic v2 byte-exact (1ᵉʳ cas), puis type/loc pour
+    // tous les autres.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({"code": hostiles[0], "libelle": "L", "applies_to": "both"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": [{
+            "type": "string_pattern_mismatch",
+            "loc": ["body", "code"],
+            "msg": "String should match pattern '^[A-Za-z0-9][A-Za-z0-9-]{0,63}$'",
+            "input": hostiles[0],
+            "ctx": {"pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,63}$"},
+        }]}),
+        "shape pydantic v2 byte-exact : {body}"
+    );
+    for code in &hostiles[1..] {
+        let (status, body) = serve(
+            router.clone(),
+            request(
+                "POST",
+                "/api/document-types",
+                Some(&admin),
+                Some(json!({"code": code, "libelle": "L", "applies_to": "both"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, 422, "code={code:?} : {body}");
+        assert_eq!(
+            body["detail"][0]["type"],
+            "string_pattern_mismatch",
+            "code={code:?} : {body}"
+        );
+        assert_eq!(body["detail"][0]["loc"], json!(["body", "code"]), "{body}");
+    }
+
+    // PUT : même refus (le renommage ne peut pas réintroduire un code hostile).
+    let (_, created) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({"code": "valide-put", "libelle": "L", "applies_to": "both"})),
+        ),
+    )
+    .await;
+    assert_eq!(created["code"], "valide-put", "le type de base est créé");
+    let id = created["id"].as_str().unwrap();
+    for code in ["contrat spécial", "../escape"] {
+        let (status, body) = serve(
+            router.clone(),
+            request(
+                "PUT",
+                &format!("/api/document-types/{id}"),
+                Some(&admin),
+                Some(json!({"code": code, "libelle": "L", "applies_to": "both"})),
+            ),
+        )
+        .await;
+        assert_eq!(status, 422, "PUT code={code:?} : {body}");
+        assert_eq!(
+            body["detail"][0]["type"],
+            "string_pattern_mismatch",
+            "PUT code={code:?} : {body}"
+        );
+    }
+    // Le code en base est inchangé après les PUT refusés.
+    let stored: (String,) = sqlx::query_as("SELECT code FROM document_types WHERE id = $1")
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("lecture type");
+    assert_eq!(stored.0, "valide-put", "PUT refusés : code inchangé");
+
+    // Rien n'a été écrit à côté : les seeds (4) + le type du PUT seulement.
+    let count: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM document_types").fetch_one(&state.pool).await.expect("count");
+    assert_eq!(count.0, 5, "les 422 n'écrivent rien : {}", count.0);
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+/// Les codes conformes passent : alnum + tiret, de 1 à 64 caractères
+/// (bornes incluses), majuscules acceptées (miroir `is_safe_component`).
+#[tokio::test]
+async fn type_code_charset_accepted() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    for (index, code) in [
+        "a",
+        "contrat-travail",
+        "PV2024",
+        &"x".repeat(64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, body) = serve(
+            router.clone(),
+            request(
+                "POST",
+                "/api/document-types",
+                Some(&admin),
+                Some(json!({
+                    "code": code,
+                    "libelle": format!("Type {index}"),
+                    "applies_to": "both",
+                })),
+            ),
+        )
+        .await;
+        assert_eq!(status, 201, "code={code:?} : {body}");
+        assert_eq!(body["code"], code, "{body}");
+    }
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}

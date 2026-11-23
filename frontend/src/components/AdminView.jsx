@@ -30,6 +30,14 @@ const ADMIN_TABS = [
 const DOMAIN_LABELS = { rh: 'RH', medicosocial: 'Médico-social' }
 const HABILITABLE_DOMAINS = ['rh', 'medicosocial']
 
+// BUG-01 : le `code` d'un type alimente le chemin de stockage serveur
+// ({kind}/{ext_id}/{type_code}/{YYYY}/{MM}) — même charset que la validation
+// API (^[A-Za-z0-9][A-Za-z0-9-]{0,63}$) : alnum ASCII + tiret, 1ᵉʳ caractère
+// alphanumérique, 64 max. Contrôle client (bouton désactivé + hint) en
+// complément du 422 serveur, jamais à la place.
+const CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
+const CODE_HINT = 'Lettres, chiffres et tirets — commence par une lettre ou un chiffre (64 max).'
+
 function TypeForm({ type, onClose }) {
   const [code, setCode] = useState(type?.code ?? '')
   const [libelle, setLibelle] = useState(type?.libelle ?? '')
@@ -96,9 +104,11 @@ function TypeForm({ type, onClose }) {
               value={code}
               onChange={(event) => setCode(event.target.value)}
               placeholder="ex. contrat"
+              pattern="[A-Za-z0-9][A-Za-z0-9-]{0,63}"
               disabled={Boolean(type)}
-              title={type ? 'Le code identifie le type — modifiable avec prudence (unicité).' : undefined}
+              title={type ? 'Le code identifie le type — modifiable avec prudence (unicité).' : CODE_HINT}
             />
+            <span className="text-muted text-xs">{CODE_HINT}</span>
           </label>
           <label className="hub-field">
             <span className="hub-label">S'applique à *</span>
@@ -122,7 +132,7 @@ function TypeForm({ type, onClose }) {
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={pending}>
             Annuler
           </button>
-          <button type="button" className="hub-button" onClick={submit} disabled={pending || !code.trim() || !libelle.trim()}>
+          <button type="button" className="hub-button" onClick={submit} disabled={pending || !CODE_PATTERN.test(code.trim()) || !libelle.trim()}>
             {pending ? 'Enregistrement…' : 'Enregistrer'}
           </button>
         </div>
