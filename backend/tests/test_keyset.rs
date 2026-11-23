@@ -305,10 +305,11 @@ async fn keyset_invalid_cursor_422() {
     assert_eq!(status, 422, "{body}");
     assert_eq!(body, json!({"detail": "Curseur invalide"}), "{body}");
 
-    // Longueur fausse (courte, vide, trop longue) → même 422.
+    // Longueur fausse (courte, trop longue) → même 422. Le cas VIDE n'est
+    // plus ici : `?cursor=` = absent (première page), cf.
+    // `keyset_empty_cursor_is_first_page`.
     for bad in [
         "court",
-        "",
         "0123456789abcdef-00000000-0000-0000-0000-00000000000extra",
     ] {
         let (status, body) = list(&ctx, &format!("?cursor={bad}")).await;
@@ -424,6 +425,34 @@ async fn keyset_old_page_param_ignored() {
     // → 200, shape keyset, LES 5 PLUS RÉCENTS (première page, page ignorée),
     // has_more=true + cursor présent.
     let (status, body) = list(&ctx, "?page=3&page_size=5").await;
+    assert_eq!(status, 200, "{body}");
+    assert_keyset_shape(&body);
+    assert_eq!(ids(&body), &expected[..5], "première page keyset : {body}");
+    assert_eq!(body["has_more"], true, "{body}");
+    assert!(!body["next_cursor"].is_null(), "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// keyset_empty_cursor_is_first_page — `?cursor=` (vide) est traité comme
+// absent : première page keyset normale, PAS de 422 « Curseur invalide »
+// (recipe smoke du plan : un client qui envoie `?cursor=` attend la page 1 ;
+// le 422 strict reste réservé à une valeur non vide illisible)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn keyset_empty_cursor_is_first_page() {
+    let Some(ctx) = mount().await else { return };
+    let now = chrono::Utc::now();
+    let mut expected: Vec<String> = Vec::new();
+    for i in 1..=7i64 {
+        expected.push(insert_doc_at(&ctx, SEED_CONTRAT, now - chrono::Duration::minutes(i)).await);
+    }
+
+    // ?cursor= (vide) + page_size=5 → 200, shape keyset, LES 5 PLUS RÉCENTS
+    // (première page, cursor vide ≡ absent), has_more=true + cursor présent.
+    let (status, body) = list(&ctx, "?cursor=&page_size=5").await;
     assert_eq!(status, 200, "{body}");
     assert_keyset_shape(&body);
     assert_eq!(ids(&body), &expected[..5], "première page keyset : {body}");

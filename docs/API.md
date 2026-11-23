@@ -625,7 +625,7 @@ GET /api/documents
 
 | Paramètre | Type | Défaut | Description |
 |-----------|------|--------|-------------|
-| `cursor` | string | — | Curseur opaque de fenêtrage : absent = première page ; sinon la valeur `next_cursor` de la page précédente. Illisible → 422 « Curseur invalide » |
+| `cursor` | string | — | Curseur opaque de fenêtrage : absent = première page ; `cursor` vide = première page (traité comme absent) ; sinon la valeur `next_cursor` de la page précédente. Illisible (non vide) → 422 « Curseur invalide » |
 | `ext_id` | string | — | Documents d'une identité externe (id amont exact) |
 | `type_id` | string | — | Documents d'un type |
 | `status` | string | — | `brouillon` \| `en_attente_signature` \| `actif` \| `archive` |

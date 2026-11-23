@@ -1551,7 +1551,9 @@ async fn list_documents(
     match list_documents_keyset(
         &state.pool,
         &filters,
-        query.cursor.as_deref(),
+        // `cursor` vide = absent (première page) : Some("") échouerait sinon
+        // au décodage en 422 — un client qui envoie `?cursor=` attend la page 1.
+        query.cursor.as_deref().filter(|c| !c.is_empty()),
         page_size,
         domains.as_ref(),
     )
