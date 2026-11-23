@@ -18,16 +18,20 @@
 //!   en RAM) avec abort early au fil des parts : nb fichiers > limite (422
 //!   « Trop de fichiers ») ou taille > limite (422 « Fichier trop
 //!   volumineux ») arrêtent la lecture dès détection. Puis dates → type
-//!   existe (404) → fiche existe (404) → cohérence applies_to/kind (422),
-//!   toutes AVANT tout déplacement de temporaire. Enfin
-//!   [`crate::storage::build_stored_path`] (chemin serveur confiné),
+//!   existe (404) → identité externe résolue SERVEUR (422 fail-closed) →
+//!   cohérence applies_to/kind (422), toutes AVANT tout déplacement de
+//!   temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
+//!   ENSEMBLE, résolution 1) proxy-metier `resolve_by_id` (snapshot
+//!   ext_nom/ext_prenom frais) → 2) repli `person_cache::get` → 3) 422
+//!   « Identité inconnue » (404 amont) / « Identité non vérifiable » (proxy
+//!   KO + cache vide) ; les champs client ext_nom/ext_prenom sont IGNORÉS.
+//!   Enfin [`crate::storage::build_stored_path`] (chemin serveur confiné),
 //!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
 //!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
 //!   Arborescence UUID pure (spec v2 §4) :
-//!   `{kind}/{person_id}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ;
-//!   documents généraux (person_id NULL) → `kind="general"`,
-//!   `person_id="none"` (cohérence fixée une fois pour toutes, pinée par
-//!   test).
+//!   `{kind}/{identité}/{type_code}/{YYYY}/{MM}/{doc_id}.{ext}` ; documents
+//!   généraux → `kind="general"`, `identité="none"` (cohérence fixée une
+//!   fois pour toutes, pinée par test).
 //! - Download : stream (ReaderStream, pas de lecture complète en mémoire,
 //!   spec §8) ; fichier absent du volume → 404 « Document introuvable »,
 //!   jamais 500.
@@ -72,6 +76,8 @@ use super::detail_response;
 use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
+use crate::person_cache;
+use crate::proxy_metier::resolve_by_id;
 use crate::storage;
 
 // ---------------------------------------------------------------------------
@@ -618,6 +624,20 @@ async fn stream_field_to_temp(
     })
 }
 
+/// Identité externe RÉSOLUE CÔTÉ SERVEUR (Task 6, specs D7/D8) — le
+/// snapshot nom/prénom vient du proxy-metier ou du cache local, JAMAIS des
+/// champs client. `ext_source` est épinglé à "philia" (contrat amont gelé).
+struct ResolvedIdentity {
+    ext_kind: String,
+    ext_id: String,
+    ext_nom: String,
+    ext_prenom: Option<String>,
+}
+
+impl ResolvedIdentity {
+    const EXT_SOURCE: &'static str = "philia";
+}
+
 async fn upload_documents(
     State(state): State<Arc<AppState>>,
     guard: RoleGuard,
@@ -798,28 +818,74 @@ async fn upload_documents(
             Err(err) => return db_error("Upload lecture type", err),
         };
 
-    // ---- 5. Fiche existe si fournie (404 « Fiche introuvable ») —
-    //         document général sinon (person_id NULL).
-    let person_id = fields.get("person_id").filter(|id| !id.is_empty()).cloned();
-    let person_kind: Option<String> = match &person_id {
-        Some(pid) => match sqlx::query_as::<_, (String,)>(
-            "SELECT kind FROM persons WHERE id = $1",
-        )
-        .bind(pid)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((kind,))) => Some(kind),
-            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Fiche introuvable".to_string()),
-            Err(err) => return db_error("Upload lecture fiche", err),
-        },
-        None => None,
+    // ---- 5. Identité externe (Task 6, specs D7/D8) : champs texte
+    //         `ext_kind` + `ext_id` fournis ENSEMBLE ou absents ENSEMBLE
+    //         (422 « … ensemble ») — document général sinon. La résolution
+    //         est SERVEUR (jamais de confiance au client pour le snapshot) :
+    //         1) proxy-metier `resolve_by_id` → snapshot frais
+    //         (ext_source="philia", ext_nom/ext_prenom de l'amont) ;
+    //         2) proxy KO (Err) → repli `person_cache::get` → snapshot du
+    //         cache ;
+    //         3) id inconnu (Ok(None), 404 amont) → 422 « Identité inconnue
+    //         côté proxy-metier » ;
+    //         4) ni 1 ni 2 → 422 « Identité non vérifiable … » (fail-closed :
+    //         JAMAIS de doc rattaché à une identité non vérifiée).
+    //         Les champs client ext_nom/ext_prenom, s'ils existent, sont
+    //         IGNORÉS (jamais lus).
+    let identity = match (
+        fields.get("ext_kind").filter(|k| !k.is_empty()),
+        fields.get("ext_id").filter(|i| !i.is_empty()),
+    ) {
+        (Some(ext_kind), Some(ext_id)) => {
+            match resolve_by_id(&state, ext_kind, ext_id).await {
+                Ok(Some(person)) => Some(ResolvedIdentity {
+                    ext_kind: ext_kind.clone(),
+                    ext_id: ext_id.clone(),
+                    ext_nom: person.nom,
+                    ext_prenom: person.prenom,
+                }),
+                Ok(None) => {
+                    return detail_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Identité inconnue côté proxy-metier".to_string(),
+                    );
+                }
+                Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
+                    Ok(Some(rec)) => Some(ResolvedIdentity {
+                        ext_kind: ext_kind.clone(),
+                        ext_id: ext_id.clone(),
+                        ext_nom: rec.nom,
+                        ext_prenom: rec.prenom,
+                    }),
+                    Ok(None) => {
+                        return detail_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Identité non vérifiable : proxy-metier injoignable et identité \
+                             absente du cache local"
+                                .to_string(),
+                        );
+                    }
+                    Err(err) => return db_error("Upload lecture cache identité", err),
+                },
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ext_kind et ext_id doivent être fournis ensemble".to_string(),
+            );
+        }
+        (None, None) => None,
     };
 
-    // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit).
-    if let Err(response) =
-        check_coherence(&applies_to, &type_code, person_kind.as_deref())
-    {
+    // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit)
+    //         : kind = celui de l'identité externe (doc typé), None pour un
+    //         document général — sémantique inchangée.
+    if let Err(response) = check_coherence(
+        &applies_to,
+        &type_code,
+        identity.as_ref().map(|identity| identity.ext_kind.as_str()),
+    ) {
         return response;
     }
 
@@ -884,11 +950,17 @@ async fn upload_documents(
     //         le streaming (abort early 422) — ici les temporaires (validés,
     //         empreinte et taille connus) rejoignent leur chemin final par
     //         rename, PUIS l'INSERT. Arbo UUID pure (spec v2 §4)
-    //         {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ — document
-    //         général : kind="general", person_id="none" (cohérence fixée,
-    //         pinée test).
-    let storage_kind = person_kind.clone().unwrap_or_else(|| "general".to_string());
-    let storage_person = person_id.clone().unwrap_or_else(|| "none".to_string());
+    //         {kind}/{identité}/{type_code}/{YYYY}/{MM}/ — doc typé :
+    //         kind=ext_kind, identité=ext_id ; document général :
+    //         kind="general", identité="none" (cohérence fixée, pinée test).
+    let storage_kind = identity
+        .as_ref()
+        .map(|identity| identity.ext_kind.clone())
+        .unwrap_or_else(|| "general".to_string());
+    let storage_identity = identity
+        .as_ref()
+        .map(|identity| identity.ext_id.clone())
+        .unwrap_or_else(|| "none".to_string());
     let base = StdPath::new(&state.cfg.uploads_dir);
     let titre = fields
         .get("titre")
@@ -924,7 +996,7 @@ async fn upload_documents(
         let full = match storage::build_stored_path(
             base,
             &storage_kind,
-            &storage_person,
+            &storage_identity,
             &type_code,
             &doc_id,
             &ext,
@@ -946,7 +1018,7 @@ async fn upload_documents(
         // Validations passées → le temporaire rejoint son chemin final par
         // rename (même volume ; la cible n'existe jamais : doc_id uuid v4).
         // Répertoires parents créés d'abord (miroir write_document : l'arbo
-        // {kind}/{person_id}/{type_code}/{YYYY}/{MM}/ n'existe pas au
+        // {kind}/{identité}/{type_code}/{YYYY}/{MM}/ n'existe pas au
         // premier dépôt).
         // En cas d'échec, le temporaire est supprimé par le drop de
         // l'erreur de persistance.
@@ -975,14 +1047,34 @@ async fn upload_documents(
             .to_string();
         let sha256 = file.sha256;
         let size_bytes = file.size_bytes as i64;
+        // Rattachement (Task 6) : ext_source/ext_kind/ext_id/ext_nom/
+        // ext_prenom à la place de person_id (l'upload n'écrit JAMAIS la
+        // colonne legacy ; snapshot nom/prénom résolu serveur, tout NULL
+        // pour un document général).
+        let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = match &identity {
+            Some(identity) => (
+                Some(ResolvedIdentity::EXT_SOURCE),
+                Some(identity.ext_kind.as_str()),
+                Some(identity.ext_id.as_str()),
+                Some(identity.ext_nom.as_str()),
+                identity.ext_prenom.as_deref(),
+            ),
+            None => (None, None, None, None, None),
+        };
         let inserted = sqlx::query(
-            "INSERT INTO documents (id, person_id, type_id, titre, filename, stored_path, \
+            "INSERT INTO documents (id, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
+             type_id, titre, filename, stored_path, \
              mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
              metadata, parent_document_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             $17, $18, $19)",
         )
         .bind(&doc_id)
-        .bind(&person_id)
+        .bind(ext_source)
+        .bind(ext_kind)
+        .bind(ext_id)
+        .bind(ext_nom)
+        .bind(ext_prenom)
         .bind(&type_id)
         // titre défaut : nom de fichier (du dépôt, sinon filename nettoyé).
         .bind(if titre.is_empty() {
@@ -1189,7 +1281,7 @@ pub async fn list_documents_sql(
     let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
     let meta_filter = params.meta_filter()?;
-    // G3 : filtres enum `domain` / `person_kind` (422 hors enum, avant
+    // G3 : filtres enum `domain` / `ext_kind` (422 hors enum, avant
     // toute requête).
     params.validate_enums()?;
     let mut filter = "d.deleted_at IS NULL \
@@ -1597,7 +1689,12 @@ async fn update_document(
         },
         None => None,
     };
-    if let Err(response) = check_coherence(&applies_to, &type_code, person_kind.as_deref()) {
+    // Kind effectif de la cohérence (Task 6) : fiche interne (legacy Task 7)
+    // sinon identité externe PORTÉE PAR LE DOCUMENT — un doc rattaché à une
+    // identité client garde la sémantique « fiches client » au changement de
+    // type (général sans identité → None, type « both » requis).
+    let effective_kind = person_kind.or_else(|| row.ext_kind.clone());
+    if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref()) {
         return response;
     }
 

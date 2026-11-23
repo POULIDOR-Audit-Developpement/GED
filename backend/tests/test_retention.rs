@@ -215,20 +215,22 @@ async fn upload_retention_years_null_means_never() {
     .expect("type diplome seedé")
     .0;
 
-    // NB : diplome applies_to salarie → upload AVEC fiche salarié.
-    let person_id = create_person_kind(&ctx, "salarie", "Salarié").await;
-    let parts = vec![
-        file_part("files", "diplome.pdf", "application/pdf", b"d".to_vec()),
-        text_part("person_id", &person_id),
-        text_part("type_id", &diplome_id),
-    ];
-    let (status, body) = serve(
-        ctx.router.clone(),
-        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    // NB : diplome applies_to salarie — l'upload typé exige une résolution
+    // proxy-metier (hors périmètre de ce test rétention) : document inséré
+    // en DIRECT avec une identité salarié (CHECK ext_complete respecté).
+    let doc_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom) \
+         VALUES ($1, $2, 'diplome', 'diplome.pdf', 'bulk/diplome.pdf', 'application/pdf', \
+         10, $3, 'tester', 'philia', 'salarie', '77', 'Salarié')",
     )
-    .await;
-    assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    .bind(&doc_id)
+    .bind(&diplome_id)
+    .bind("0".repeat(64))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document diplome");
 
     assert!(
         retention_of(&ctx, &doc_id).await.is_none(),
