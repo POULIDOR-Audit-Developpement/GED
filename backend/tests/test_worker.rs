@@ -763,3 +763,83 @@ async fn boot_backfill_enqueues_pending_without_job() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Bench ingestion (vague 1) — traitement séquentiel vs batch concurrent
+// ---------------------------------------------------------------------------
+
+/// Comparaison jobs/s de TRAITEMENT (hors sleep poll : le gain de latence
+/// du poll court s'ajoute au gain mesuré ici) :
+/// - « avant » : run_once en boucle (claim 1 / traitement séquentiel,
+///   miroir du worker pré-batch) ;
+/// - « après » : run_batch(BATCH, CONCURRENCY) en boucle jusqu'à file vide.
+///
+/// PDFs réels (pdftotext — skip si le binaire est absent de l'hôte) ;
+/// chaque extract réussi enqueue un job `sync` qui s'intercale dans la
+/// file : les deux modes subissent le même mélange extract+sync, la
+/// comparaison reste équitable. Lancer :
+/// `cargo test --test test_worker bench_ingestion -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "bench — lancer explicitement (--ignored --nocapture)"]
+async fn bench_ingestion_throughput() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP bench : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount().await else { return };
+
+    // 2× N documents avec PDF réel sur le volume + job extract chacun.
+    const N: usize = 150;
+    for index in 0..(2 * N) {
+        let relative = format!("bench/doc-{index}.pdf");
+        let full = ctx.uploads.path().join(&relative);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir bench/");
+        std::fs::write(
+            &full,
+            minimal_pdf(&format!("Contrat de maintenance numero {index} ref BENCH2026")),
+        )
+        .expect("écriture PDF bench");
+        let doc = insert_document(&ctx, &relative).await;
+        insert_job(&ctx, &doc, "extract", 0).await;
+    }
+
+    // AVANT — séquentiel, un job par cycle : les N plus anciens (extract
+    // phase 1) puis les sync/extract restants, jusqu'à file vide.
+    let started = std::time::Instant::now();
+    let mut sequential_jobs = 0usize;
+    while run_once(&ctx.state).await {
+        sequential_jobs += 1;
+        if sequential_jobs >= N {
+            break; // mesure bornée aux N premiers jobs (miroir ancien worker)
+        }
+    }
+    let sequential_elapsed = started.elapsed();
+
+    // APRÈS — batch-claimer (batch 8, concurrence 2) : toute la file.
+    let started = std::time::Instant::now();
+    let mut batched_jobs = 0usize;
+    loop {
+        let processed = run_batch(&ctx.state, 8, 2).await;
+        if processed == 0 {
+            break;
+        }
+        batched_jobs += processed;
+    }
+    let batched_elapsed = started.elapsed();
+
+    let seq_rate = sequential_jobs as f64 / sequential_elapsed.as_secs_f64();
+    let batch_rate = batched_jobs as f64 / batched_elapsed.as_secs_f64();
+    println!("─────────────────────────────────────────────────────────");
+    println!(
+        "AVANT (run_once séquentiel) : {sequential_jobs} jobs en {:.2?} → {:.1} jobs/s",
+        sequential_elapsed, seq_rate
+    );
+    println!(
+        "APRÈS (run_batch 8 / conc. 2) : {batched_jobs} jobs en {:.2?} → {:.1} jobs/s",
+        batched_elapsed, batch_rate
+    );
+    println!("Facteur traitement : {:.1}×", batch_rate / seq_rate);
+    println!("─────────────────────────────────────────────────────────");
+
+    ctx.teardown().await;
+}
