@@ -1129,11 +1129,13 @@ const LIST_DOMAINS: [&str; 3] = ["rh", "medicosocial", "both"];
 /// miroir persons.rs).
 const LIST_EXT_KINDS: [&str; 2] = ["client", "salarie"];
 
-/// Paramètres de liste — shape partagée [`list_documents_sql`] (liste
-/// paginée + repli dégradé Task 7). `page`/`page_size` NORMALISÉS au
-/// `from_query` (défaut 20, cap 100 silencieux — contrat du plan).
+/// Filtres de liste — champs communs à la liste paginée et au repli
+/// dégradé `/search` (Task 7). Extraits de `ListParams` (vague 2, Task 5)
+/// pour être consommés par [`build_documents_filters`] : UNE construction
+/// de WHERE partagée, seuls les fenêtrages diffèrent (OFFSET liste/repli,
+/// keyset liste).
 #[derive(Debug, Default)]
-pub struct ListParams {
+pub struct ListFilters {
     pub ext_id: Option<String>,
     pub type_id: Option<String>,
     pub status: Option<String>,
@@ -1142,18 +1144,16 @@ pub struct ListParams {
     /// `d.metadata @> <JSON>::jsonb`.
     pub meta: Option<String>,
     /// Filtre domaine métier du type (spec §10, G3) — enum validé côté
-    /// [`list_documents_sql`] (422), intersecté à l'habilitation.
+    /// [`build_documents_filters`] (422), intersecté à l'habilitation.
     pub domain: Option<String>,
     /// Filtre kind de l'identité externe (spec §10, G3) — enum validé (422).
     pub ext_kind: Option<String>,
-    pub page: i64,
-    pub page_size: i64,
 }
 
-impl ListParams {
+impl ListFilters {
     /// Parse/valide le filtre `meta` (JSON invalide → `Err(422 propre)`,
     /// jamais panic — miroir Review Focus 3).
-    pub fn meta_filter(&self) -> Result<Option<Value>, Response> {
+    fn meta_filter(&self) -> Result<Option<Value>, Response> {
         match &self.meta {
             Some(raw) if !raw.is_empty() => match serde_json::from_str::<Value>(raw) {
                 Ok(value) => Ok(Some(value)),
@@ -1187,16 +1187,32 @@ impl ListParams {
         }
         Ok(())
     }
+}
 
+/// Paramètres de liste — shape partagée [`list_documents_sql`] (repli
+/// dégradé Task 7, construction identique côté `/search`). Le fenêtrage
+/// OFFSET (`page`/`page_size` NORMALISÉS : défaut 20, cap 100 silencieux —
+/// contrat du plan) reste propre au repli : la liste paginée passe au
+/// keyset (vague 2, Task 6) et ne consomme plus que les filtres.
+#[derive(Debug, Default)]
+pub struct ListParams {
+    pub filters: ListFilters,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+impl ListParams {
     pub fn from_query(query: &ListQuery) -> Self {
         ListParams {
-            ext_id: query.ext_id.clone(),
-            type_id: query.type_id.clone(),
-            status: query.status.clone(),
-            q: query.q.clone(),
-            meta: query.meta.clone(),
-            domain: query.domain.clone(),
-            ext_kind: query.ext_kind.clone(),
+            filters: ListFilters {
+                ext_id: query.ext_id.clone(),
+                type_id: query.type_id.clone(),
+                status: query.status.clone(),
+                q: query.q.clone(),
+                meta: query.meta.clone(),
+                domain: query.domain.clone(),
+                ext_kind: query.ext_kind.clone(),
+            },
             page: query.page.filter(|p| *p >= 1).unwrap_or(1),
             page_size: query
                 .page_size
@@ -1207,9 +1223,134 @@ impl ListParams {
     }
 }
 
-/// Requête de liste AVEC filtres — extraite de `list_documents` (Task 3 v2)
-/// pour être réutilisée par le repli dégradé Task 7 (recherche SQL sans
-/// Meilisearch). `domains` = habilitations du porteur du token :
+/// Valeur de bind d'un filtre de liste — l'ordre d'apparition des clauses
+/// dans le WHERE construit par [`build_documents_filters`] fixe l'ordre
+/// des `.bind` appliqués par [`bind_filters`]. `Text` porte
+/// `Option<String>` : les clauses fail-open `$n::text IS NULL OR …` lient
+/// NULL explicite quand le filtre est absent (texte SQL inchangé).
+enum FilterValue {
+    Text(Option<String>),
+    TextList(Vec<String>),
+    Jsonb(Value),
+}
+
+/// Numérote le paramètre positionnel suivant (`$n`) et avance le curseur —
+/// les clauses optionnelles se numérotent à la suite (LIMIT/OFFSET
+/// aujourd'hui, tuple keyset Task 6).
+fn next_binding(next_param: &mut usize) -> usize {
+    let index = *next_param;
+    *next_param += 1;
+    index
+}
+
+/// Construit la clause WHERE des filtres documents (SANS le mot-clé WHERE)
+/// + les binds ordonnés — extraite de `list_documents_sql` (vague 2,
+/// Task 5) pour être partagée entre la liste paginée et le repli dégradé
+/// `/search` (Task 7). Comportement INCHANGÉ (refactor pur) :
+/// - parse `meta` 422 et enums 422 `domain`/`ext_kind` (G3) restent ici,
+///   dans cet ordre, AVANT toute requête ;
+/// - `domains` = habilitations du porteur du token : `None` (admin/service)
+///   → aucun filtrage, `Some(liste)` → clause habilitations parenthésée
+///   (`$n::text[]`, types `both` toujours visibles) ;
+/// - le fail-closed `Some([])` (page vide sans requête) reste de la
+///   responsabilité de l'appelant : il court-circuite AVANT tout SQL,
+///   rien à construire dans ce cas ;
+/// - `next_param` (entrant = premier `$n` libre, sortant = suivant le
+///   dernier bind posé) permet à l'appelant de numéroter ses propres
+///   clauses à la suite.
+fn build_documents_filters(
+    filters: &ListFilters,
+    domains: Option<&Vec<String>>,
+    next_param: &mut usize,
+) -> Result<(String, Vec<FilterValue>), Response> {
+    // Ordre des validations inchangé : `meta` d'abord (422 JSON), enums
+    // ensuite (422 G3).
+    let meta_filter = filters.meta_filter()?;
+    filters.validate_enums()?;
+    let pattern = filters.q.as_deref().map(|q| format!("%{q}%"));
+
+    // Filtres exacts (fail-open : filtre absent → NULL lié, clause
+    // désactivée) + `q` ILIKE sur titre/filename/NOM DE L'IDENTITÉ.
+    let ext_id_i = next_binding(next_param);
+    let type_id_i = next_binding(next_param);
+    let status_i = next_binding(next_param);
+    let pattern_i = next_binding(next_param);
+    let mut clause = format!(
+        "d.deleted_at IS NULL \
+         AND (${ext_id_i}::text IS NULL OR d.ext_id = ${ext_id_i}) \
+         AND (${type_id_i}::text IS NULL OR d.type_id = ${type_id_i}) \
+         AND (${status_i}::text IS NULL OR d.status = ${status_i}) \
+         AND (${pattern_i}::text IS NULL OR d.titre ILIKE ${pattern_i} \
+         OR d.filename ILIKE ${pattern_i} \
+         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE ${pattern_i})"
+    );
+    let mut binds = vec![
+        FilterValue::Text(filters.ext_id.clone()),
+        FilterValue::Text(filters.type_id.clone()),
+        FilterValue::Text(filters.status.clone()),
+        FilterValue::Text(pattern),
+    ];
+
+    // Containment JSONB (v2 Task 4).
+    if let Some(meta) = &meta_filter {
+        let meta_i = next_binding(next_param);
+        clause.push_str(&format!(" AND d.metadata @> ${meta_i}::jsonb"));
+        binds.push(FilterValue::Jsonb(meta.clone()));
+    }
+    // Filtre utilisateur domain= (spec §10, G3) : égalité stricte sur le
+    // domaine du type — l'INTERSECTION avec l'habilitation est garantie par
+    // la clause qui suit (un user rh demandant domain=medicosocial → vide).
+    if filters.domain.as_deref().map(str::is_empty) == Some(false) {
+        let domain_i = next_binding(next_param);
+        clause.push_str(&format!(" AND t.domain = ${domain_i}"));
+        binds.push(FilterValue::Text(Some(
+            filters.domain.clone().unwrap_or_default(),
+        )));
+    }
+    // Filtre utilisateur ext_kind= (spec §10, G3) : kind de l'identité
+    // externe liée — les documents généraux (ext NULL) sortent du filtre.
+    if filters.ext_kind.as_deref().map(str::is_empty) == Some(false) {
+        let ext_kind_i = next_binding(next_param);
+        clause.push_str(&format!(" AND d.ext_kind = ${ext_kind_i}"));
+        binds.push(FilterValue::Text(Some(
+            filters.ext_kind.clone().unwrap_or_default(),
+        )));
+    }
+    // Clause habilitations parenthésée (Task 3 v2) : posée dès qu'une
+    // liste de domaines existe (bypass = None → aucune clause).
+    if let Some(list) = domains {
+        let domains_i = next_binding(next_param);
+        clause.push_str(&format!(
+            " AND (t.domain = 'both' OR t.domain = ANY(${domains_i}::text[]))"
+        ));
+        binds.push(FilterValue::TextList(list.clone()));
+    }
+    Ok((clause, binds))
+}
+
+/// Applique les binds de filtres DANS L'ORDRE de
+/// [`build_documents_filters`] (match enum → `.bind`) — partagé par les
+/// fenêtrages OFFSET (liste + repli `/search`) et keyset (Task 6).
+fn bind_filters<'q, O>(
+    query: sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
+    binds: &'q [FilterValue],
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments> {
+    let mut query = query;
+    for bind in binds {
+        query = match bind {
+            FilterValue::Text(value) => query.bind(value),
+            FilterValue::TextList(list) => query.bind(list),
+            FilterValue::Jsonb(value) => query.bind(value),
+        };
+    }
+    query
+}
+
+/// Requête de liste AVEC filtres — fenêtrage OFFSET partagé par le repli
+/// dégradé `/search` (Task 7) ; la liste paginée passe au keyset (vague 2,
+/// Task 6). La construction du WHERE est commune via
+/// [`build_documents_filters`]. `domains` = habilitations du porteur du
+/// token :
 /// - `None` (admin/service) → aucun filtrage ;
 /// - `Some([])` → liste vide SANS requête (fail-closed) ;
 /// - `Some(liste)` → clause domaine (types `both` toujours visibles,
@@ -1225,45 +1366,11 @@ pub async fn list_documents_sql(
             return Ok((Vec::new(), 0));
         }
     }
-    let pattern = params.q.as_deref().map(|q| format!("%{q}%"));
     let offset = (params.page - 1) * params.page_size;
-    let meta_filter = params.meta_filter()?;
-    // G3 : filtres enum `domain` / `ext_kind` (422 hors enum, avant
-    // toute requête).
-    params.validate_enums()?;
-    let mut filter = "d.deleted_at IS NULL \
-         AND ($1::text IS NULL OR d.ext_id = $1) \
-         AND ($2::text IS NULL OR d.type_id = $2) \
-         AND ($3::text IS NULL OR d.status = $3) \
-         AND ($4::text IS NULL OR d.titre ILIKE $4 OR d.filename ILIKE $4 \
-         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE $4)"
-        .to_string();
-    // Paramètres positionnels : les clauses optionnelles (meta @> Task 4,
-    // domaine Task 3) se numérotent à la suite, LIMIT/OFFSET en dernier.
-    let mut next_param = 5usize;
-    if meta_filter.is_some() {
-        filter.push_str(&format!(" AND d.metadata @> ${next_param}::jsonb"));
-        next_param += 1;
-    }
-    // Filtre utilisateur domain= (spec §10, G3) : égalité stricte sur le
-    // domaine du type — l'INTERSECTION avec l'habilitation est garantie par
-    // la clause qui suit (un user rh demandant domain=medicosocial → vide).
-    if params.domain.as_deref().map(str::is_empty) == Some(false) {
-        filter.push_str(&format!(" AND t.domain = ${next_param}"));
-        next_param += 1;
-    }
-    // Filtre utilisateur ext_kind= (spec §10, G3) : kind de l'identité
-    // externe liée — les documents généraux (ext NULL) sortent du filtre.
-    if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
-        filter.push_str(&format!(" AND d.ext_kind = ${next_param}"));
-        next_param += 1;
-    }
-    if domains.is_some() {
-        filter.push_str(&format!(
-            " AND (t.domain = 'both' OR t.domain = ANY(${next_param}::text[]))"
-        ));
-        next_param += 1;
-    }
+    let mut next_param = 1usize;
+    let (filter, binds) = build_documents_filters(&params.filters, domains, &mut next_param)?;
+    // Paramètres positionnels : LIMIT/OFFSET se numérotent après la
+    // dernière clause de filtre.
     let limit_i = next_param;
     let offset_i = next_param + 1;
     let rows = {
@@ -1271,25 +1378,9 @@ pub async fn list_documents_sql(
             "{SELECT_DOCUMENT} WHERE {filter} \
              ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit_i} OFFSET ${offset_i}"
         );
-        let mut query = sqlx::query_as::<_, DocumentRow>(&rows_sql)
-            .bind(&params.ext_id)
-            .bind(&params.type_id)
-            .bind(&params.status)
-            .bind(&pattern);
-        // Binds dans l'ordre d'apparition des clauses optionnelles.
-        if let Some(meta) = &meta_filter {
-            query = query.bind(meta);
-        }
-        if params.domain.as_deref().map(str::is_empty) == Some(false) {
-            query = query.bind(params.domain.as_deref().unwrap_or_default());
-        }
-        if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
-            query = query.bind(params.ext_kind.as_deref().unwrap_or_default());
-        }
-        if let Some(list) = domains {
-            query = query.bind(list);
-        }
-        query
+        // Binds dans l'ordre d'apparition des clauses ([`bind_filters`]),
+        // puis LIMIT/OFFSET.
+        bind_filters(sqlx::query_as::<_, DocumentRow>(&rows_sql), &binds)
             .bind(params.page_size)
             .bind(offset)
             .fetch_all(pool)
@@ -1303,24 +1394,10 @@ pub async fn list_documents_sql(
                 "SELECT count(*) FROM documents d \
                  JOIN document_types t ON t.id = d.type_id WHERE {filter}"
             );
-            let mut count = sqlx::query_as::<_, (i64,)>(&count_sql)
-                .bind(&params.ext_id)
-                .bind(&params.type_id)
-                .bind(&params.status)
-                .bind(&pattern);
-            if let Some(meta) = &meta_filter {
-                count = count.bind(meta);
-            }
-            if params.domain.as_deref().map(str::is_empty) == Some(false) {
-                count = count.bind(params.domain.as_deref().unwrap_or_default());
-            }
-            if params.ext_kind.as_deref().map(str::is_empty) == Some(false) {
-                count = count.bind(params.ext_kind.as_deref().unwrap_or_default());
-            }
-            if let Some(list) = domains {
-                count = count.bind(list);
-            }
-            let total = count.fetch_one(pool).await.unwrap_or((0,));
+            let total = bind_filters(sqlx::query_as::<_, (i64,)>(&count_sql), &binds)
+                .fetch_one(pool)
+                .await
+                .unwrap_or((0,));
             Ok((
                 items.iter().map(document_item_json).collect::<Vec<_>>(),
                 total.0,
@@ -2001,16 +2078,18 @@ async fn search_documents(
                 None => None,
             };
             let params = ListParams {
-                ext_id: query.ext_id.clone(),
-                type_id,
-                status: query.status.clone(),
-                q: query.q.clone(),
-                meta: None,
-                // G3 : le repli dégradé applique les MÊMES filtres que la
-                // liste v1 (domain intersecté à l'habilitation, kind de
-                // l'identité externe) — validation enum 422 incluse.
-                domain: query.domain.clone(),
-                ext_kind: query.ext_kind.clone(),
+                filters: ListFilters {
+                    ext_id: query.ext_id.clone(),
+                    type_id,
+                    status: query.status.clone(),
+                    q: query.q.clone(),
+                    meta: None,
+                    // G3 : le repli dégradé applique les MÊMES filtres que la
+                    // liste v1 (domain intersecté à l'habilitation, kind de
+                    // l'identité externe) — validation enum 422 incluse.
+                    domain: query.domain.clone(),
+                    ext_kind: query.ext_kind.clone(),
+                },
                 page,
                 page_size,
             };
