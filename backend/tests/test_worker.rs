@@ -24,13 +24,16 @@
 //! - lease de jobs (vague 2) : claim instance-scopé pose `claimed_by` +
 //!   `lease_until` futur ; bail expiré ou NULL → re-claimable, bail valide
 //!   → protégé ; boot sans reset global (les running d'autres instances
-//!   restent en vol).
+//!   restent en vol) ;
+//! - sweep RGPD (vague 2) : advisory lock `ged-am:sweep` — lock tenu par
+//!   une autre instance → skip (0 purgé, purge_log vide), lock libéré →
+//!   purge normale.
 //!
 //! PostgreSQL réel jetable, skip gracieux sans `HUB_TEST_DATABASE_URL`.
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{
@@ -852,6 +855,120 @@ async fn sweep_purges_done_jobs_older_than_7_days() {
     assert!(
         ids.contains(&old_pending.as_str()),
         "job pending jamais purgé, même vieux : {ids:?}"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Sweep RGPD sous advisory lock (vague 2) — une purge à la fois, N instances
+// ---------------------------------------------------------------------------
+
+/// Setup compact d'un document ÉCHU (rétention hier) : fichier écrit sur le
+/// volume + route Meili DELETE montée (G5) — miroir compact de
+/// `sweep_purges_expired` pour les tests advisory lock (vague 2).
+async fn mount_expired_document(ctx: &Ctx, relative: &str) -> PathBuf {
+    let doc = insert_document(ctx, relative).await;
+    let full = ctx.uploads.path().join(relative);
+    tokio::fs::create_dir_all(full.parent().expect("parent"))
+        .await
+        .expect("mkdir échu");
+    tokio::fs::write(&full, b"%PDF-1.4 expire").await.expect("write fichier échu");
+    sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE - 1 WHERE id = $1")
+        .bind(&doc)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("backdate retention");
+    let index_route = format!("/indexes/documents/documents/{doc}");
+    Mock::given(method("DELETE"))
+        .and(path(&index_route))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({"taskUid": 7})))
+        .mount(&ctx.server)
+        .await;
+    full
+}
+
+/// Advisory lock (vague 2, spec §2.3) : `pg_advisory_lock('ged-am:sweep')`
+/// pris en SQL sur une 2ᵉ pool de la MÊME base (simulation d'une autre
+/// instance en cours de purge) → `sweep_retention` SKIP : 0 purgé,
+/// purge_log vide, fichier et ligne intacts. `pg_advisory_unlock` (même
+/// session) → purge normale (1 purgé). Le lock est SESSION-scoped : pris
+/// ET libéré sur UNE connexion dédiée (un pool sqlx peut binder des
+/// sessions différentes par requête — unlock depuis une autre session ne
+/// libère rien).
+#[tokio::test]
+async fn sweep_skipped_when_lock_held() {
+    let Some(ctx) = mount().await else { return };
+    let full = mount_expired_document(&ctx, "locked/doc.pdf").await;
+
+    // « Autre instance » : 2ᵉ pool, connexion unique (session du lock).
+    let url = common::swap_dbname(&common::base_url(), &ctx.db_name);
+    let other = fresh_pool(&url).await;
+    let mut lock_conn = other.acquire().await.expect("connexion lock");
+    sqlx::query("SELECT pg_advisory_lock(hashtext('ged-am:sweep'))")
+        .execute(&mut *lock_conn)
+        .await
+        .expect("pg_advisory_lock pris");
+
+    let today = chrono::Utc::now().date_naive();
+    let purged = sweep_retention(&ctx.state, today).await;
+    assert_eq!(purged, 0, "lock tenu par une autre instance : sweep SKIPPÉ");
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM purge_log").await,
+        0,
+        "aucune purge_log pendant le lock"
+    );
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM documents").await,
+        1,
+        "ligne document intacte pendant le lock"
+    );
+    assert!(full.exists(), "fichier intact pendant le lock");
+
+    // Libération sur la MÊME session : `true` prouve que le lock était
+    // bien détenu par cette connexion (false = jamais détenu).
+    let unlocked: bool =
+        sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))")
+            .fetch_one(&mut *lock_conn)
+            .await
+            .expect("pg_advisory_unlock");
+    assert!(unlocked, "unlock = true : le lock était détenu par cette session");
+    drop(lock_conn);
+    other.close().await;
+
+    let purged = sweep_retention(&ctx.state, today).await;
+    assert_eq!(purged, 1, "lock libéré : purge normale");
+    assert!(!full.exists(), "fichier supprimé après libération");
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM purge_log").await,
+        1,
+        "purge_log écrite après libération"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Sans lock concurrent → purge normale (régression vague 2 : le
+/// try-lock/unlock ne perturbe pas le sweep d'une instance seule, miroir
+/// compact de `sweep_purges_expired`).
+#[tokio::test]
+async fn sweep_runs_when_free() {
+    let Some(ctx) = mount().await else { return };
+    let full = mount_expired_document(&ctx, "free/doc.pdf").await;
+
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(sweep_retention(&ctx.state, today).await, 1, "purge normale");
+
+    assert!(!full.exists(), "fichier supprimé");
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM documents").await,
+        0,
+        "ligne supprimée"
+    );
+    assert_eq!(
+        scalar_count(&ctx, "SELECT count(*) FROM purge_log").await,
+        1,
+        "purge_log écrite"
     );
 
     ctx.teardown().await;

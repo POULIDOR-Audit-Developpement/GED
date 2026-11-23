@@ -52,6 +52,11 @@ use tracing::{error, info, warn};
 
 use hub_client::state::AppState;
 
+// Trait `Connection` : fermeture explicite de la connexion du lock si
+// l'unlock n'est pas confirmé (jamais rendue au pool avec un lock
+// résiduel — voir [`sweep_retention`]).
+use sqlx::Connection;
+
 use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
 use crate::meili::MeiliClient;
 use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
@@ -676,17 +681,84 @@ async fn fail_job(
     }
 }
 
-/// Purge RGPD (Task 6, spec v2 §6, ruling 2) : tout document
-/// `retention_until < today` — ACTIF ou soft-deleted — est purgé :
-/// 1. INSERT purge_log AVANT toute suppression (traçabilité : la ligne
-///    documents disparaît, le journal reste ; INSERT en échec → document
-///    CONSERVÉ, jamais de purge sans trace) ;
-/// 2. suppression du FICHIER ([`storage::delete_document`], idempotent) ;
-/// 3. suppression de la LIGNE (jobs liés par CASCADE).
-/// Stateless — aucune table d'état : appelé au boot puis toutes les 24 h
-/// par la boucle. Retourne le nombre de documents purgés (la purge des
-/// jobs 'done' > 7 jours, G4, est loggée à part).
+/// Purge RGPD (Task 6, spec v2 §6, ruling 2 ; vague 2 §2.3 : advisory
+/// lock) : tout document `retention_until < today` — ACTIF ou soft-deleted
+/// — est purgé : 1. INSERT purge_log AVANT toute suppression (traçabilité :
+/// la ligne documents disparaît, le journal reste ; INSERT en échec →
+/// document CONSERVÉ, jamais de purge sans trace) ; 2. suppression du
+/// FICHIER ([`storage::delete_document`], idempotent) ; 3. suppression de
+/// la LIGNE (jobs liés par CASCADE) + 4. purge des jobs 'done' > 7 jours
+/// (G4, loggée à part). Stateless — aucune table d'état : appelé au boot
+/// puis toutes les 24 h par la boucle. Retourne le nombre de documents
+/// purgés.
+///
+/// Vague 2 (N instances) : le sweep est sous advisory lock
+/// `hashtext('ged-am:sweep')` — `pg_try_advisory_lock` AVANT tout : lock
+/// non obtenu → info + skip (re-tenté au prochain cycle 24 h), lock
+/// obtenu → sweep complet puis `pg_advisory_unlock` déféré (aucun `?`
+/// entre lock et unlock : l'unlock est explicite sur le SEUL chemin de
+/// retour). Le lock est SESSION-scoped : try-lock ET unlock passent par
+/// UNE connexion dédiée du pool (deux requêtes de pool peuvent tomber sur
+/// deux sessions — l'unlock d'une session étrangère ne libère rien) ; une
+/// instance crashée libère le lock d'elle-même (connexion fermée). Unlock
+/// non confirmé → la connexion est FERMÉE, jamais rendue au pool avec un
+/// lock résiduel (les sweeps suivants skippéraient à l'infini).
 pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
+    // Une SEULE connexion dédiée pour la session du lock (voir doc).
+    let mut lock_conn = match state.pool.acquire().await {
+        Ok(conn) => conn,
+        Err(err) => {
+            error!("❌ Sweep rétention : connexion advisory lock impossible : {err}");
+            return 0;
+        }
+    };
+    let locked = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_lock(hashtext('ged-am:sweep'))",
+    )
+    .fetch_one(&mut *lock_conn)
+    .await;
+    match locked {
+        Ok(true) => {}
+        Ok(false) => {
+            info!(
+                "🧹 Sweep rétention : déjà en cours sur une autre instance — skip \
+                 (re-tenté au prochain cycle)"
+            );
+            return 0; // lock non obtenu : rien à libérer
+        }
+        Err(err) => {
+            error!("❌ Sweep rétention : advisory lock impossible : {err}");
+            return 0; // pas de lock pris : rien à libérer
+        }
+    }
+
+    // Sweep complet ; l'unlock est explicite ci-dessous (aucun `?` entre
+    // lock et unlock — déferral, brief vague 2).
+    let purged = sweep_retention_locked(state, today).await;
+    let unlocked = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))",
+    )
+    .fetch_one(&mut *lock_conn)
+    .await;
+    if !matches!(unlocked, Ok(true)) {
+        // Unlock non confirmé : la session peut retenir le lock — fermeture
+        // explicite (le close libère le lock session-scoped, parité crash).
+        warn!(
+            "⚠️ Sweep rétention : advisory unlock non confirmé ({unlocked:?}) — \
+             connexion fermée pour libérer le lock"
+        );
+        let conn = lock_conn.detach();
+        if let Err(err) = conn.close().await {
+            error!("❌ Sweep rétention : fermeture connexion lock : {err}");
+        }
+    }
+    purged
+}
+
+/// Corps du sweep (post-advisory-lock) — lecture des échus, purge_log
+/// AVANT, fichier, ligne+CASCADE, retrait Meili best-effort, jobs 'done'
+/// > 7 jours. Isolé pour déférer l'unlock (voir [`sweep_retention`]).
+async fn sweep_retention_locked(state: &Arc<AppState>, today: NaiveDate) -> usize {
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<NaiveDate>)>(
         "SELECT id, stored_path, titre, filename, sha256, retention_until \
          FROM documents WHERE retention_until < $1",
