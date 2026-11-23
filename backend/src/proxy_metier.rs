@@ -194,7 +194,10 @@ async fn call_lookup(state: &AppState, params: &[(&str, &str)]) -> Result<Lookup
         }
     };
     let Some(items) = payload.get("results").and_then(Value::as_array) else {
-        error!("❌ Lookup proxy-metier : clé 'results' absente : {payload}");
+        error!(
+            "❌ Lookup proxy-metier : clé 'results' absente : {}",
+            payload.to_string().chars().take(200).collect::<String>()
+        );
         return Err(pm_unavailable());
     };
     Ok(LookupOutcome::Found(items.clone()))
