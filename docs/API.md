@@ -948,6 +948,12 @@ POST /api/document-types
 **Rôle minimum** : `admin` — corps JSON (`code`, `libelle`, `applies_to` requis ;
 `sort_order` optionnel) + champs v2 **acceptés dès le POST (G16, miroir PUT)** :
 
+> **Format du `code`** (BUG-01) : `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` — lettres/chiffres
+> ASCII + tirets, 1ᵉʳ caractère alphanumérique, 64 max. Le code alimente le chemin de
+> stockage (`{kind}/{ext_id}/{type_code}/{YYYY}/{MM}`) : un code hors format est refusé
+> en `422 string_pattern_mismatch` au POST **et** au PUT (sinon le type serait créable
+> mais ses uploads échoueraient en 422 « Chemin hors du répertoire de stockage »).
+
 | Champ | Sémantique |
 |-------|------------|
 | `domain` | absent → `'both'` (comportement v1) · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide » sinon) |
@@ -971,7 +977,8 @@ PUT /api/document-types/{id}
 > documents du type.
 
 **Réponse** `200 OK` : type à jour.
-**Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, `applies_to`
+**Erreurs** : `404` « Type introuvable » · `422` code/libellé vide, code hors format
+(`string_pattern_mismatch`, cf. BUG-01 au POST), `applies_to`
 hors enum (« Input should be 'client', 'salarie' or 'both' »), « Code déjà utilisé »,
 `retention_years` hors bornes.
 
@@ -1228,6 +1235,41 @@ incluant la connexion au Hub et les services découverts.
   }
 }
 ```
+
+---
+
+### Sondes de dépendances (`/api/health/deps`)
+
+```http
+GET /api/health/deps
+```
+
+**Authentification** : Non requise (convention socle `/api/health*` — un
+superviseur externe, un cron ou un healthcheck s'y branche sans token).
+
+Sonde PostgreSQL (`SELECT 1`) et Meilisearch (`GET /health`), sous timeout
+2 s chacune. **Répond toujours `200`** avec `status: degraded` dès qu'UNE
+dépendance est `down` — une panne de l'index de recherche (jusqu'ici
+masquée côté utilisateur par le repli SQL `degraded: true`) devient
+visible côté supervision.
+
+**Réponse** `200 OK`
+```json
+{
+  "status": "healthy",
+  "app": "ged-am",
+  "timestamp": "2026-11-23T14:30:00+00:00",
+  "checks": {
+    "postgres":    { "status": "up", "latency_ms": 1 },
+    "meilisearch": { "status": "up", "latency_ms": 3 }
+  }
+}
+```
+
+> `degraded` + `meilisearch: "down"` : la recherche répond en repli SQL
+> (`/api/documents/search` → `"degraded": true`, facettes vides) —
+> l'ingestion (`text_content`) reste en base, un rebuild admin
+> (`POST /api/admin/search/reindex`) resynchronisera au retour de Meili.
 
 ---
 

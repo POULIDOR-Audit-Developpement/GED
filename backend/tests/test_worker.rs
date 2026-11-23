@@ -34,7 +34,7 @@ use common::{
     state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
-use ged_am::worker::{claim_job, enqueue_pending_backfill, run_once, sweep_retention};
+use ged_am::worker::{claim_job, claim_jobs, enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -225,6 +225,133 @@ async fn claim_is_exclusive_and_ordered() {
     assert_eq!(state_b, "pending");
 
     ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Batch-claimer (vague 1 « ingestion », dépôts initiaux massifs) — claim N
+// jobs par cycle (SKIP LOCKED conservé) + traitement concurrent borné
+// ---------------------------------------------------------------------------
+
+/// `claim_jobs(pool, limit)` : le claim batch reprend le SQL canonique du
+/// claim unitaire (`FOR UPDATE SKIP LOCKED`, ordre `created_at`, backoff
+/// `attempts * 10 s`) en une SEULE requête `UPDATE … WHERE id IN (SELECT …
+/// LIMIT $1 …)` — deux claimants concurrents ne prennent jamais le même
+/// job, un job 'running' n'est plus claimable, les plus anciens sortent
+/// d'abord.
+#[tokio::test]
+async fn claim_jobs_batch_exclusive_and_ordered() {
+    let Some(ctx) = mount().await else { return };
+    // 4 jobs à created_at DISTINCTES (backdate décroissante : index 0 =
+    // le plus ancien — ORDER BY created_at doit être déterministe).
+    let mut jobs = Vec::new();
+    for index in 0..4 {
+        let doc = insert_document(&ctx, &format!("batch/doc-{index}.pdf")).await;
+        jobs.push(insert_job(&ctx, &doc, "extract", 4 - index).await);
+    }
+
+    // 1. Batch de 3 → EXACTEMENT les 3 plus anciens, dans l'ordre.
+    let batch = claim_jobs(&ctx.state.pool, 3).await;
+    let ids: Vec<&str> = batch.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![jobs[0].as_str(), jobs[1].as_str(), jobs[2].as_str()],
+        "batch = les plus anciens d'abord : {ids:?}"
+    );
+
+    // 2. Exclusivité : les 3 'running' sont sautés → seul le 4e sort.
+    let again = claim_jobs(&ctx.state.pool, 3).await;
+    let ids2: Vec<&str> = again.iter().map(|(id, _, _, _)| id.as_str()).collect();
+    assert_eq!(ids2, vec![jobs[3].as_str()], "SKIP LOCKED : {ids2:?}");
+
+    // 3. Puis plus rien (les 4 sont running).
+    assert!(
+        claim_jobs(&ctx.state.pool, 3).await.is_empty(),
+        "aucun pending restant"
+    );
+
+    // 4. Garde-fou : limit ≤ 0 → rien (config hostile sans panique).
+    for job in &jobs {
+        reset_pending(&ctx, job).await;
+    }
+    assert!(
+        claim_jobs(&ctx.state.pool, 0).await.is_empty(),
+        "limit=0 : rien n'est claimé"
+    );
+
+    ctx.teardown().await;
+}
+
+/// `run_batch(state, batch_size, concurrency)` : UN cycle avale TOUTE la
+/// file sous `batch_size` (dépôt massif : plus 1 job/poll), les jobs du
+/// batch sont traités sous sémaphore (concurrency), le backoff reste
+/// effectif et `batch_size` borne le cycle (les plus anciens d'abord).
+#[tokio::test]
+async fn run_batch_drains_pending_in_one_cycle() {
+    let Some(ctx) = mount().await else { return };
+    // 5 jobs extract sur fichiers inexistants → chaque traitement échoue
+    // (re-queue attempts=1) : un seul cycle doit les avoir TOUS claimés.
+    let mut jobs = Vec::new();
+    for index in 0..5 {
+        let doc = insert_document(&ctx, &format!("drain/doc-{index}.pdf")).await;
+        jobs.push(insert_job(&ctx, &doc, "extract", 5 - index).await);
+    }
+
+    // Un cycle (batch 8 > 5) traite TOUTE la file.
+    let processed = run_batch(&ctx.state, 8, 2).await;
+    assert_eq!(processed, 5, "un cycle avale les 5 pending");
+    for job in &jobs {
+        let (state, attempts, _) = job_row(&ctx, job).await;
+        assert_eq!(attempts, 1, "chaque job a été traité (échec +1) : {job}");
+        assert_eq!(state, "pending", "re-queue (attempts < 3) : {job}");
+    }
+
+    // Backoff intact : re-queués à l'instant → aucun re-claim immédiat.
+    assert_eq!(
+        run_batch(&ctx.state, 8, 2).await,
+        0,
+        "backoff attempts*10 s après le drain"
+    );
+
+    // batch_size borne le cycle : 5 jobs ré-armés, batch 2 → SEULEMENT les
+    // 2 plus anciens sont traités (attempts passe à 1), les 3 autres ne
+    // bougent pas (attempts reste 0).
+    for job in &jobs {
+        reset_pending(&ctx, job).await;
+    }
+    let processed = run_batch(&ctx.state, 2, 2).await;
+    assert_eq!(processed, 2, "batch_size borne le nombre de jobs du cycle");
+    // attempts est CUMULATIF : après le drain initial chaque job est à 1 ;
+    // le batch borné re-traite SEULEMENT les 2 plus anciens → 2, les 3
+    // autres restent à 1 (non re-claimés dans ce cycle).
+    for (index, job) in jobs.iter().enumerate() {
+        let (_, attempts, _) = job_row(&ctx, job).await;
+        let expected = if index < 2 { 2 } else { 1 };
+        assert_eq!(
+            attempts, expected,
+            "borne batch_size, les plus anciens d'abord (job {index})"
+        );
+    }
+
+    ctx.teardown().await;
+}
+
+/// Knobs worker lus côté app (GED_WORKER_BATCH_SIZE /
+/// GED_WORKER_CONCURRENCY) : parse défensif — absent/vide/non-numérique →
+/// défaut, valeur < min ou > max → bornée (config compose hostile sans
+/// panique ni boucle à 0).
+#[test]
+fn worker_knobs_parse_env() {
+    assert_eq!(parse_usize_env(None, 8, 1, 100), 8, "absent → défaut");
+    assert_eq!(parse_usize_env(Some(""), 8, 1, 100), 8, "vide → défaut");
+    assert_eq!(parse_usize_env(Some("abc"), 8, 1, 100), 8, "non numérique → défaut");
+    assert_eq!(parse_usize_env(Some("0"), 8, 1, 100), 1, "borné au min (jamais 0)");
+    assert_eq!(
+        parse_usize_env(Some("-3"), 8, 1, 100),
+        8,
+        "négatif : non-parsable en usize → défaut (miroir 'abc')"
+    );
+    assert_eq!(parse_usize_env(Some("1000"), 8, 1, 100), 100, "borné au max");
+    assert_eq!(parse_usize_env(Some("3"), 8, 1, 100), 3, "valeur dans les bornes");
 }
 
 // ---------------------------------------------------------------------------
@@ -633,6 +760,86 @@ async fn boot_backfill_enqueues_pending_without_job() {
     // Idempotence (boot/redémarrage suivant) : plus rien à enqueue.
     let again = enqueue_pending_backfill(&ctx.state.pool).await;
     assert_eq!(again, 0, "second appel : aucun doublon : {again}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Bench ingestion (vague 1) — traitement séquentiel vs batch concurrent
+// ---------------------------------------------------------------------------
+
+/// Comparaison jobs/s de TRAITEMENT (hors sleep poll : le gain de latence
+/// du poll court s'ajoute au gain mesuré ici) :
+/// - « avant » : run_once en boucle (claim 1 / traitement séquentiel,
+///   miroir du worker pré-batch) ;
+/// - « après » : run_batch(BATCH, CONCURRENCY) en boucle jusqu'à file vide.
+///
+/// PDFs réels (pdftotext — skip si le binaire est absent de l'hôte) ;
+/// chaque extract réussi enqueue un job `sync` qui s'intercale dans la
+/// file : les deux modes subissent le même mélange extract+sync, la
+/// comparaison reste équitable. Lancer :
+/// `cargo test --test test_worker bench_ingestion -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "bench — lancer explicitement (--ignored --nocapture)"]
+async fn bench_ingestion_throughput() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP bench : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount().await else { return };
+
+    // 2× N documents avec PDF réel sur le volume + job extract chacun.
+    const N: usize = 150;
+    for index in 0..(2 * N) {
+        let relative = format!("bench/doc-{index}.pdf");
+        let full = ctx.uploads.path().join(&relative);
+        std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir bench/");
+        std::fs::write(
+            &full,
+            minimal_pdf(&format!("Contrat de maintenance numero {index} ref BENCH2026")),
+        )
+        .expect("écriture PDF bench");
+        let doc = insert_document(&ctx, &relative).await;
+        insert_job(&ctx, &doc, "extract", 0).await;
+    }
+
+    // AVANT — séquentiel, un job par cycle : les N plus anciens (extract
+    // phase 1) puis les sync/extract restants, jusqu'à file vide.
+    let started = std::time::Instant::now();
+    let mut sequential_jobs = 0usize;
+    while run_once(&ctx.state).await {
+        sequential_jobs += 1;
+        if sequential_jobs >= N {
+            break; // mesure bornée aux N premiers jobs (miroir ancien worker)
+        }
+    }
+    let sequential_elapsed = started.elapsed();
+
+    // APRÈS — batch-claimer (batch 8, concurrence 2) : toute la file.
+    let started = std::time::Instant::now();
+    let mut batched_jobs = 0usize;
+    loop {
+        let processed = run_batch(&ctx.state, 8, 2).await;
+        if processed == 0 {
+            break;
+        }
+        batched_jobs += processed;
+    }
+    let batched_elapsed = started.elapsed();
+
+    let seq_rate = sequential_jobs as f64 / sequential_elapsed.as_secs_f64();
+    let batch_rate = batched_jobs as f64 / batched_elapsed.as_secs_f64();
+    println!("─────────────────────────────────────────────────────────");
+    println!(
+        "AVANT (run_once séquentiel) : {sequential_jobs} jobs en {:.2?} → {:.1} jobs/s",
+        sequential_elapsed, seq_rate
+    );
+    println!(
+        "APRÈS (run_batch 8 / conc. 2) : {batched_jobs} jobs en {:.2?} → {:.1} jobs/s",
+        batched_elapsed, batch_rate
+    );
+    println!("Facteur traitement : {:.1}×", batch_rate / seq_rate);
+    println!("─────────────────────────────────────────────────────────");
 
     ctx.teardown().await;
 }

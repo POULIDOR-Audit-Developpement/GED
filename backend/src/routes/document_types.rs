@@ -156,11 +156,40 @@ where
     Option::<i32>::deserialize(deserializer).map(Some)
 }
 
+/// Format autorisé du `code` — BUG-01 : le code alimente le chemin de
+/// stockage (`build_stored_path`, arbo `{kind}/{ext_id}/{type_code}/{YYYY}/
+/// {MM}`) ; sans contrôle à la création/édition, un type au code hostile
+/// (« contrat spécial », `../escape`, `CDI/CDD`…) était créable mais ses
+/// uploads échouaient plus tard en 422 « Chemin hors du répertoire de
+/// stockage » (PathEscape), détecté tard côté utilisateur. Charset = miroir
+/// exact de [`crate::storage`] `is_safe_component` (alnum ASCII + tiret)
+/// + 1ᵉʳ caractère alphanumérique + 64 max (composant de chemin lisible) —
+/// tout code validé ici passe donc toujours le garde-fou storage.
+pub const TYPE_CODE_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9-]{0,63}$";
+
+/// Mise en œuvre manuelle de [`TYPE_CODE_PATTERN`] (sans crate regex :
+/// charset fermé, 3 règles) — octets, pas chars : un code multioctet est
+/// refusé de toute façon par le 1ᵉʳ caractère non-ASCII.
+fn is_valid_type_code(code: &str) -> bool {
+    if code.len() > 64 {
+        return false;
+    }
+    let mut chars = code.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// code/libellé non vides (Field min_length=1) et applies_to ∈
 /// {client, salarie, both} (Enum) → sinon 422 shape v2.
 fn validate_input(input: &TypeInput) -> Result<(), Response> {
     if input.code.is_empty() {
         return Err(string_too_short("code"));
+    }
+    if !is_valid_type_code(&input.code) {
+        return Err(string_pattern_mismatch("code", &input.code));
     }
     if input.libelle.is_empty() {
         return Err(string_too_short("libelle"));
@@ -190,6 +219,22 @@ fn string_too_short(field: &str) -> Response {
             "msg": "String should have at least 1 character",
             "input": "",
             "ctx": {"min_length": 1},
+        }]})),
+    )
+        .into_response()
+}
+
+/// 422 shape pydantic v2 `string_pattern_mismatch` (miroir Field
+/// `pattern=`) — utilisée pour le charset du `code` (BUG-01).
+fn string_pattern_mismatch(field: &str, input: &str) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({"detail": [{
+            "type": "string_pattern_mismatch",
+            "loc": ["body", field],
+            "msg": format!("String should match pattern '{TYPE_CODE_PATTERN}'"),
+            "input": input,
+            "ctx": {"pattern": TYPE_CODE_PATTERN},
         }]})),
     )
         .into_response()

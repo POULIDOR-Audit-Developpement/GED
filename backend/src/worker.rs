@@ -9,10 +9,14 @@
 //! 1. boot : reset des jobs 'running' orphelins d'un crash (→ 'pending',
 //!    immédiatement re-claimables) puis PREMIER passage du sweep rétention
 //!    — stateless, rejoué toutes les 24 h (aucune table d'état, ruling 2) ;
-//! 2. claim d'UN job ([`claim_job`] : `FOR UPDATE SKIP LOCKED` — exclusif
-//!    entre workers concurrents, ordre `created_at`, backoff
-//!    `attempts * 10 s`), traitement ([`run_once`]), sleep
-//!    `ged_worker_poll_ms`.
+//! 2. claim d'UN BATCH de jobs ([`claim_jobs`] : `FOR UPDATE SKIP LOCKED`
+//!    — exclusif entre workers concurrents, ordre `created_at`, backoff
+//!    `attempts * 10 s`), traitement CONCURRENT borné ([`run_batch`] :
+//!    sémaphore tokio — tesseract est CPU-bound), sleep
+//!    `ged_worker_poll_ms`. Batch-claimer (vague 1 « ingestion ») : un
+//!    dépôt initial massif n'attend plus 1 job par poll — knobs
+//!    `GED_WORKER_BATCH_SIZE` (défaut 8, borné 1..=100) et
+//!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8), lus côté app.
 //!
 //! Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path`),
 //! extraction embarquée ([`crate::extraction`]) puis `text_content` +
@@ -24,9 +28,10 @@
 //! push du document vers Meilisearch (retry 3 identiques, `search_status`
 //! intact).
 //!
-//! `claim_job` / `run_once` sont `pub` pour le harness d'intégration
-//! (exclusivité du claim, run « manuel de la boucle » des tests) — en
-//! production seul [`spawn`] est appelé (main.rs).
+//! `claim_job` / `run_once` (UN job, run « manuel de la boucle ») et
+//! `claim_jobs` / `run_batch` (batch production) sont `pub` pour le
+//! harness d'intégration — en production seul [`spawn`] est appelé
+//! (main.rs).
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -37,6 +42,7 @@ use std::time::{Duration, Instant};
 use chrono::{NaiveDate, Utc};
 use futures_util::FutureExt;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use hub_client::state::AppState;
@@ -163,10 +169,28 @@ async fn worker_loop(state: Arc<AppState>) {
         warn!("⚠️ Meilisearch injoignable au boot — recherche en repli SQL dégradé");
     }
 
+    // Knobs batch (vague 1 « ingestion », dépôts initiaux massifs) :
+    // GED_WORKER_BATCH_SIZE (défaut 8, borné 1..=100) et
+    // GED_WORKER_CONCURRENCY (défaut 2, borné 1..=8) — lus au démarrage de
+    // la boucle (l'env est stable en runtime), via le parse défensif
+    // [`parse_usize_env`] (config hostile → défauts, jamais batch 0).
+    let batch_size = parse_usize_env(
+        std::env::var("GED_WORKER_BATCH_SIZE").ok().as_deref(),
+        8,
+        1,
+        100,
+    );
+    let concurrency =
+        parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(), 2, 1, 8);
+    info!(
+        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms",
+        state.cfg.ged_worker_poll_ms
+    );
+
     loop {
         // Tick claim/process — panic isolée par itération (plan) : log +
-        // reprise, le job 'running' courant sera repris au boot.
-        let _ = isolated(AssertUnwindSafe(run_once(&state))).await;
+        // reprise, les jobs 'running' en vol seront repris au boot.
+        let _ = isolated(AssertUnwindSafe(run_batch(&state, batch_size, concurrency))).await;
         tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
         if last_sweep.elapsed() >= SWEEP_INTERVAL {
             // Tick sweep RGPD — même isolation (une panic ici ne doit pas
@@ -188,7 +212,8 @@ async fn run_sweep(state: &Arc<AppState>) {
 
 /// UN cycle de la boucle : claim d'UN job + traitement complet (succès,
 /// skip, retry ou erreur). `pub` : run « manuel de la boucle » des tests
-/// (test_worker, test_search). Retourne true si un job a été traité.
+/// (test_worker, test_search) — la boucle production passe par
+/// [`run_batch`] (batch-claimer). Retourne true si un job a été traité.
 pub async fn run_once(state: &Arc<AppState>) -> bool {
     let Some((id, document_id, job_type, attempts)) = claim_job(&state.pool).await else {
         return false;
@@ -217,6 +242,86 @@ pub async fn claim_job(pool: &sqlx::PgPool) -> Option<(String, String, String, i
     .inspect_err(|err| error!("❌ Claim job : {err}"))
     .ok()
     .flatten()
+}
+
+/// Claim EXCLUSIF d'UN BATCH de jobs pending — même SQL canonique que
+/// [`claim_job`] (`FOR UPDATE SKIP LOCKED`, ordre `created_at`, backoff
+/// `attempts * 10 s`) en UNE requête `UPDATE … WHERE id IN (SELECT …
+/// LIMIT $1 … FOR UPDATE SKIP LOCKED) RETURNING` (pattern admin reindex,
+/// atomique au niveau statement). `limit <= 0` → vecteur vide (garde-fou
+/// config). `pub` : harness test_worker.
+pub async fn claim_jobs(pool: &sqlx::PgPool, limit: i64) -> Vec<(String, String, String, i32)> {
+    if limit <= 0 {
+        return Vec::new();
+    }
+    // `RETURNING` ne garantit PAS l'ordre (ordre physique des lignes de
+    // l'UPDATE, pas celui de la sous-requête) : `created_at` est rapatrié
+    // puis le vecteur re-trié côté Rust — le contrat « les plus anciens
+    // d'abord » est vrai pour la SÉLECTION (LIMIT … ORDER BY) ET pour le
+    // vecteur retourné (ordre de spawn des traitements quand concurrency
+    // < batch_size).
+    let mut rows =
+        sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
+            "UPDATE jobs SET state='running', updated_at=NOW() WHERE id IN ( \
+              SELECT id FROM jobs WHERE state='pending' \
+              AND (attempts = 0 OR updated_at < NOW() - make_interval(secs => attempts * 10)) \
+              ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED) \
+             RETURNING id, document_id, job_type, attempts, created_at",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .inspect_err(|err| error!("❌ Claim batch jobs : {err}"))
+        .unwrap_or_default();
+    rows.sort_by(|a, b| a.4.cmp(&b.4));
+    rows.into_iter()
+        .map(|(id, document_id, job_type, attempts, _)| (id, document_id, job_type, attempts))
+        .collect()
+}
+
+/// Knob worker lu côté app (pas dans hub-client : dossier vendu dans le
+/// repo de l'app, éviter la divergence socle) — parse défensif :
+/// absent/vide/non-numérique → défaut, sinon borné [min, max] (une config
+/// compose hostile ne doit ni paniquer ni donner un batch à 0).
+pub fn parse_usize_env(raw: Option<&str>, default: usize, min: usize, max: usize) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
+}
+
+/// UN cycle de la boucle production : claim d'UN BATCH
+/// (`GED_WORKER_BATCH_SIZE`) + traitement CONCURRENT sous sémaphore tokio
+/// (`GED_WORKER_CONCURRENCY` — tesseract/pdftoppm sont CPU-bound, container
+/// api limité à 512M). Un dépôt initial massif n'attend plus 1 job par
+/// poll : la file est avalée par tranches de `batch_size`. Retourne le
+/// nombre de jobs pris en charge (claimés) — 0 = file vide ou backoff.
+/// Une panic dans un job est déjà isolée par tokio (JoinHandle Err), la
+/// boucle ne crash jamais ; le job en vol serait repris au boot
+/// (orphan-reset, l'extraction est idempotente).
+pub async fn run_batch(state: &Arc<AppState>, batch_size: usize, concurrency: usize) -> usize {
+    let jobs = claim_jobs(&state.pool, batch_size as i64).await;
+    if jobs.is_empty() {
+        return 0;
+    }
+    let claimed = jobs.len();
+    let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut handles = Vec::with_capacity(claimed);
+    for (id, document_id, job_type, attempts) in jobs {
+        // acquire_owned ne peut échouer que si le sémaphore est fermé —
+        // jamais ici (aucun close()).
+        let Ok(permit) = semaphore.clone().acquire_owned().await else {
+            break;
+        };
+        let state = state.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            process_job(&state, &id, &document_id, &job_type, attempts).await;
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+    claimed
 }
 
 /// Dispatch par type — T6 ne connaît qu'`extract` (contrainte CHECK en
