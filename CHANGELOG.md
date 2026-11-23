@@ -1,3 +1,31 @@
+## [0.4.0] - 23 novembre 2026
+
+### ⚡ Documents rattachés aux identités proxy-metier — suppression des fiches
+
+- **Rattachement externe** : `documents.ext_source/ext_kind/ext_id` + snapshot
+  `ext_nom/ext_prenom` (CHECK `documents_ext_complete`, index partiel) ; upload typé
+  avec résolution serveur (proxy-metier → cache local → 422), snapshot jamais accepté
+  du client ; 409 SHA-256 et cloisonnement rh/medicosocial inchangés.
+- **`GET /api/persons/lookup`** (MANAGER) : recherche d'identité M2M via proxy-metier
+  (`depends.yaml`), repli sur le cache local flaggé `degraded:true` (dépôt hors-ligne
+  sur identité déjà connue, `cachedAt` affiché).
+- **Cache d'identités `person_cache`** : upsert automatique à chaque lookup réussi,
+  propagation nom/prénom vers les documents + re-file `sync` Meili ; jamais édité
+  manuellement, pas de CRUD.
+- **SUPPRESSION DES FICHES (breaking UX)** : table `persons`, CRUD `/api/persons`,
+  `documents_for_person` supprimés ; migration 004 avec filet `metadata.legacy_person`
+  (les documents autrefois liés redeviennent généraux, nom conservé et cherchable).
+- **Meili** : filterable `ext_kind`/`ext_id` (remplacent `person_id`/`kind`) —
+  **reindex admin recommandé après déploiement** (`POST /api/admin/search/reindex`).
+- **RGPD** : chaîne inchangée (rétention, sweep 24 h, purge_log avant suppression,
+  soft delete) ; note : l'événement « clôture de fiche » n'existe plus — la rétention
+  des documents sans dates reste ancrée à `created_at`.
+- **M2M** : proxy-metier ajouté à `backend/depends.yaml` ; client `proxy_metier.rs`
+  (timeout 30 s, échecs → 503 fail-closed).
+- Tests : 129 passed / 0 SKIP (17 suites, DB réelle) ; front build OK.
+
+---
+
 # Changelog - GED Aide à Domicile
 
 Historique des modifications de l'application.
