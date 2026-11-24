@@ -1,3 +1,34 @@
+## [0.6.1] - 24 novembre 2026
+
+### ⚡ Suivi vague 2 — auto-scaling de la concurrence + polish reviews
+
+- **Auto-scaling in-process (ACTIF PAR DÉFAUT)** : la concurrence d'extraction
+  du worker suit la backlog pending — repos = `GED_WORKER_CONCURRENCY_MIN`
+  (défaut 1), pic = `ceil(pending/batch)` borné `GED_WORKER_CONCURRENCY_MAX`
+  (défaut 4, borné 1..=8) : un dépôt massif déclenche la concurrence
+  maximale sans intervention, le calme rend CPU/RAM. UNE requête `count(*)`
+  par cycle sur l'index partiel `idx_jobs_state` ; erreur DB → concurrence
+  au repos (jamais de pic fantôme). `GED_WORKER_AUTOSCALE=0` rend la
+  concurrence fixe (`GED_WORKER_CONCURRENCY`, comportement 0.6.0).
+- **Les 6 minors déférés de la vague 2 appliqués** : drop-guard sur le lock
+  advisory du sweep (une panic ne laisse plus le lock résiduel sur la
+  connexion poolée — purge RGPD protégée ; test de libération sur PG réel) ;
+  rustdoc `claim_job` (jamais en production à côté du claim batch — lease
+  NULL) ; parenthésage explicite des branches OR du WHERE de claim ; pin
+  shape keyset sur chaque page du fenêtrage ; garde anti-doublon `pushCursor`
+  (front) ; `#![allow(dead_code)]` du harness (sortie de test propre).
+- **Issue socle/Hub documentée** (`docs/issues/2026-11-24-m2m-boot-race.md`)
+  : course d'identité M2M au boot multi-instances — mécanisme, logs
+  verbatim, 4 pistes de correction arbitrées, reproduction, critères
+  d'acceptation (comportement convergent, non bloquant).
+- Tests : 160 passed / 0 failed / 1 ignored (bench volontaire) — +1 test
+  drop-guard, +2 tests auto-scaling (courbe + flag) ; front build +
+  lint-classes OK.
+- **Déploiement** : `docker compose up -d` suffit (l'auto-scaling est actif
+  par défaut) ; `--scale worker=N` reste disponible pour les pics extrêmes.
+
+---
+
 ## [0.6.0] - 23 novembre 2026
 
 ### ⚡ Vague 2 « montée en charge » — pool OCR dédié + pagination keyset
