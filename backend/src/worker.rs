@@ -22,6 +22,11 @@
 //!    `GED_WORKER_CONCURRENCY` (défaut 2, borné 1..=8),
 //!    `GED_WORKER_LEASE_SECONDS` (défaut 900, borné 60..=3600) et
 //!    `GED_WORKER_INSTANCE_ID` (défaut hostname), lus côté app.
+//!    Auto-scaling (vague 2.1, ACTIF PAR DÉFAUT) : la concurrence suit la
+//!    backlog pending — [`concurrency_for_backlog`] (repos = MIN, pic =
+//!    ceil(pending/batch) borné MAX) avec `GED_WORKER_CONCURRENCY_MIN`
+//!    (défaut 1) et `GED_WORKER_CONCURRENCY_MAX` (défaut 4) ;
+//!    `GED_WORKER_AUTOSCALE=0` rend la concurrence fixe (0.6.0).
 //!
 //! Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path`),
 //! extraction embarquée ([`crate::extraction`]) puis `text_content` +
@@ -231,6 +236,28 @@ async fn worker_loop(state: Arc<AppState>) {
     );
     let concurrency =
         parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(), 2, 1, 8);
+    // Auto-scaling (vague 2.1) : la concurrence suit la backlog pending
+    // (repos = MIN, pic = ceil(pending/batch) borné MAX — un dépôt massif
+    // déclenche la concurrence maximale sans intervention). Actif PAR
+    // DÉFAUT ; `GED_WORKER_AUTOSCALE=0` rend la concurrence fixe
+    // (`GED_WORKER_CONCURRENCY`, comportement 0.6.0). MIN/MAX bornés
+    // 1..=8 (RAM du container : tesseract est le poste dominant) et
+    // normalisés (max ≥ min).
+    let autoscale = autoscale_enabled(std::env::var("GED_WORKER_AUTOSCALE").ok().as_deref());
+    let mut conc_min =
+        parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY_MIN").ok().as_deref(), 1, 1, 8);
+    let conc_max = parse_usize_env(
+        std::env::var("GED_WORKER_CONCURRENCY_MAX")
+            .ok()
+            .as_deref(),
+        4,
+        1,
+        8,
+    )
+    .max(conc_min);
+    if conc_min > conc_max {
+        conc_min = conc_max;
+    }
     // Lease (vague 2) : GED_WORKER_LEASE_SECONDS (défaut 900, borné
     // 60..=3600 — le traitement le plus long observé ≈ 25 min pour un PDF
     // de 50 pages : calibrer le bail ou accepter une seule reprise) et
@@ -241,13 +268,30 @@ async fn worker_loop(state: Arc<AppState>) {
         parse_usize_env(std::env::var("GED_WORKER_LEASE_SECONDS").ok().as_deref(), 900, 60, 3600)
             as u64;
     let instance = instance_id();
-    info!(
-        "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms, \
-         instance={instance}, lease={lease_secs} s",
-        state.cfg.ged_worker_poll_ms
-    );
+    if autoscale {
+        info!(
+            "worker GED : batch={batch_size}, autoscale on (concurrence \
+             {conc_min}..={conc_max} selon la backlog), poll={} ms, \
+             instance={instance}, lease={lease_secs} s",
+            state.cfg.ged_worker_poll_ms
+        );
+    } else {
+        info!(
+            "worker GED : batch={batch_size}, concurrence={concurrency} (fixe), \
+             poll={} ms, instance={instance}, lease={lease_secs} s",
+            state.cfg.ged_worker_poll_ms
+        );
+    }
 
     loop {
+        // Concurrence effective du cycle : fixe (autoscale off) ou pilotée
+        // par la backlog pending (`concurrency_for_backlog` — count léger
+        // sur l'index partiel `idx_jobs_state`, une requête par cycle).
+        let concurrency_cycle = if autoscale {
+            concurrency_for_backlog(pending_jobs(&state.pool).await, batch_size, conc_min, conc_max)
+        } else {
+            concurrency
+        };
         // Tick claim/process — panic isolée par itération (plan) : log +
         // reprise, les jobs 'running' en vol seront repris à l'expiration
         // de leur bail par n'importe quelle instance.
@@ -256,7 +300,7 @@ async fn worker_loop(state: Arc<AppState>) {
             &instance,
             lease_secs,
             batch_size,
-            concurrency,
+            concurrency_cycle,
         )))
         .await;
         tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
@@ -276,6 +320,21 @@ async fn run_sweep(state: &Arc<AppState>) {
     if purged > 0 {
         info!("🧹 Sweep rétention : {purged} document(s) purgé(s)");
     }
+}
+
+/// Taille de la backlog pending — pilote l'auto-scaling de la concurrence
+/// ([`concurrency_for_backlog`]). UNE requête par cycle sur l'index
+/// partiel `idx_jobs_state` (léger) ; erreur DB → 0 (repos, jamais de
+/// pic fantôme).
+async fn pending_jobs(pool: &sqlx::PgPool) -> usize {
+    sqlx::query_as::<_, (i64,)>("SELECT count(*) FROM jobs WHERE state = 'pending'")
+        .fetch_one(pool)
+        .await
+        .map(|(count,)| count.max(0) as usize)
+        .unwrap_or_else(|err| {
+            warn!("⚠️ Backlog pending illisible — concurrence au repos ce cycle : {err}");
+            0
+        })
 }
 
 /// UN cycle de la boucle : claim d'UN job + traitement complet (succès,
@@ -380,6 +439,33 @@ pub fn parse_usize_env(raw: Option<&str>, default: usize, min: usize, max: usize
     raw.and_then(|value| value.trim().parse::<usize>().ok())
         .map(|value| value.clamp(min, max))
         .unwrap_or(default)
+}
+
+/// Flag auto-scaling (`GED_WORKER_AUTOSCALE`) : actif PAR DÉFAUT — seul
+/// `"0"` (trimé) le désactive (miroir `GED_WORKER_ENABLED`).
+pub fn autoscale_enabled(raw: Option<&str>) -> bool {
+    raw.map(|value| value.trim() != "0").unwrap_or(true)
+}
+
+/// Concurrence effective du cycle selon la backlog pending
+/// (`GED_WORKER_AUTOSCALE`, vague 2.1) : repos → `min` ; en pic,
+/// `ceil(pending / batch_size)` borné à `max` — un dépôt massif déclenche
+/// la concurrence maximale sans intervention, le calme la rend à `min`
+/// (CPU/RAM rendus : tesseract est le poste dominant du container 2G).
+/// Pure et bornée : `min`/`max` hostiles sont normalisés (jamais 0,
+/// max ≥ min).
+pub fn concurrency_for_backlog(
+    pending: usize,
+    batch_size: usize,
+    min: usize,
+    max: usize,
+) -> usize {
+    let min = min.max(1);
+    let max = max.max(min);
+    if pending <= batch_size.saturating_mul(min) {
+        return min;
+    }
+    ((pending + batch_size - 1) / batch_size).clamp(min, max)
 }
 
 /// UN cycle de la boucle production : claim d'UN BATCH

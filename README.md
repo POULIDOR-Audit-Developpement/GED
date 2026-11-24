@@ -147,7 +147,10 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 | `GED_WORKER_ENABLED` | fixé compose (api `0` / worker `1`) | vague 2 : ingestion déportée sur le service `worker` dédié — sans effet dans le `.env` |
 | `GED_WORKER_POLL_MS` | 2000 | intervalle entre deux cycles de claim (ex. `500` pour réduire la latence d'indexation) |
 | `GED_WORKER_BATCH_SIZE` | 8 | jobs claimés PAR cycle (batch-claimer, SKIP LOCKED ; borné 1..=100) — un dépôt massif est avalé par tranches |
-| `GED_WORKER_CONCURRENCY` | 2 | traitements parallèles du batch (sémaphore tokio ; tesseract CPU-bound, container worker 2G — borné 1..=8) |
+| `GED_WORKER_CONCURRENCY` | 2 | concurrence fixe du batch — utilisée uniquement quand `GED_WORKER_AUTOSCALE=0` |
+| `GED_WORKER_AUTOSCALE` | `1` | auto-scaling de la concurrence selon la backlog pending (`jobs` pending) — `0` = concurrence fixe |
+| `GED_WORKER_CONCURRENCY_MIN` | 1 | concurrence au repos (backlog ≤ batch) — borné 1..=8 |
+| `GED_WORKER_CONCURRENCY_MAX` | 4 | concurrence en pic (≈ `pending/batch` plafonné) — borné 1..=8, ≥ MIN ; la RAM du worker 2G plafonne physiquement |
 | `GED_WORKER_INSTANCE_ID` | HOSTNAME (repli uuid4) | identité du worker pour le lease des jobs (`jobs.claimed_by`) — distincte par réplica `--scale`, laisser vide |
 | `GED_WORKER_LEASE_SECONDS` | 900 | durée du lease d'un job claimé (`jobs.lease_until`, borné 60..=3600) — dépasser le lease = double traitement possible mais idempotent |
 | `GED_WORKER_ONLY` | `1` (service `worker`) | mode worker seul : aucun serveur HTTP, aucun port — fixé par le compose |

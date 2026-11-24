@@ -41,7 +41,10 @@ use common::{
     state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
-use ged_am::worker::{boot_worker, claim_job, claim_jobs, enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention};
+use ged_am::worker::{
+    autoscale_enabled, boot_worker, claim_job, claim_jobs, concurrency_for_backlog,
+    enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention,
+};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -390,6 +393,36 @@ fn worker_knobs_parse_env() {
     );
     assert_eq!(parse_usize_env(Some("1000"), 8, 1, 100), 100, "borné au max");
     assert_eq!(parse_usize_env(Some("3"), 8, 1, 100), 3, "valeur dans les bornes");
+}
+
+/// Auto-scaling (vague 2.1) : la concurrence suit la backlog pending —
+/// repos = min, montée = ceil(pending/batch) bornée max. Cas exacts avec
+/// la config par défaut (batch 8, min 1, max 4) : un dépôt massif
+/// déclenche la concurrence max dès ~25+ jobs pending, le calme rend min.
+#[test]
+fn concurrency_for_backlog_scales() {
+    assert_eq!(concurrency_for_backlog(0, 8, 1, 4), 1, "file vide → repos");
+    assert_eq!(concurrency_for_backlog(5, 8, 1, 4), 1, "≤ batch → repos");
+    assert_eq!(concurrency_for_backlog(8, 8, 1, 4), 1, "= batch → repos");
+    assert_eq!(concurrency_for_backlog(9, 8, 1, 4), 2, "> batch → 2");
+    assert_eq!(concurrency_for_backlog(16, 8, 1, 4), 2, "2× batch → 2");
+    assert_eq!(concurrency_for_backlog(17, 8, 1, 4), 3, "> 2× batch → 3");
+    assert_eq!(concurrency_for_backlog(25, 8, 1, 4), 4, "> 3× batch → max");
+    assert_eq!(concurrency_for_backlog(400, 8, 1, 4), 4, "dépôt massif → max");
+    // Bornes hostiles : min ≤ résultat ≤ max, max ≥ min, jamais 0.
+    assert_eq!(concurrency_for_backlog(100, 8, 3, 3), 3, "min = max");
+    assert_eq!(concurrency_for_backlog(0, 8, 2, 4), 2, "repos = min (2)");
+}
+
+/// Flag `GED_WORKER_AUTOSCALE` : actif par défaut, désactivé par `"0"`
+/// (trimé) — miroir `GED_WORKER_ENABLED`.
+#[test]
+fn autoscale_flag_parsing() {
+    assert!(autoscale_enabled(None), "absent → actif (défaut)");
+    assert!(autoscale_enabled(Some("1")), "1 → actif");
+    assert!(autoscale_enabled(Some("")), "vide → actif (défaut)");
+    assert!(!autoscale_enabled(Some("0")), "0 → désactivé");
+    assert!(!autoscale_enabled(Some(" 0 ")), "0 trimé → désactivé");
 }
 
 // ---------------------------------------------------------------------------
