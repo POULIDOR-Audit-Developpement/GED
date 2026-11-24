@@ -797,12 +797,15 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
 /// review vague 2) : possède la connexion dédiée tant que le lock est tenu.
 /// Libération NORMALE : [`sweep_retention`] reprend la connexion
 /// ([`SweepLockGuard::take`]) et tente l'unlock explicite. Abandon anormal
-/// (panic unwind entre try-lock et take — le corps du sweep est isolé par
-/// [`isolated`] — ou early return futur) : [`Drop`] détache + ferme la
+/// (panic unwind entre try-lock et take — la panic traverse CE frame AVANT
+/// d'être capturée par [`isolated`], appliqué au niveau de la boucle
+/// appelante — ou early return futur) : [`Drop`] détache + ferme la
 /// connexion, le close libérant le lock SESSION-scopé (parité crash, même
 /// technique que le chemin « unlock non confirmé »). La fermeture est
-/// `tokio::spawn`ée (Drop est sync) — un runtime existe : le drop survient
-/// dans le contexte d'un poll de tâche tokio.
+/// `tokio::spawn`ée (Drop est sync) — le drop survient dans le contexte d'un
+/// poll de tâche tokio ; seule exception : l'arrêt du runtime (spawn
+/// paniquerait), où le process se termine de toute façon et le lock meurt
+/// avec lui — trade-off assumé.
 struct SweepLockGuard {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
 }
@@ -1065,14 +1068,16 @@ mod tests {
         .fetch_one(&mut *probe)
         .await
         .unwrap_or(false);
+        // La sonde est rendue AVANT le close (Pool::close attend les
+        // checkouts — close().await avec une connexion encore détenue
+        // dead-lockerait sur lui-même). Le `assert!(released)` vient
+        // APRÈS le nettoyage : un échec n'a pas à fuir la sonde ni
+        // bloquer le close du pool.
+        drop(probe);
+        pool.close().await;
         assert!(
             released,
             "drop du guard sans libération normale → connexion fermée, lock libéré"
         );
-        // La sonde est rendue AVANT le close (Pool::close attend les
-        // checkouts — close().await avec une connexion encore détenue
-        // dead-lockerait sur lui-même).
-        drop(probe);
-        pool.close().await;
     }
 }
