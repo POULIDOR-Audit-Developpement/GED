@@ -244,8 +244,9 @@ async fn worker_loop(state: Arc<AppState>) {
     // 1..=8 (RAM du container : tesseract est le poste dominant) et
     // normalisés (max ≥ min).
     let autoscale = autoscale_enabled(std::env::var("GED_WORKER_AUTOSCALE").ok().as_deref());
-    let mut conc_min =
+    let conc_min =
         parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY_MIN").ok().as_deref(), 1, 1, 8);
+    // max ≥ min : l'enveloppe normalisée (le parse borne déjà les deux).
     let conc_max = parse_usize_env(
         std::env::var("GED_WORKER_CONCURRENCY_MAX")
             .ok()
@@ -255,9 +256,6 @@ async fn worker_loop(state: Arc<AppState>) {
         8,
     )
     .max(conc_min);
-    if conc_min > conc_max {
-        conc_min = conc_max;
-    }
     // Lease (vague 2) : GED_WORKER_LEASE_SECONDS (défaut 900, borné
     // 60..=3600 — le traitement le plus long observé ≈ 25 min pour un PDF
     // de 50 pages : calibrer le bail ou accepter une seule reprise) et
@@ -461,6 +459,7 @@ pub fn concurrency_for_backlog(
     max: usize,
 ) -> usize {
     let min = min.max(1);
+    let batch_size = batch_size.max(1); // « pure et bornée » inconditionnel : jamais de div/0
     let max = max.max(min);
     if pending <= batch_size.saturating_mul(min) {
         return min;
@@ -471,12 +470,14 @@ pub fn concurrency_for_backlog(
 /// UN cycle de la boucle production : claim d'UN BATCH
 /// (`GED_WORKER_BATCH_SIZE`) sous lease instance-scopé
 /// (`GED_WORKER_INSTANCE_ID` / `GED_WORKER_LEASE_SECONDS`) + traitement
-/// CONCURRENT sous sémaphore tokio (`GED_WORKER_CONCURRENCY` —
-/// tesseract/pdftoppm sont CPU-bound, container api limité à 512M). Un
-/// dépôt initial massif n'attend plus 1 job par poll : la file est avalée
-/// par tranches de `batch_size`. Retourne le nombre de jobs pris en charge
-/// (claimés) — 0 = file vide ou backoff. Une panic dans un job est déjà
-/// isolée par tokio (JoinHandle Err), la boucle ne crash jamais ; le job
+/// CONCURRENT sous sémaphore tokio (`concurrency` — tesseract/pdftoppm
+/// sont CPU-bound ; la boucle lui passe la valeur FIXE
+/// `GED_WORKER_CONCURRENCY` ou la valeur AUTOSCALÉE du cycle, selon
+/// `GED_WORKER_AUTOSCALE`). Un dépôt initial massif n'attend plus 1 job
+/// par poll : la file est avalée par tranches de `batch_size`. Retourne
+/// le nombre de jobs pris en charge (claimés) — 0 = file vide ou backoff.
+/// Une panic dans un job est déjà isolée par tokio (JoinHandle Err), la
+/// boucle ne crash jamais ; le job
 /// en vol serait repris par n'importe quelle instance à l'expiration de
 /// son bail (l'extraction est idempotente).
 pub async fn run_batch(
