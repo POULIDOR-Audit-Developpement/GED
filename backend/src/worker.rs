@@ -297,6 +297,12 @@ pub async fn run_once(state: &Arc<AppState>) -> bool {
 /// `pub` : harness test_worker (production : spawn seul). Retourne
 /// `(id, document_id, job_type, attempts)` — `attempts` est la valeur AU
 /// MOMENT du claim (incrémenté par le traitement des échecs, pas le claim).
+///
+/// ⚠️ HARNESS UNIQUEMENT — ne JAMAIS appeler aux côtés de [`claim_jobs`] en
+/// production : ce claim unitaire ne pose PAS `claimed_by`/`lease_until`,
+/// un job claimé ici reste `running` à bail NULL et serait re-claimé
+/// IMMÉDIATEMENT par le claimer batch de production (double traitement).
+/// Tests seulement ; la production passe par [`spawn`] → [`run_batch`].
 pub async fn claim_job(pool: &sqlx::PgPool) -> Option<(String, String, String, i32)> {
     sqlx::query_as::<_, (String, String, String, i32)>(
         "UPDATE jobs SET state='running', updated_at=NOW() WHERE id = \
@@ -346,8 +352,9 @@ pub async fn claim_jobs(
         sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
             "UPDATE jobs SET state='running', updated_at=NOW(), claimed_by=$1, \
               lease_until=NOW()+make_interval(secs=>$2) WHERE id IN ( \
-              SELECT id FROM jobs WHERE state='pending' \
-              AND (attempts = 0 OR updated_at < NOW() - make_interval(secs => attempts * 10)) \
+              SELECT id FROM jobs \
+              WHERE (state='pending' \
+              AND (attempts = 0 OR updated_at < NOW() - make_interval(secs => attempts * 10))) \
               OR (state='running' AND (lease_until IS NULL OR lease_until < NOW())) \
               ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING id, document_id, job_type, attempts, created_at",
@@ -712,11 +719,14 @@ async fn fail_job(
 /// non obtenu → info + skip (re-tenté au prochain cycle 24 h), lock
 /// obtenu → sweep complet puis `pg_advisory_unlock` déféré (aucun `?`
 /// entre lock et unlock : l'unlock est explicite sur le SEUL chemin de
-/// retour). Le lock est SESSION-scoped : try-lock ET unlock passent par
-/// UNE connexion dédiée du pool (deux requêtes de pool peuvent tomber sur
-/// deux sessions — l'unlock d'une session étrangère ne libère rien) ; une
-/// instance crashée libère le lock d'elle-même (connexion fermée). Unlock
-/// non confirmé → la connexion est FERMÉE, jamais rendue au pool avec un
+/// retour NORMAL ; les sorties ANORMALES — panic unwind, early return —
+/// passent par le drop-guard [`SweepLockGuard`], qui ferme la connexion
+/// et libère ainsi le lock). Le lock est SESSION-scoped : try-lock ET
+/// unlock passent par UNE connexion dédiée du pool (deux requêtes de pool
+/// peuvent tomber sur deux sessions — l'unlock d'une session étrangère ne
+/// libère rien) ; une instance crashée libère le lock d'elle-même
+/// (connexion fermée). Unlock non confirmé OU abandon anormal → la
+/// connexion est FERMÉE (détachée du pool), jamais rendue au pool avec un
 /// lock résiduel (les sweeps suivants skippéraient à l'infini).
 pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
     // Une SEULE connexion dédiée pour la session du lock (voir doc).
@@ -747,9 +757,22 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
         }
     }
 
+    // Lock tenu : la connexion passe sous le drop-guard — toute sortie
+    // anormale (panic unwind d'[`isolated`], early return futur) détache +
+    // ferme la connexion via [`SweepLockGuard::drop`], jamais de retour au
+    // pool avec un lock résiduel (les sweeps suivants, sur TOUTES les
+    // instances, skippéraient silencieusement jusqu'au redémarrage).
+    let mut guard = SweepLockGuard {
+        conn: Some(lock_conn),
+    };
+
     // Sweep complet ; l'unlock est explicite ci-dessous (aucun `?` entre
     // lock et unlock — déferral, brief vague 2).
     let purged = sweep_retention_locked(state, today).await;
+
+    // Libération normale : la connexion est REPRISE au guard (le drop
+    // ultérieur devient un no-op), l'unlock est tenté explicitement.
+    let mut lock_conn = guard.take().expect("connexion du lock sous le guard");
     let unlocked = sqlx::query_scalar::<_, bool>(
         "SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))",
     )
@@ -768,6 +791,46 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
         }
     }
     purged
+}
+
+/// Drop-guard de la connexion du lock advisory du sweep ([`sweep_retention`],
+/// review vague 2) : possède la connexion dédiée tant que le lock est tenu.
+/// Libération NORMALE : [`sweep_retention`] reprend la connexion
+/// ([`SweepLockGuard::take`]) et tente l'unlock explicite. Abandon anormal
+/// (panic unwind entre try-lock et take — le corps du sweep est isolé par
+/// [`isolated`] — ou early return futur) : [`Drop`] détache + ferme la
+/// connexion, le close libérant le lock SESSION-scopé (parité crash, même
+/// technique que le chemin « unlock non confirmé »). La fermeture est
+/// `tokio::spawn`ée (Drop est sync) — un runtime existe : le drop survient
+/// dans le contexte d'un poll de tâche tokio.
+struct SweepLockGuard {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl SweepLockGuard {
+    /// Reprise de la connexion pour la libération normale (unlock explicite)
+    /// — le [`Drop`] ne fait alors plus rien.
+    fn take(&mut self) -> Option<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.conn.take()
+    }
+}
+
+impl Drop for SweepLockGuard {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return; // libération normale déjà effectuée
+        };
+        warn!(
+            "⚠️ Sweep rétention : abandon anormal avec le lock advisory tenu \
+             (panic unwind ?) — connexion fermée pour libérer le lock"
+        );
+        let conn = conn.detach();
+        tokio::spawn(async move {
+            if let Err(err) = conn.close().await {
+                error!("❌ Sweep rétention : fermeture connexion lock (drop-guard) : {err}");
+            }
+        });
+    }
 }
 
 /// Corps du sweep (post-advisory-lock) — lecture des échus, purge_log
@@ -943,5 +1006,73 @@ mod tests {
             Some("wkr-file\n".into()),
         );
         assert_eq!(id, "wkr-explicit", "GED_WORKER_INSTANCE_ID prioritaire");
+    }
+
+    /// Pin du drop-guard du lock advisory ([`SweepLockGuard`]) : un abandon
+    /// SANS libération normale (panic unwind simulé par un drop direct du
+    /// guard) détache + ferme la connexion — le lock SESSION-scopé est
+    /// libéré par la fermeture (parité crash), prouvé par un try-lock
+    /// RÉUSSI depuis une connexion sonde distincte. Sans DATABASE_URL :
+    /// skip gracieux (même convention que les tests d'intégration). Clé de
+    /// lock dédiée : aucune collision avec le sweep réel.
+    #[tokio::test]
+    async fn sweep_lock_guard_drop_without_release_releases_lock() {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let Ok(pool) = sqlx::PgPool::connect(&url).await else {
+            return;
+        };
+
+        // Lock pris sur une connexion dédiée, connexion passée sous le
+        // guard, abandon anormal (le drop du guard = ce que fait le panic
+        // unwind entre try-lock et libération normale).
+        {
+            let mut conn = pool.acquire().await.expect("connexion dédiée");
+            let locked = sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_lock(hashtext('ged-am:sweep-guard-test'))",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .expect("try-lock connexion dédiée");
+            assert!(locked, "pré-requis : lock libre");
+            let guard = SweepLockGuard { conn: Some(conn) };
+            drop(guard); // panic unwind simulé
+        }
+
+        // La fermeture est spawnée par le Drop : polling borné (~2 s) sur
+        // une connexion sonde jusqu'à libération du lock.
+        let mut probe = pool.acquire().await.expect("connexion sonde");
+        let mut released = false;
+        for _ in 0..100 {
+            let free = sqlx::query_scalar::<_, bool>(
+                "SELECT pg_try_advisory_lock(hashtext('ged-am:sweep-guard-test'))",
+            )
+            .fetch_one(&mut *probe)
+            .await
+            .expect("try-lock sonde");
+            if free {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Nettoyage (la sonde détient le lock si released — unlock ; sinon
+        // le unlock rend false, sans effet).
+        let _: bool = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_advisory_unlock(hashtext('ged-am:sweep-guard-test'))",
+        )
+        .fetch_one(&mut *probe)
+        .await
+        .unwrap_or(false);
+        assert!(
+            released,
+            "drop du guard sans libération normale → connexion fermée, lock libéré"
+        );
+        // La sonde est rendue AVANT le close (Pool::close attend les
+        // checkouts — close().await avec une connexion encore détenue
+        // dead-lockerait sur lui-même).
+        drop(probe);
+        pool.close().await;
     }
 }
