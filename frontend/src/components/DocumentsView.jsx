@@ -139,9 +139,15 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // Navigation keyset (mode liste) : « Suivant » empile le next_cursor reçu
   // (il devient le curseur courant au prochain rendu), « Précédent » dépile
   // — la page précédente est déjà en cache TanStack sous son propre curseur.
+  // Garde anti-doublon : jamais empiler un cursor identique au sommet
+  // (double clic « Suivant » avant refetch) — la fenêtre suivante serait
+  // identique et « Précédent » semblerait sans effet. Mise à jour immuable.
   const pushCursor = () => {
     const nextCursor = documentsQuery.data?.next_cursor
-    if (nextCursor) setCursorStack((stack) => [...stack, nextCursor])
+    if (!nextCursor) return
+    setCursorStack((stack) =>
+      stack[stack.length - 1] !== nextCursor ? [...stack, nextCursor] : stack,
+    )
   }
   const popCursor = () => setCursorStack((stack) => stack.slice(0, -1))
 

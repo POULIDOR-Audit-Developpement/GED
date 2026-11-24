@@ -15,6 +15,13 @@
 //! Réutilisable par tous les tests suivants (documents, deadlines,
 //! ft_shares — Tasks 7-9) : tout est `pub`.
 
+// Harness partagé compilé dans CHAQUE binaire de test : un binaire donné
+// n'emploie qu'une fraction des helpers (ex. test_worker n'écrit pas de
+// multipart) → ~14 warnings dead_code par compilation d'un binaire isolé.
+// `#![allow(dead_code)]` silencie le module entier (attribut interne,
+// premier item après les `//!`).
+#![allow(dead_code)]
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -153,6 +153,10 @@ async fn walk_pages(ctx: &Ctx, first_query: &str) -> (Vec<usize>, Vec<String>) {
         };
         let (status, body) = list(ctx, &query).await;
         assert_eq!(status, 200, "{body}");
+        // Shape 3 clés (has_more/items/next_cursor) sur CHAQUE page
+        // parcourue, AVANT union des items — un retour hors contrat (ex.
+        // `total` réapparu, clé renommée) casse ici, page par page.
+        assert_keyset_shape(&body);
         sizes.push(ids(&body).len());
         seen.extend(ids(&body));
         if !body["has_more"].as_bool().unwrap_or(false) {
