@@ -17,9 +17,10 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, fresh_pool, mount_meili, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config,
+    app_router_with_ged, apply_app_migrations, fresh_pool, mount_meili, request, serve,
+    setup_test_db, state_with_jwks, teardown_db, test_config,
 };
+use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
 use rsa::RsaPrivateKey;
 use std::sync::Arc;
@@ -72,8 +73,11 @@ async fn build_ctx(
     let key = common::generate_key();
     let mut cfg = test_config(server);
     cfg.insert("MEILI_URL".to_string(), server.uri());
+    // Settings AVANT le move de cfg (Task 7b) : la sonde Meili de
+    // /api/health/deps lit ged (MEILI_URL du mock), pas state.cfg.
+    let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(server, pool, &key, cfg).await;
-    let router = app_router(state.clone());
+    let router = app_router_with_ged(state.clone(), ged);
     Ctx {
         state,
         router,

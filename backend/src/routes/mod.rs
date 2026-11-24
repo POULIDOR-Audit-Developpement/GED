@@ -19,6 +19,8 @@ use axum::Router;
 use hub_client::state::AppState;
 use serde_json::json;
 
+use crate::settings::GedSettings;
+
 pub mod deadlines;
 pub mod domain;
 pub mod document_types;
@@ -40,13 +42,18 @@ pub fn detail_response(status: StatusCode, detail: String) -> Response {
 /// domaines (Task 3 v2 : cloisonnement RH / médico-social). Passé en
 /// `extra` à [`hub_client::app::create_router`] par main.rs (routes socle
 /// d'abord, métier EN DERNIER — miroir de l'assemblage items du squelette).
-pub fn ged_router(state: Arc<AppState>) -> Router {
+pub fn ged_router(state: Arc<AppState>, ged: Arc<GedSettings>) -> Router {
     persons::persons_router(state.clone())
         .merge(document_types::document_types_router(state.clone()))
-        .merge(documents::documents_router(state.clone()))
+        .merge(documents::documents_router(state.clone(), &ged))
         .merge(deadlines::deadlines_router(state.clone()))
         .merge(ft_shares::ft_shares_router(state.clone()))
         .merge(documents::documents_admin_router(state.clone()))
         .merge(health::health_deps_router(state.clone()))
         .merge(domain::admin_domains_router(state))
+        // Settings GED (Task 7b) : injectés en Extension sur TOUT le
+        // sous-arbre métier — les handlers qui les lisent extraisent
+        // `Extension<Arc<GedSettings>>` (upload/update/delete/search/
+        // admin_reindex/health_deps) ; les autres n'y touchent pas.
+        .layer(axum::Extension(ged))
 }

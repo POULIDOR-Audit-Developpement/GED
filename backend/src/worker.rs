@@ -60,6 +60,7 @@ use sqlx::Connection;
 use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
 use crate::meili::MeiliClient;
 use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
+use crate::settings::GedSettings;
 use crate::storage;
 
 /// Tentatives maximum d'un job avant `state='error'` (spec v2 §6).
@@ -69,12 +70,14 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 /// Démarre la boucle du worker en tâche de fond — no-op si
 /// `GED_WORKER_ENABLED=0` (main.rs double le garde, ceinture + bretelles).
-pub fn spawn(state: Arc<AppState>) {
-    if !state.cfg.ged_worker_enabled {
+/// Settings explicites (`GedSettings`, Task 7b : AppState du socle non
+/// étendable, pas de global — isolation des tests Meili).
+pub fn spawn(state: Arc<AppState>, ged: Arc<GedSettings>) {
+    if !ged.ged_worker_enabled {
         info!("worker GED désactivé (GED_WORKER_ENABLED=0)");
         return;
     }
-    tokio::spawn(async move { worker_loop(state).await });
+    tokio::spawn(async move { worker_loop(state, ged).await });
 }
 
 /// Exécute un tick du worker en ISOLANT une éventuelle panic (plan :
@@ -192,7 +195,7 @@ fn instance_id_from(
 /// toutes les 24 h. Chaque tick (claim/process ET sweep) est isolé par
 /// [`isolated`] : aucun incident — erreur loggée OU panic — ne sort de
 /// la boucle (le worker ne crash jamais).
-async fn worker_loop(state: Arc<AppState>) {
+async fn worker_loop(state: Arc<AppState>, ged: Arc<GedSettings>) {
     info!("worker GED démarré");
 
     // Backfill extraction (review finale I3) : les documents hérités v1→v2
@@ -203,12 +206,12 @@ async fn worker_loop(state: Arc<AppState>) {
 
     // Premier passage immédiat (ruling 2), puis toutes les 24 h.
     let mut last_sweep = Instant::now();
-    run_sweep(&state).await;
+    run_sweep(&state, &ged).await;
 
     // Meilisearch (Task 7) : settings appliqués au boot si joignable —
     // best-effort : panne → recherche en repli SQL dégradé (Review Focus 2,
     // jamais bloquant ; un rebuild admin réconciliera au besoin).
-    let client = MeiliClient::from_cfg(&state.cfg);
+    let client = MeiliClient::from_settings(&ged);
     if client.healthy().await {
         match client.ensure_settings().await {
             Ok(()) => info!("🔎 Meilisearch prêt (index + settings appliqués)"),
@@ -244,7 +247,7 @@ async fn worker_loop(state: Arc<AppState>) {
     info!(
         "worker GED : batch={batch_size}, concurrence={concurrency}, poll={} ms, \
          instance={instance}, lease={lease_secs} s",
-        state.cfg.ged_worker_poll_ms
+        ged.ged_worker_poll_ms
     );
 
     loop {
@@ -253,17 +256,18 @@ async fn worker_loop(state: Arc<AppState>) {
         // de leur bail par n'importe quelle instance.
         let _ = isolated(AssertUnwindSafe(run_batch(
             &state,
+            &ged,
             &instance,
             lease_secs,
             batch_size,
             concurrency,
         )))
         .await;
-        tokio::time::sleep(Duration::from_millis(state.cfg.ged_worker_poll_ms)).await;
+        tokio::time::sleep(Duration::from_millis(ged.ged_worker_poll_ms)).await;
         if last_sweep.elapsed() >= SWEEP_INTERVAL {
             // Tick sweep RGPD — même isolation (une panic ici ne doit pas
             // tuer l'ingestion ; reprise au prochain passage 24 h).
-            let _ = isolated(AssertUnwindSafe(run_sweep(&state))).await;
+            let _ = isolated(AssertUnwindSafe(run_sweep(&state, &ged))).await;
             last_sweep = Instant::now();
         }
     }
@@ -271,8 +275,8 @@ async fn worker_loop(state: Arc<AppState>) {
 
 /// Sweep horodaté « maintenant » (wrapper de boucle — les tests appellent
 /// [`sweep_retention`] directement avec une date contrôlée).
-async fn run_sweep(state: &Arc<AppState>) {
-    let purged = sweep_retention(state, Utc::now().date_naive()).await;
+async fn run_sweep(state: &Arc<AppState>, ged: &Arc<GedSettings>) {
+    let purged = sweep_retention(state, ged, Utc::now().date_naive()).await;
     if purged > 0 {
         info!("🧹 Sweep rétention : {purged} document(s) purgé(s)");
     }
@@ -282,11 +286,11 @@ async fn run_sweep(state: &Arc<AppState>) {
 /// skip, retry ou erreur). `pub` : run « manuel de la boucle » des tests
 /// (test_worker, test_search) — la boucle production passe par
 /// [`run_batch`] (batch-claimer). Retourne true si un job a été traité.
-pub async fn run_once(state: &Arc<AppState>) -> bool {
+pub async fn run_once(state: &Arc<AppState>, ged: &Arc<GedSettings>) -> bool {
     let Some((id, document_id, job_type, attempts)) = claim_job(&state.pool).await else {
         return false;
     };
-    process_job(state, &id, &document_id, &job_type, attempts).await;
+    process_job(state, ged, &id, &document_id, &job_type, attempts).await;
     true
 }
 
@@ -388,6 +392,7 @@ pub fn parse_usize_env(raw: Option<&str>, default: usize, min: usize, max: usize
 /// son bail (l'extraction est idempotente).
 pub async fn run_batch(
     state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
     instance_id: &str,
     lease_secs: u64,
     batch_size: usize,
@@ -407,9 +412,10 @@ pub async fn run_batch(
             break;
         };
         let state = state.clone();
+        let ged = ged.clone();
         handles.push(tokio::spawn(async move {
             let _permit = permit;
-            process_job(&state, &id, &document_id, &job_type, attempts).await;
+            process_job(&state, &ged, &id, &document_id, &job_type, attempts).await;
         }));
     }
     for handle in handles {
@@ -422,14 +428,15 @@ pub async fn run_batch(
 /// base, branche défensive pour tout type futur).
 async fn process_job(
     state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
     job_id: &str,
     document_id: &str,
     job_type: &str,
     attempts: i32,
 ) {
     match job_type {
-        "extract" => process_extract(state, job_id, document_id, attempts).await,
-        "sync" => process_sync(state, job_id, document_id, attempts).await,
+        "extract" => process_extract(state, ged, job_id, document_id, attempts).await,
+        "sync" => process_sync(state, ged, job_id, document_id, attempts).await,
         other => {
             warn!("⚠️ Job {job_id} : type inconnu « {other} » — abandonné");
             let _ = complete_job(&state.pool, job_id).await;
@@ -442,7 +449,13 @@ async fn process_job(
 /// `text_content` + `search_status`. Erreur → [`fail_job`] (retry puis
 /// échec définitif). `Ok` mais document disparu entre-temps (purge
 /// concurrente) → job terminé sans état de recherche.
-async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str, attempts: i32) {
+async fn process_extract(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    job_id: &str,
+    document_id: &str,
+    attempts: i32,
+) {
     let row = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT stored_path, mime_type FROM documents WHERE id = $1",
     )
@@ -472,7 +485,7 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
 
     let full = StdPath::new(&state.cfg.uploads_dir).join(&stored_path);
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
-    match extract_text(&full, mime, &state.cfg).await {
+    match extract_text(&full, mime, ged).await {
         Ok(ExtractOutcome::Text(text)) => {
             let indexed = sqlx::query(
                 "UPDATE documents SET text_content = $2, search_status='indexed' WHERE id = $1",
@@ -553,7 +566,7 @@ async fn process_extract(state: &Arc<AppState>, job_id: &str, document_id: &str,
 /// en panne (rebuild admin pour rattraper). Document supprimé/purgé
 /// entre-temps → job terminé (le DELETE handler et la purge ont déjà
 /// retiré l'index).
-async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, attempts: i32) {
+async fn process_sync(state: &Arc<AppState>, ged: &Arc<GedSettings>, job_id: &str, document_id: &str, attempts: i32) {
     let row = sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
     ))
@@ -604,10 +617,10 @@ async fn process_sync(state: &Arc<AppState>, job_id: &str, document_id: &str, at
             }
         };
     let truncated =
-        text.map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
+        text.map(|text| truncate_text(&text, ged.ged_text_max_bytes).to_string());
     let doc = meili_doc_json(&row, truncated.as_deref());
 
-    let client = MeiliClient::from_cfg(&state.cfg);
+    let client = MeiliClient::from_settings(ged);
     match client.push(std::slice::from_ref(&doc)).await {
         Ok(()) => {
             let _ = complete_job(&state.pool, job_id).await;
@@ -718,7 +731,11 @@ async fn fail_job(
 /// instance crashée libère le lock d'elle-même (connexion fermée). Unlock
 /// non confirmé → la connexion est FERMÉE, jamais rendue au pool avec un
 /// lock résiduel (les sweeps suivants skippéraient à l'infini).
-pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
+pub async fn sweep_retention(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    today: NaiveDate,
+) -> usize {
     // Une SEULE connexion dédiée pour la session du lock (voir doc).
     let mut lock_conn = match state.pool.acquire().await {
         Ok(conn) => conn,
@@ -749,7 +766,7 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
 
     // Sweep complet ; l'unlock est explicite ci-dessous (aucun `?` entre
     // lock et unlock — déferral, brief vague 2).
-    let purged = sweep_retention_locked(state, today).await;
+    let purged = sweep_retention_locked(state, ged, today).await;
     let unlocked = sqlx::query_scalar::<_, bool>(
         "SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))",
     )
@@ -773,7 +790,11 @@ pub async fn sweep_retention(state: &Arc<AppState>, today: NaiveDate) -> usize {
 /// Corps du sweep (post-advisory-lock) — lecture des échus, purge_log
 /// AVANT, fichier, ligne+CASCADE, retrait Meili best-effort, jobs 'done'
 /// > 7 jours. Isolé pour déférer l'unlock (voir [`sweep_retention`]).
-async fn sweep_retention_locked(state: &Arc<AppState>, today: NaiveDate) -> usize {
+async fn sweep_retention_locked(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    today: NaiveDate,
+) -> usize {
     let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<NaiveDate>)>(
         "SELECT id, stored_path, titre, filename, sha256, retention_until \
          FROM documents WHERE retention_until < $1",
@@ -792,7 +813,7 @@ async fn sweep_retention_locked(state: &Arc<AppState>, today: NaiveDate) -> usiz
     let mut purged = 0usize;
     // Client construit UNE fois par passage (Task 7 : retrait de l'index
     // best-effort, l'échec est loggé, JAMAIS bloquant — ruling 2).
-    let meili = MeiliClient::from_cfg(&state.cfg);
+    let meili = MeiliClient::from_settings(ged);
     for (id, stored_path, titre, filename, sha256, retention_until) in rows {
         // 1. purge_log AVANT (colonne document_id encore valide). Task 7 :
         //    la colonne legacy des fiches internes n'est plus journalisée

@@ -41,6 +41,7 @@ use common::{
     state_with_jwks, teardown_db, test_config,
 };
 use ged_am::extraction::{extract_text, ExtractOutcome};
+use ged_am::settings::GedSettings;
 use ged_am::worker::{boot_worker, claim_job, claim_jobs, enqueue_pending_backfill, parse_usize_env, run_batch, run_once, sweep_retention};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
@@ -50,9 +51,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
-/// Contexte de test : state (pool + config UPLOADS_DIR en tempdir) + DB.
+/// Contexte de test : state (pool + config UPLOADS_DIR en tempdir) +
+/// settings (`ged` — MÊMES valeurs que cfg, dont MEILI_URL du mock) + DB.
 struct Ctx {
     state: Arc<AppState>,
+    ged: Arc<GedSettings>,
     server: MockServer,
     uploads: tempfile::TempDir,
     db_name: String,
@@ -74,9 +77,13 @@ async fn mount() -> Option<Ctx> {
     // Meili simulé : consommé par les jobs sync (pin « sync sans toucher
     // search_status »).
     cfg.insert("MEILI_URL".to_string(), server.uri());
+    // Settings AVANT le move de cfg (Task 7b) : run_once/run_batch/
+    // sweep_retention lisent ged (jobs sync/purge → Meili du mock).
+    let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     Some(Ctx {
         state,
+        ged,
         server,
         uploads,
         db_name: db.name,
@@ -243,10 +250,10 @@ async fn claim_is_exclusive_and_ordered() {
     //    chaque job échoue UNE fois (fichier inexistant) → attempts 0 → 1.
     reset_pending(&ctx, &job_a).await;
     reset_pending(&ctx, &job_b).await;
-    assert!(run_once(&ctx.state).await, "1re itération : un job traité");
-    assert!(run_once(&ctx.state).await, "2e itération : l'AUTRE job traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "1re itération : un job traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "2e itération : l'AUTRE job traité");
     assert!(
-        !run_once(&ctx.state).await,
+        !run_once(&ctx.state, &ctx.ged).await,
         "backoff attempts*10 s : les deux échecs viennent d'être re-queués"
     );
     let (state_a, attempts_a, _) = job_row(&ctx, &job_a).await;
@@ -335,7 +342,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
     }
 
     // Un cycle (batch 8 > 5) traite TOUTE la file.
-    let processed = run_batch(&ctx.state, "test-instance", 900, 8, 2).await;
+    let processed = run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 8, 2).await;
     assert_eq!(processed, 5, "un cycle avale les 5 pending");
     for job in &jobs {
         let (state, attempts, _) = job_row(&ctx, job).await;
@@ -345,7 +352,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
 
     // Backoff intact : re-queués à l'instant → aucun re-claim immédiat.
     assert_eq!(
-        run_batch(&ctx.state, "test-instance", 900, 8, 2).await,
+        run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 8, 2).await,
         0,
         "backoff attempts*10 s après le drain"
     );
@@ -356,7 +363,7 @@ async fn run_batch_drains_pending_in_one_cycle() {
     for job in &jobs {
         reset_pending(&ctx, job).await;
     }
-    let processed = run_batch(&ctx.state, "test-instance", 900, 2, 2).await;
+    let processed = run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 2, 2).await;
     assert_eq!(processed, 2, "batch_size borne le nombre de jobs du cycle");
     // attempts est CUMULATIF : après le drain initial chaque job est à 1 ;
     // le batch borné re-traite SEULEMENT les 2 plus anciens → 2, les 3
@@ -568,7 +575,7 @@ async fn extract_failure_after_3_attempts() {
     // attend attempts*10 s).
     for tour in 1..=3 {
         reset_pending(&ctx, &job).await;
-        assert!(run_once(&ctx.state).await, "tour {tour} : job claimé et traité");
+        assert!(run_once(&ctx.state, &ctx.ged).await, "tour {tour} : job claimé et traité");
         let (state, attempts, last_error) = job_row(&ctx, &job).await;
         if tour < 3 {
             assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
@@ -590,7 +597,7 @@ async fn extract_failure_after_3_attempts() {
 
     // Review Focus 1 : le worker ne crash jamais — la boucle continue
     // (aucun job eligible → run_once renvoie false sans paniquer).
-    assert!(!run_once(&ctx.state).await);
+    assert!(!run_once(&ctx.state, &ctx.ged).await);
 
     ctx.teardown().await;
 }
@@ -631,7 +638,7 @@ async fn sync_failure_keeps_search_status_intact() {
     // 3 tentatives simulées (replay manuel du backoff, miroir du brief).
     for tour in 1..=3 {
         reset_pending(&ctx, &job).await;
-        assert!(run_once(&ctx.state).await, "tour {tour} : job sync claimé");
+        assert!(run_once(&ctx.state, &ctx.ged).await, "tour {tour} : job sync claimé");
         let (state, attempts, last_error) = job_row(&ctx, &job).await;
         if tour < 3 {
             assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
@@ -662,7 +669,7 @@ async fn sync_failure_keeps_search_status_intact() {
     );
 
     // Le worker ne crash pas (boucle continue, aucun job eligible).
-    assert!(!run_once(&ctx.state).await);
+    assert!(!run_once(&ctx.state, &ctx.ged).await);
 
     ctx.teardown().await;
 }
@@ -700,7 +707,7 @@ async fn sweep_purges_expired() {
         .await;
 
     let today = chrono::Utc::now().date_naive();
-    let purged = sweep_retention(&ctx.state, today).await;
+    let purged = sweep_retention(&ctx.state, &ctx.ged, today).await;
     assert_eq!(purged, 1, "exactement un document purgé");
 
     assert!(!full.exists(), "fichier supprimé du volume");
@@ -780,7 +787,7 @@ async fn sweep_keeps_not_expired() {
         .expect("retention tomorrow");
 
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, today).await, 0, "rien à purger");
+    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 0, "rien à purger");
 
     assert_eq!(
         scalar_count(&ctx, "SELECT count(*) FROM documents").await,
@@ -836,7 +843,7 @@ async fn sweep_purges_done_jobs_older_than_7_days() {
 
     // Aucun document échu : la purge ne porte QUE sur la file jobs.
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, today).await, 0, "aucun doc purgé");
+    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 0, "aucun doc purgé");
 
     let remaining: Vec<(String, String)> =
         sqlx::query_as("SELECT id, state FROM jobs ORDER BY created_at")
@@ -911,7 +918,7 @@ async fn sweep_skipped_when_lock_held() {
         .expect("pg_advisory_lock pris");
 
     let today = chrono::Utc::now().date_naive();
-    let purged = sweep_retention(&ctx.state, today).await;
+    let purged = sweep_retention(&ctx.state, &ctx.ged, today).await;
     assert_eq!(purged, 0, "lock tenu par une autre instance : sweep SKIPPÉ");
     assert_eq!(
         scalar_count(&ctx, "SELECT count(*) FROM purge_log").await,
@@ -936,7 +943,7 @@ async fn sweep_skipped_when_lock_held() {
     drop(lock_conn);
     other.close().await;
 
-    let purged = sweep_retention(&ctx.state, today).await;
+    let purged = sweep_retention(&ctx.state, &ctx.ged, today).await;
     assert_eq!(purged, 1, "lock libéré : purge normale");
     assert!(!full.exists(), "fichier supprimé après libération");
     assert_eq!(
@@ -957,7 +964,7 @@ async fn sweep_runs_when_free() {
     let full = mount_expired_document(&ctx, "free/doc.pdf").await;
 
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, today).await, 1, "purge normale");
+    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 1, "purge normale");
 
     assert!(!full.exists(), "fichier supprimé");
     assert_eq!(
@@ -991,7 +998,7 @@ async fn extraction_reads_pdf_text() {
         minimal_pdf("Contrat de maintenance Dupont ref GEDTEST2026"),
     )
     .expect("écriture PDF");
-    let outcome = extract_text(Path::new(&path), "application/pdf", &ctx.state.cfg)
+    let outcome = extract_text(Path::new(&path), "application/pdf", &ctx.ged)
         .await
         .expect("extraction PDF sans erreur");
     match outcome {
@@ -1011,11 +1018,11 @@ async fn extraction_reads_pdf_text() {
 #[tokio::test]
 async fn extraction_skips_unsupported_mime() {
     // Aucune DB requise : la logique mime est pure (défauts de config).
-    let cfg = hub_client::config::Config::from_map(&common::map(&[]));
+    let ged = GedSettings::defaults();
     let dir = tempfile::tempdir().expect("tmpdir");
     let path = dir.path().join("rapport.docx");
     std::fs::write(&path, b"quelques octets").expect("écriture fichier");
-    let outcome = extract_text(Path::new(&path), "application/msword", &cfg)
+    let outcome = extract_text(Path::new(&path), "application/msword", &ged)
         .await
         .expect("extraction sans erreur");
     assert!(
@@ -1119,7 +1126,7 @@ async fn bench_ingestion_throughput() {
     // phase 1) puis les sync/extract restants, jusqu'à file vide.
     let started = std::time::Instant::now();
     let mut sequential_jobs = 0usize;
-    while run_once(&ctx.state).await {
+    while run_once(&ctx.state, &ctx.ged).await {
         sequential_jobs += 1;
         if sequential_jobs >= N {
             break; // mesure bornée aux N premiers jobs (miroir ancien worker)
@@ -1131,7 +1138,7 @@ async fn bench_ingestion_throughput() {
     let started = std::time::Instant::now();
     let mut batched_jobs = 0usize;
     loop {
-        let processed = run_batch(&ctx.state, "test-instance", 900, 8, 2).await;
+        let processed = run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 8, 2).await;
         if processed == 0 {
             break;
         }

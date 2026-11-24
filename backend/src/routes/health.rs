@@ -38,6 +38,8 @@ use tracing::error;
 
 use hub_client::state::AppState;
 
+use crate::settings::GedSettings;
+
 /// Timeout d'UNE sonde — une dépendance suspendue ne doit pas retenir la
 /// réponse au-delà (le superviseur a ses propres seuils, l'app reste
 /// serviable).
@@ -57,7 +59,10 @@ fn probe(status: &str, started: Instant) -> Value {
     })
 }
 
-async fn health_deps(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn health_deps(
+    State(state): State<Arc<AppState>>,
+    axum::Extension(ged): axum::Extension<Arc<GedSettings>>,
+) -> Json<Value> {
     // Sonde PostgreSQL — SELECT 1 sous timeout court (pool fermé/injoignable
     // → down, jamais panic).
     let started = Instant::now();
@@ -81,7 +86,7 @@ async fn health_deps(State(state): State<Arc<AppState>>) -> Json<Value> {
     // Sonde Meilisearch — GET /health best-effort (bool pur, timeout
     // MEILI_TIMEOUT_MS côté client).
     let started = Instant::now();
-    let meili_ok = crate::meili::MeiliClient::from_cfg(&state.cfg).healthy().await;
+    let meili_ok = crate::meili::MeiliClient::from_settings(&ged).healthy().await;
     let meilisearch = probe(if meili_ok { "up" } else { "down" }, started);
 
     let degraded =

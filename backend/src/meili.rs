@@ -6,14 +6,16 @@
 //! settings, push, delete, search), PG restant la source de vérité du
 //! texte (`text_content`) : Meili n'est qu'un index de recherche.
 //!
-//! Construction : [`MeiliClient::from_cfg`] est appelée PAR POINT D'USAGE
-//! (routes, worker, sweep) — construction sans I/O (builder reqwest),
-//! config déterministe. C'est le choix « le plus simple qui marche » avec
-//! le pattern d'état existant `ged_router(Arc<AppState>)` (ruling 3) : le
-//! socle `AppState` (crate hub-client) n'a pas de slot pour un singleton
-//! métier, et un OnceLock GLOBAL casserait l'isolation des tests
-//! d'intégration (chaque test branche son propre serveur simulé, port
-//! différent). Le timeout `meili_timeout_ms` est porté par le client :
+//! Construction : [`MeiliClient::from_settings`] est appelée PAR POINT
+//! D'USAGE (routes, worker, sweep) — construction sans I/O (builder
+//! reqwest), config déterministe. C'est le choix « le plus simple qui
+//! marche » avec le pattern d'état existant `ged_router(Arc<AppState>)`
+//! (ruling 3) : le socle `AppState` (crate hub-client) n'a pas de slot
+//! pour un singleton métier, et un OnceLock GLOBAL casserait l'isolation
+//! des tests d'intégration (chaque test branche son propre serveur
+//! simulé, port différent). Les settings (`GedSettings`, Task 7b) suivent
+//! le même cheminement que le client : paramètre explicite / Extension.
+//! Le timeout `meili_timeout_ms` est porté par le client :
 //! toute panne/timeout → `Err` → repli SQL dégradé côté appelant (Review
 //! Focus 2 : jamais de 500).
 //!
@@ -25,7 +27,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tracing::error;
 
-use hub_client::config::Config;
+use crate::settings::GedSettings;
 
 /// Attributs filtrables de l'index (facettes du front + filtres serveur,
 /// dont `domain` = cloisonnement des habilitations) — SOURCE UNIQUE
@@ -56,18 +58,18 @@ pub struct MeiliClient {
 }
 
 impl MeiliClient {
-    /// Construit le client depuis la config GED v2 (`MEILI_URL`,
+    /// Construit le client depuis les settings GED (`MEILI_URL`,
     /// `MEILI_MASTER_KEY`, `MEILI_INDEX`, `MEILI_TIMEOUT_MS`).
-    pub fn from_cfg(cfg: &Config) -> Self {
+    pub fn from_settings(settings: &GedSettings) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(cfg.meili_timeout_ms))
+            .timeout(Duration::from_millis(settings.meili_timeout_ms))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         MeiliClient {
             http,
-            url: cfg.meili_url.trim_end_matches('/').to_string(),
-            master_key: cfg.meili_master_key.clone(),
-            index: cfg.meili_index.clone(),
+            url: settings.meili_url.trim_end_matches('/').to_string(),
+            master_key: settings.meili_master_key.clone(),
+            index: settings.meili_index.clone(),
         }
     }
 

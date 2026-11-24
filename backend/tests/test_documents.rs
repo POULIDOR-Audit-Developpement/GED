@@ -28,10 +28,12 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, mount_hub_m2m,
+    app_router_with_ged, apply_app_migrations, file_part, fresh_pool, grant_domains,
+    mount_hub_m2m,
     multipart_request, request, serve, serve_raw, setup_test_db, state_with_jwks_isolated,
     teardown_db, test_config, text_part, MpPart,
 };
+use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -135,6 +137,10 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
     }
     let registry_storage = tempfile::tempdir().expect("tempdir registry").keep();
     mount_hub_m2m(&hub, None, Some(&pm.uri())).await;
+    // Settings AVANT le move de cfg (Task 7b) : les overrides GED_*
+    // (ex. GED_MAX_FILE_SIZE_BYTES du test oversize) doivent atteindre les
+    // handlers via Extension, pas rester dans state.cfg (champ supprimé).
+    let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks_isolated(&hub, pool, &key, cfg, registry_storage).await;
     // Cloisonnement v2 (Task 3) : les fixtures v1 attendent une visibilité
     // complète (habilitations en BASE) — grants rh + medicosocial pour les
@@ -144,7 +150,7 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
     Some(Ctx {
-        router: app_router(state.clone()),
+        router: app_router_with_ged(state.clone(), ged),
         state,
         key,
         manager,

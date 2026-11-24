@@ -78,6 +78,7 @@ use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
 use crate::person_cache;
 use crate::proxy_metier::resolve_by_id;
+use crate::settings::GedSettings;
 use crate::storage;
 
 // ---------------------------------------------------------------------------
@@ -132,8 +133,11 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 // Routeur — GET/download gated USER, écritures gated MANAGER (sous-router)
 // ---------------------------------------------------------------------------
 
-/// Routeur documents — fusionné dans [`super::ged_router`].
-pub fn documents_router(state: Arc<AppState>) -> Router {
+/// Routeur documents — fusionné dans [`super::ged_router`]. Settings
+/// explicites (Task 7b) : la limite de corps multipart est calculée AU
+/// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
+/// upload` + marge).
+pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
     // Lecture (user) : liste, RECHERCHE à facettes (Task 7, route statique
     // — matchit la priorise sur `/{id}`), détail, download.
     let read = Router::new()
@@ -157,8 +161,8 @@ pub fn documents_router(state: Arc<AppState>) -> Router {
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
         // multipart (en-têtes, boundaries).
         .layer(DefaultBodyLimit::max(
-            (state.cfg.ged_max_file_size_bytes.saturating_mul(
-                state.cfg.ged_max_files_per_upload as u64,
+            (ged.ged_max_file_size_bytes.saturating_mul(
+                ged.ged_max_files_per_upload as u64,
             ) as usize)
                 .saturating_add(1_048_576),
         ));
@@ -587,11 +591,12 @@ impl ResolvedIdentity {
 
 async fn upload_documents(
     State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
     guard: RoleGuard,
     mut multipart: Multipart,
 ) -> Response {
-    let max_files = state.cfg.ged_max_files_per_upload;
-    let max_size = state.cfg.ged_max_file_size_bytes;
+    let max_files = ged.ged_max_files_per_upload;
+    let max_size = ged.ged_max_file_size_bytes;
 
     // Base uploads en place AVANT de poser les temporaires (idempotent —
     // elle existe déjà au boot et dans les tests, ceinture + bretelles).
@@ -674,7 +679,7 @@ async fn upload_documents(
     //         … » si hostile (objet, profondeur ≤ 3, clés ≤ 64 car.,
     //         sérialisation ≤ GED_METADATA_MAX_BYTES).
     let metadata = match fields.get("metadata").filter(|m| !m.is_empty()) {
-        Some(raw) => match validate_metadata(raw, state.cfg.ged_metadata_max_bytes) {
+        Some(raw) => match validate_metadata(raw, ged.ged_metadata_max_bytes) {
             Ok(value) => Some(value),
             Err(message) => {
                 return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message);
@@ -1694,6 +1699,7 @@ where
 
 async fn update_document(
     State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
     Path(doc_id): Path<String>,
     guard: RoleGuard,
     Json(input): Json<DocumentUpdate>,
@@ -1789,7 +1795,7 @@ async fn update_document(
                     )
                 }
             };
-            match validate_metadata(&serialized, state.cfg.ged_metadata_max_bytes) {
+            match validate_metadata(&serialized, ged.ged_metadata_max_bytes) {
                 Ok(valid) => Some(Some(valid)),
                 Err(message) => return detail_response(StatusCode::UNPROCESSABLE_ENTITY, message),
             }
@@ -2004,6 +2010,7 @@ async fn patch_status(
 
 async fn delete_document(
     State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
     Path(doc_id): Path<String>,
     guard: RoleGuard,
 ) -> Response {
@@ -2044,7 +2051,7 @@ async fn delete_document(
             // cohérent avec la purge du sweep) — l'échec est loggé, JAMAIS
             // bloquant (le rebuild admin — WIPE de l'index puis re-push,
             // review finale I2 — réconcilie au pire les entrées orphelines).
-            let client = MeiliClient::from_cfg(&state.cfg);
+            let client = MeiliClient::from_settings(&ged);
             if let Err(err) = client.delete_doc(&doc_id).await {
                 warn!("⚠️ Retrait Meili ({doc_id}) impossible : {err}");
             }
@@ -2085,6 +2092,7 @@ fn meili_quote(value: &str) -> String {
 
 async fn search_documents(
     State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
     Query(query): Query<SearchQuery>,
     guard: RoleGuard,
 ) -> Response {
@@ -2177,7 +2185,7 @@ async fn search_documents(
         body["filter"] = json!(clauses.join(" AND "));
     }
 
-    let client = MeiliClient::from_cfg(&state.cfg);
+    let client = MeiliClient::from_settings(&ged);
     match client.search(body).await {
         Ok(result) => {
             // Mapping canonique du contrat : items = hits, total =
@@ -2522,8 +2530,12 @@ const REINDEX_BATCH: i64 = 500;
 /// push seul ne ferait qu'UPSERT les actifs), puis SELECT par lots de 500
 /// (row + text_content) → push. Les documents soft-deleted restent HORS
 /// index.
-async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
-    let client = MeiliClient::from_cfg(&state.cfg);
+async fn admin_reindex(
+    State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
+    _guard: RoleGuard,
+) -> Response {
+    let client = MeiliClient::from_settings(&ged);
     if let Err(err) = client.ensure_settings().await {
         error!("❌ Rebuild : settings Meili inapplicables : {err}");
         return detail_response(
@@ -2589,7 +2601,7 @@ async fn admin_reindex(State(state): State<Arc<AppState>>, _guard: RoleGuard) ->
                     .get(&row.id)
                     .cloned()
                     .flatten()
-                    .map(|text| truncate_text(&text, state.cfg.ged_text_max_bytes).to_string());
+                    .map(|text| truncate_text(&text, ged.ged_text_max_bytes).to_string());
                 meili_doc_json(row, truncated.as_deref())
             })
             .collect();

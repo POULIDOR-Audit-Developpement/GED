@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hub_client::config::Config;
+use crate::settings::GedSettings;
 
 /// Timeout d'UN subprocess d'extraction (30 s, spec v2 §6).
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -42,7 +42,11 @@ pub enum ExtractOutcome {
 /// Extrait le texte d'un document stocké — jamais d'erreur de panic : tout
 /// incident (binaire absent, fichier illisible, timeout, code non nul)
 /// remonte en `Err(String)` et le worker en fait un retry.
-pub async fn extract_text(path: &Path, mime: &str, cfg: &Config) -> Result<ExtractOutcome, String> {
+pub async fn extract_text(
+    path: &Path,
+    mime: &str,
+    settings: &GedSettings,
+) -> Result<ExtractOutcome, String> {
     let text = match mime {
         "application/pdf" => {
             // PDF natif : pdftotext écrit le texte sur stdout (`-`).
@@ -54,7 +58,7 @@ pub async fn extract_text(path: &Path, mime: &str, cfg: &Config) -> Result<Extra
             .await?;
             if direct.trim().chars().count() < SCAN_TEXT_THRESHOLD {
                 // Heuristique scan : (presque) pas de couche texte → OCR.
-                ocr_pdf(path, cfg).await?
+                ocr_pdf(path, settings).await?
             } else {
                 direct
             }
@@ -63,7 +67,7 @@ pub async fn extract_text(path: &Path, mime: &str, cfg: &Config) -> Result<Extra
             // Image : tesseract direct sur le fichier.
             run_capture({
                 let mut command = tokio::process::Command::new("tesseract");
-                command.arg(path).arg("-").arg("-l").arg(&cfg.ged_ocr_lang);
+                command.arg(path).arg("-").arg("-l").arg(&settings.ged_ocr_lang);
                 command
             })
             .await?
@@ -73,7 +77,7 @@ pub async fn extract_text(path: &Path, mime: &str, cfg: &Config) -> Result<Extra
     };
     Ok(ExtractOutcome::Text(truncate_text(
         &text,
-        cfg.ged_text_max_bytes,
+        settings.ged_text_max_bytes,
     )
     .to_string()))
 }
@@ -81,14 +85,14 @@ pub async fn extract_text(path: &Path, mime: &str, cfg: &Config) -> Result<Extra
 /// OCR d'un PDF « scan » : rasterisation `pdftoppm -r {dpi} -png` dans un
 /// tempdir PUIS tesseract page par page (tri NUMÉRIQUE du suffixe —
 /// `page-10` après `page-2`), sorties concaténées.
-async fn ocr_pdf(path: &Path, cfg: &Config) -> Result<String, String> {
+async fn ocr_pdf(path: &Path, settings: &GedSettings) -> Result<String, String> {
     let tmp = tempfile::tempdir().map_err(|err| format!("tempdir OCR impossible : {err}"))?;
     let prefix = tmp.path().join("page");
     run_capture({
         let mut command = tokio::process::Command::new("pdftoppm");
         command
             .arg("-r")
-            .arg(cfg.ged_ocr_dpi.to_string())
+            .arg(settings.ged_ocr_dpi.to_string())
             .arg("-png")
             .arg(path)
             .arg(&prefix);
@@ -121,7 +125,7 @@ async fn ocr_pdf(path: &Path, cfg: &Config) -> Result<String, String> {
     for (_, page) in pages {
         let text = run_capture({
             let mut command = tokio::process::Command::new("tesseract");
-            command.arg(&page).arg("-").arg("-l").arg(&cfg.ged_ocr_lang);
+            command.arg(&page).arg("-").arg("-l").arg(&settings.ged_ocr_lang);
             command
         })
         .await?;
