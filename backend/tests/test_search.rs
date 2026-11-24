@@ -33,12 +33,14 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, has_bin, minimal_pdf,
+    app_router_with_ged, apply_app_migrations, file_part, fresh_pool, grant_domains, has_bin,
+    minimal_pdf,
     mount_meili, multipart_request, received_count, received_json, request, serve, setup_test_db,
     state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::meili::FILTERABLE_ATTRIBUTES;
 use ged_am::routes::documents::{meili_doc_json, DocumentRow};
+use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
 use chrono::{NaiveDate, Utc};
 use hub_client::state::AppState;
@@ -54,11 +56,13 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEARCH_ROUTE: &str = "/indexes/documents/search";
 const DOCS_ROUTE: &str = "/indexes/documents/documents";
 
-/// Contexte de test : router + state (MEILI_URL → wiremock) + tokens +
+/// Contexte de test : router + state (MEILI_URL → wiremock) + settings
+/// (`ged` — MÊMES valeurs que cfg, dont MEILI_URL du mock) + tokens +
 /// tempdir uploads + DB.
 struct Ctx {
     router: axum::Router,
     state: Arc<AppState>,
+    ged: Arc<GedSettings>,
     server: MockServer,
     manager: String,
     admin: String,
@@ -80,13 +84,16 @@ async fn mount() -> Option<Ctx> {
         uploads.path().to_string_lossy().to_string(),
     );
     cfg.insert("MEILI_URL".to_string(), server.uri());
+    // Settings AVANT le move de cfg : mêmes valeurs que state.cfg ex-portait.
+    let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     let manager = common::token_for(&key, "chef", "manager");
     let admin = common::token_for(&key, "root", "admin");
     let user = common::token_for(&key, "alice", "user");
     Some(Ctx {
-        router: app_router(state.clone()),
+        router: app_router_with_ged(state.clone(), ged.clone()),
         state,
+        ged,
         server,
         manager,
         admin,
@@ -528,7 +535,7 @@ async fn sync_pushes_meili_doc() {
 
     // Run manuel de la boucle #1 : le job `extract` (créé à l'upload) est
     // traité → texte indexé + INSERT jobs(sync) en fin d'extraction.
-    assert!(run_once(&ctx.state).await, "job extract claimé");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract claimé");
     let (search_status, text): (String, Option<String>) =
         sqlx::query_as("SELECT search_status, text_content FROM documents WHERE id = $1")
             .bind(&doc_id)
@@ -542,7 +549,7 @@ async fn sync_pushes_meili_doc() {
     );
 
     // Run manuel #2 : le job `sync` → push Meili du document complet.
-    assert!(run_once(&ctx.state).await, "job sync claimé");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job sync claimé");
     let pushes = received_json(&ctx.server, "POST", DOCS_ROUTE).await;
     assert_eq!(pushes.len(), 1, "exactement un push : {pushes:?}");
     let docs = pushes[0].as_array().expect("push = tableau de docs");

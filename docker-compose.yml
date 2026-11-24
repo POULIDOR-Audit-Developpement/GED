@@ -166,6 +166,11 @@ services:
       - ${GED_STORAGE_DIR:?GED_STORAGE_DIR requis (ex. /mnt/data2/ged/uploads)}:/app/uploads
       # Partagé avec le frontend (./ssl:/etc/nginx/ssl) — cert_sync (v1 : réservé).
       - ./ssl:/app/ssl
+      # État registry hub-client partagé api/worker(s) (boot multi-instances
+      # sans churn d'identité M2M) : credentials + lock registry partagés,
+      # register idempotent. Volume nommé : hérite de l'ownership appuser
+      # de /app/storage dans l'image.
+      - hub_shared_state:/app/storage
     ports:
       - "${API_PORT:-46903}:8000"
     depends_on:
@@ -274,6 +279,10 @@ services:
       # sont des UUID (aucune collision inter-réplicas).
       - ${GED_STORAGE_DIR:?GED_STORAGE_DIR requis (ex. /mnt/data2/ged/uploads)}:/app/uploads
       - ./ssl:/app/ssl
+      # État registry hub-client partagé avec l'api (boot multi-instances
+      # sans churn d'identité M2M) : le worker adopte les credentials
+      # déjà resynchronisées par l'api (flock + register idempotent).
+      - hub_shared_state:/app/storage
     depends_on:
       postgres:
         condition: service_healthy
@@ -376,6 +385,10 @@ volumes:
     name: ${APP_SLUG:-ged-am}-postgres-data
   meili_data:
     name: ${APP_SLUG:-ged-am}-meili-data
+  # État hub-client registry (credentials + lock registry) partagé entre
+  # api et worker(s) — /app/storage dans les deux containers.
+  hub_shared_state:
+    name: ${APP_SLUG:-ged-am}-hub-shared-state
 
 # === RÉSEAUX ===
 networks:

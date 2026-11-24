@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use ged_am::routes::ged_router;
+use ged_am::settings::GedSettings;
 use hub_client::app::{create_router, run_lifespan, stop_lifespan};
 use hub_client::config::Config;
 use hub_client::logging::init_logging;
@@ -60,7 +61,11 @@ fn main() {
 async fn run() {
     // 1. Config + état (pool best-effort — DB absente au boot = mode
     //    dégradé, les routes DB répondront 500 jusqu'à ce qu'elle revienne).
+    //    Settings app GED (Task 7b) : construits UNE fois au boot depuis
+    //    .env/env (sémantiques = ex-injection crate), transportés
+    //    explicitement (Extension ged_router / paramètres worker).
     let cfg = Arc::new(Config::from_env());
+    let ged = Arc::new(GedSettings::from_env());
     let state = match AppState::build(cfg).await {
         Ok(state) => state,
         Err(err) => {
@@ -77,8 +82,8 @@ async fn run() {
     //    RGPD, boucle dédiée en fond — no-op si GED_WORKER_ENABLED=0.
     //    Démarré APRÈS run_lifespan (migrations appliquées : les tables
     //    jobs/documents existent) et AVANT serve (usage du brief).
-    if state.cfg.ged_worker_enabled {
-        ged_am::worker::spawn(state.clone());
+    if ged.ged_worker_enabled {
+        ged_am::worker::spawn(state.clone(), ged.clone());
     }
 
     // 2ter. Mode GED_WORKER_ONLY=1 (vague 2, spec §2.4) : service worker
@@ -88,7 +93,7 @@ async fn run() {
     //    de routeur, PAS d'axum::serve (aucun port). La vérification
     //    runtime réelle est différée au verify-feature final (Task 8).
     if std::env::var("GED_WORKER_ONLY").ok().as_deref() == Some("1") {
-        if !state.cfg.ged_worker_enabled {
+        if !ged.ged_worker_enabled {
             warn!("⚠️ GED_WORKER_ONLY=1 sans GED_WORKER_ENABLED=1 : le service tourne à vide");
         }
         info!("🛠️ GED_WORKER_ONLY=1 — worker dédié sans serveur HTTP (attente SIGTERM/SIGINT)");
@@ -106,7 +111,7 @@ async fn run() {
             std::process::exit(1);
         }
     };
-    let router = create_router(state.clone(), ged_router(state.clone()));
+    let router = create_router(state.clone(), ged_router(state.clone(), ged.clone()));
     info!("🌐 API en écoute sur http://{BIND_ADDR} (serve immédiat)");
 
     if let Err(err) = axum::serve(listener, router)

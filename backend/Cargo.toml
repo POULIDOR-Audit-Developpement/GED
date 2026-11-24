@@ -13,6 +13,9 @@ hub-client = { path = "hub-client" }
 # multipart : upload de documents (Task 7) — sortant FT inclus (reqwest
 # multipart, même spec que hub-client : rustls, pas de native-tls).
 axum = { version = "0.8", features = ["multipart"] }
+# Lecture .env des settings app (GedSettings::from_env, Task 7b) — même
+# spec que hub-client (best-effort, l'env process a priorité).
+dotenvy = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"] }
 # SHA-256 d'intégrité des documents (spec GED §8) — CHAR(64) en base.
 sha2 = "0.10"

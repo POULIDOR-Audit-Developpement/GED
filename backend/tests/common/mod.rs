@@ -43,6 +43,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use ged_am::routes::ged_router;
+use ged_am::settings::GedSettings;
 use hub_client::app::create_router;
 use hub_client::config::Config;
 use hub_client::database::apply_migrations;
@@ -355,10 +356,21 @@ pub async fn mount_hub_m2m(server: &MockServer, ft_uri: Option<&str>, pm: Option
         .await;
 }
 
-/// Router complet de l'app (socle core/backup + métier GED) — même
-/// assemblage que main.rs (`create_router(state, ged_router(state))`).
+/// Router complet de l'app (socle core/backup + métier GED) — mêmes
+/// assemblage et settings que main.rs. Deux variantes (miroir
+/// `state_with_jwks`/`_isolated`) : les tests n'exerçant PAS Meili/settings
+/// utilisent [`app_router`] (défauts purs) ; ceux qui mockent Meili par
+/// test (`MEILI_URL` du wiremock dans cfg_map) utilisent
+/// [`app_router_with_ged`] avec les MÊMES settings que leur state.
 pub fn app_router(state: Arc<AppState>) -> Router {
-    create_router(state.clone(), ged_router(state))
+    app_router_with_ged(state, Arc::new(GedSettings::defaults()))
+}
+
+/// Variante settings explicites (Task 7b) : `ged_router` branchera
+/// `Extension(ged)` sur le sous-arbre métier — les handlers lisent les
+/// MÊMES valeurs que `state.cfg` ex-portait (ex. MEILI_URL du mock).
+pub fn app_router_with_ged(state: Arc<AppState>, ged: Arc<GedSettings>) -> Router {
+    create_router(state.clone(), ged_router(state, ged))
 }
 
 // ---------------------------------------------------------------------------
