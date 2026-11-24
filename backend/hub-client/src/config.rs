@@ -157,42 +157,6 @@ pub struct Config {
     /// (titre) d'un item, 422 au-delà. Extra settings app : miroir du
     /// `register_settings_extra` canari (`ITEMS_MAX_NAME_LENGTH`: (int, 120)).
     pub items_max_name_length: usize,
-    /// Taille maximale d'un fichier à l'upload GED, octets — 422 au-delà
-    /// (défaut 52428800 = 50 Mo, spec GED §5). Extra settings app ged-am.
-    pub ged_max_file_size_bytes: u64,
-    /// Nombre maximal de fichiers par dépôt GED (multipart), 422 au-delà
-    /// (défaut 10, spec GED §5). Extra settings app ged-am.
-    pub ged_max_files_per_upload: usize,
-    /// GED v2 — worker d'ingestion activé au boot (défaut `"1"` ; seul
-    /// `"0"` le désactive, spec v2 §6).
-    pub ged_worker_enabled: bool,
-    /// Intervalle de polling de la file de jobs du worker, ms (défaut 2000,
-    /// spec v2 §6).
-    pub ged_worker_poll_ms: u64,
-    /// Langue tesseract pour l'OCR des scans (défaut `"fra"`, spec v2 §6).
-    pub ged_ocr_lang: String,
-    /// Résolution pdftoppm avant OCR des scans (dpi, défaut 300, spec v2 §6).
-    pub ged_ocr_dpi: u32,
-    /// Taille maximale du texte extrait stocké en base, octets (défaut
-    /// 2 000 000 ; au-delà → tronqué + `search_status='skipped'`).
-    pub ged_text_max_bytes: usize,
-    /// Taille maximale du JSON metadata accepté à l'upload, octets (défaut
-    /// 8192 → 422 au-delà, spec v2 §4).
-    pub ged_metadata_max_bytes: usize,
-    /// Jours avant `retention_until` pour l'alerte d'expiration (défaut 30,
-    /// spec v2 §10).
-    pub ged_retention_warning_days: i64,
-    /// URL du service Meilisearch (réseau interne compose ; défaut
-    /// `http://meilisearch:7700`, spec v2 §7).
-    pub meili_url: String,
-    /// Clé maître Meilisearch (vide au boot sans service → recherche en
-    /// repli SQL `degraded:true`, jamais de 500, spec v2 §7).
-    pub meili_master_key: String,
-    /// Nom de l'index Meilisearch des documents (défaut `"documents"`).
-    pub meili_index: String,
-    /// Timeout des appels Meilisearch, ms (défaut 2000 — fail-open vers le
-    /// repli SQL, spec v2 §7).
-    pub meili_timeout_ms: u64,
 }
 
 impl Config {
@@ -251,19 +215,6 @@ impl Config {
             app_socle_target: get_opt(&lookup, "APP_SOCLE_TARGET"),
             app_workers: get_or_parse(&lookup, "APP_WORKERS", num_cpus::get()),
             items_max_name_length: get_or_parse(&lookup, "ITEMS_MAX_NAME_LENGTH", 120),
-            ged_max_file_size_bytes: get_or_parse(&lookup, "GED_MAX_FILE_SIZE_BYTES", 52_428_800),
-            ged_max_files_per_upload: get_or_parse(&lookup, "GED_MAX_FILES_PER_UPLOAD", 10),
-            ged_worker_enabled: get_or(&lookup, "GED_WORKER_ENABLED", "1") != "0",
-            ged_worker_poll_ms: get_or_parse(&lookup, "GED_WORKER_POLL_MS", 2000),
-            ged_ocr_lang: get_or(&lookup, "GED_OCR_LANG", "fra"),
-            ged_ocr_dpi: get_or_parse(&lookup, "GED_OCR_DPI", 300),
-            ged_text_max_bytes: get_or_parse(&lookup, "GED_TEXT_MAX_BYTES", 2_000_000),
-            ged_metadata_max_bytes: get_or_parse(&lookup, "GED_METADATA_MAX_BYTES", 8192),
-            ged_retention_warning_days: get_or_parse(&lookup, "GED_RETENTION_WARNING_DAYS", 30),
-            meili_url: get_or(&lookup, "MEILI_URL", "http://meilisearch:7700"),
-            meili_master_key: get_or(&lookup, "MEILI_MASTER_KEY", ""),
-            meili_index: get_or(&lookup, "MEILI_INDEX", "documents"),
-            meili_timeout_ms: get_or_parse(&lookup, "MEILI_TIMEOUT_MS", 2000),
         }
     }
 

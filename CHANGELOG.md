@@ -1,3 +1,27 @@
+## [0.7.0] - 2026-11-24
+
+### 🔐 Boot multi-instances sans churn d'identité M2M
+
+- **Volume partagé `hub_shared_state`** : nouveau volume nommé monté sur
+  `/app/storage` dans les services `api` ET `worker` — credentials M2M et
+  lock registry du hub-client désormais partagés entre les instances
+  (fin des resyncs croisés 401/register au boot multi-réplicas). Les
+  uploads GED restent sur le bind `${GED_STORAGE_DIR}:/app/uploads`
+  (inchangé).
+- **Crate hub-client mise à jour** (re-vendor du socle 2.40.0, parité
+  octet-pour-octet) : écritures atomiques (credentials + cache JWKS,
+  tmp+rename, mode 0600 avant rename), resync sous flock avec adoption du
+  fichier partagé (anti-ré-émission croisée), register idempotent via le
+  header `X-Hub-Register-Idempotent: 1` + gestion de la réponse
+  `secret_rotated: false` (aucune rotation côté Hub quand l'identité est
+  déjà la bonne). Self-healing existant (409 → recover, regenerate-secret,
+  404 purge) inchangé en filet.
+- **Env optionnelle `HUB_CLIENT_STORAGE_DIR`** : surcharge du répertoire
+  registry (défaut `/app/storage` inchangé). Apps mono-instance non
+  affectées.
+
+---
+
 ## [0.6.0] - 23 novembre 2026
 
 ### ⚡ Vague 2 « montée en charge » — pool OCR dédié + pagination keyset
