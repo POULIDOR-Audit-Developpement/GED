@@ -66,3 +66,11 @@
   background: var(--hub-color-surface-muted);
   color: var(--hub-color-muted);
 }
+
+/* Extrait de recherche surligné (snippet Meili, viewer PDF) : le fond
+   jaune des occurrences vient de la classe HUBCSS hub-highlight-mark. */
+.ged-snippet {
+  color: var(--hub-color-muted);
+  font-size: var(--hub-font-size-xs);
+  margin-top: var(--hub-space-1);
+}

@@ -1,5 +1,19 @@
+import { Fragment } from 'react'
 import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
+
+// Rendu sûr de l'extrait de recherche (snippet Meili, Task 1 viewer PDF) :
+// split sur les seules balises littérales <mark>/</mark> produites par
+// Meili — jamais dangerouslySetInnerHTML, le texte reste échappé par
+// React (Review Focus 4). Les occurrences balisées portent la classe
+// HUBCSS `hub-highlight-mark` (fond jaune token).
+function renderSnippet(snippet) {
+  return snippet.split(/<\/?mark>/).map((part, index) =>
+    index % 2 === 1
+      ? <mark key={index} className="hub-highlight-mark">{part}</mark>
+      : <Fragment key={index}>{part}</Fragment>,
+  )
+}
 
 // Tableau des documents — shape DocumentItem du backend (identité externe
 // embarquée ext_kind/ext_id/extNom/extPrenom + personName concaténé, Task 5
@@ -83,6 +97,9 @@ export default function DocumentsTable({
                     {' · '}
                     {doc.filename}
                   </div>
+                  {typeof doc.snippet === 'string' && doc.snippet.length > 0 && (
+                    <div className="ged-snippet">{renderSnippet(doc.snippet)}</div>
+                  )}
                 </td>
                 <td>
                   <span className="hub-badge hub-badge--pill">{doc.type_libelle}</span>
