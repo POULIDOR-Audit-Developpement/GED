@@ -56,8 +56,8 @@ exactement (accents gérés, voir 5.4).
   sur la première occurrence.
 - Contrôles viewer : pages ‹ n/N ›, zoom (ajusté à la largeur par défaut,
   −/+), télécharger, fermer (bouton + Échap).
-- Snippet ≤ ~200 caractères par hit, terme surligné, rendu sûr (sans
-  `dangerouslySetInnerHTML`).
+- Snippet court (~30 mots, soit ~1-2 lignes) par hit, terme surligné, rendu
+  sûr (sans `dangerouslySetInnerHTML`).
 - Desktop : split view résultats | viewer ; mobile : empilé (viewer sous la
   liste). Dark mode automatique (tokens).
 
@@ -96,8 +96,15 @@ exactement (accents gérés, voir 5.4).
 - **Cache nginx 3 tiers** : pdfjs-dist passe par le build Vite (asset haché,
   tier `immutable` existant). Aucun asset nommé en fixe, rien à changer côté
   nginx, `index.html` reste `no-cache`.
-- **Garde d'affichage de l'action œil** : uniquement pour les documents PDF
-  (mime `application/pdf`) ; les autres types gardent le téléchargement seul.
+- **Garde d'affichage de l'action œil** : critère « est un PDF » = extension
+  `.pdf` du `filename` (insensible à la casse) — builder check : les hits
+  Meili ne portent PAS `mime_type` (`meili_doc_json` ne l'indexe pas,
+  `SEARCH_ATTRIBUTES_TO_RETRIEVE` ne le ramène pas), et indexer le mime
+  exigerait un rebuild admin de tout l'existant (le backfill boot ne
+  réindexe pas) : hors de proportion phase 1. Ceinture + bretelles : le
+  viewer vérifie en plus le `Content-Type` réel de la réponse (doit commencer
+  par `application/pdf`) → sinon état `.data-error` « Aperçu indisponible
+  pour ce format ». Les non-PDF gardent le téléchargement seul.
 
 ## 5. Design détaillé
 
@@ -110,7 +117,7 @@ json!({
     "q": ..., "facets": SEARCH_FACETS,
     "attributesToRetrieve": SEARCH_ATTRIBUTES_TO_RETRIEVE, // inchangé
     "attributesToHighlight": ["text_content"],
-    "attributesToCrop": [{"name": "text_content", "length": 180}],
+    "attributesToCrop": ["text_content:30"], // 30 MOTS — cropLength compte des mots, pas des caractères
     "highlightPreTag": "<mark>", "highlightPostTag": "</mark>",
     "page": page, "hitsPerPage": page_size
 })
@@ -120,23 +127,40 @@ Mapping de la réponse : pour chaque hit, `snippet =
 _formatted.text_content` (string) → champ `snippet` ajouté au hit renvoyé ;
 `_formatted` n'est pas propagé.
 
-⚠️ **Spike à trancher AVANT le mapping final (test cargo)** : Meili v1.13 —
-`_formatted.text_content` est-il renvoyé alors que `text_content` est exclu de
-`attributesToRetrieve` ?
-- Si **oui** (comportement attendu) : implémentation telle quelle.
+⚠️ **Syntaxe Meili v1.x (builder check 27/11)** : `attributesToCrop` est un
+**array de strings** ; la longueur se porte en suffixe `"champ:N"` (N
+**mots**) ou en paramètre top-level `cropLength`. La forme objet
+`[{"name":…, "length":…}]` n'existe pas → 400
+`invalid_search_attributes_to_crop` → **repli dégradé silencieux de TOUTES
+les recherches** (facettes et ranking perdus pour tous,
+documents.rs:2209-2251) : erreur inacceptable, d'où le spike ci-dessous
+obligatoire avant tout ship. 30 mots ≈ l'intent « extrait court » (~1-2
+lignes) ; valeur finale ajustée au spike.
+
+Mapping de la réponse : pour chaque hit, `snippet =
+_formatted.text_content` (string) → champ `snippet` ajouté au hit renvoyé ;
+`_formatted` n'est pas propagé.
+
+⚠️ **Spike OBLIGATOIRE contre la vraie instance Meili** (builder check :
+wiremock simule Meili, un test cargo ne prouve rien sur le comportement
+réel) — v1.13.3 du compose dev, `curl` sur `POST /indexes/documents/search`
+avec : un q réel du corpus, `attributesToRetrieve` **sans** `text_content`,
+`attributesToHighlight` + `attributesToCrop` ci-dessus. À constater :
+présence de `_formatted.text_content`, forme du crop (mots), marqueurs.
+Résultat consigné en commentaire du handler :
+- Si **oui** (comportement attendu) : mapping direct.
 - Si **non** : **ne pas** ajouter `text_content` à `attributesToRetrieve`
   (payload jusqu'à 2 Mo/hit) — repli : snippet calculé côté Rust sur la page
   courante, en SQL : `substring(text_content from greatest(1,
   strpos(lower(text_content), lower($q)) - 80) for 220)` sur les ids de la
-  page, injection des balises `<mark>` autour de la première occurrence
-  (rendu final identique pour le front). Documenter le choix retenu en
-  commentaire du handler.
+  page, injection des balises `<mark>` autour de la première occurrence,
+  gestion q multi-mots (premier terme), rendu final identique pour le front.
 
-Tests cargo : `/api/documents/search` avec q présent → hits portent un
-`snippet` ≤ ~250 caractères, contenant exactement nos balises `<mark>…</mark>`
-(échappées en JSON, pas de HTML parasite), aucun hit ne porte
+Tests cargo ensuite : wiremock **asserte le corps de requête** envoyé à Meili
+(présence des 4 nouveaux champs, valeurs exactes) ; aucun hit ne porte
 `text_content` intégral ; sans q (liste) → pas de champ snippet ; mode
-dégradé → pas de snippet, `degraded: true` inchangé.
+dégradé → pas de snippet, `degraded: true` inchangé. La sémantique du snippet
+réel est validée au spike + à la verify-feature (PDF réel), pas en wiremock.
 
 ### 5.2 Front — dépendance et worker
 
@@ -155,9 +179,11 @@ dégradé → pas de snippet, `degraded: true` inchangé.
 Props : `{ doc, query, onClose }`.
 
 - **Chargement** : `authFetch('/api/documents/' + doc.id + '/download')` →
-  `arrayBuffer()` → `getDocument({ data })`. États `.data-loading` (aucun
-  spinner plein écran) / `.data-error` + bouton réessayer (conventions app).
-  Object URL interne révoqué au démontage.
+  garde `Content-Type` (doit commencer par `application/pdf`, cf. §4 — sinon
+  `.data-error` « Aperçu indisponible pour ce format ») → `arrayBuffer()` →
+  `getDocument({ data })`. États `.data-loading` (aucun spinner plein écran)
+  / `.data-error` + bouton réessayer (conventions app). Object URL interne
+  révoqué au démontage.
 - **Recherche/surlignage** : par page, paresseux — `getTextContent()` mis en
   cache ; matching insensible à la casse **et aux accents** (NFD + retrait des
   diacritiques des deux côtés, cohérent avec le matching Meili) ; rectangles
@@ -182,8 +208,8 @@ Props : `{ doc, query, onClose }`.
 ### 5.4 Front — intégration vue
 
 - `DocumentsTable.jsx` : action œil en première position des actions, pour
-  les lignes PDF uniquement ; `onView(doc)` ; tooltip « Visualiser » ;
-  `aria-label` explicite.
+  les lignes dont le `filename` finit par `.pdf` (insensible casse, cf. §4) ;
+  `onView(doc)` ; tooltip « Visualiser » ; `aria-label` explicite.
 - `DocumentsView.jsx` : état `viewerDoc` ; disponible en mode recherche **et**
   liste ; le viewer reçoit `query = q` (terme courant) en mode recherche, `null`
   en mode liste. Layout split par classe `ged-viewer-split` dans
@@ -206,8 +232,12 @@ vert ; pas de nouveau système de nommage.
 
 ## 6. Vérification (ordre)
 
-1. `make test` — suite cargo étendue (snippets, gardes inchangées).
-2. Spike 5.1 tranché (comportement `_formatted`) avant mapping final.
+1. **Spike Meili réel d'abord** (§5.1) : compose dev up, `curl` sur
+   `POST /indexes/documents/search` avec le body candidat → tranche mapping
+   direct vs repli SQL, et ajuste la valeur du crop (mots). Consigné en
+   commentaire du handler.
+2. `make test` — suite cargo étendue (wiremock asserte le corps de requête
+   Meili ; gardes inchangées).
 3. `make lint-classes` (+ `verify-ui` Playwright si couverture viewer).
 4. Cycle Docker `verify-feature` : upload d'un PDF natif de test, recherche
    sur un terme du PDF, snippets visibles, ouverture viewer, surlignages et
@@ -217,9 +247,8 @@ vert ; pas de nouveau système de nommage.
 
 ## 7. Ce qui reste au builder
 
-- Valeur exacte du crop (180 caractères) et micro-copy des tooltips/aria.
-- Champ mime exact côté DB pour le test « est un PDF » (colonne stockée dans
-  `documents` — vérifier dans les migrations 002_ged_v2.sql / model sqlx).
+- Micro-copy des tooltips/aria (le crop 30 mots est posé, ajustable au spike).
+- Champ mime : **tranché** (extension `.pdf` + garde `Content-Type`, cf. §4).
 - Cap de scan des pages (5.3) si PDF volumineux.
 - Repli `disableWorker` uniquement si CSP bloquante constatée (5.2).
 - Épaisseurs/espacements fins des overlays (tokens espacements HUBCSS).
