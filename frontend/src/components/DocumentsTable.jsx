@@ -1,6 +1,7 @@
 import { Fragment } from 'react'
 import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
+import { isPdfDocument } from '../lib/pdf.js'
 
 // Rendu sûr de l'extrait de recherche (snippet Meili, Task 1 viewer PDF) :
 // split sur les seules balises littérales <mark>/</mark> produites par
@@ -32,11 +33,17 @@ function renderSnippet(snippet) {
 // v2 (Task 10) : action `onVersions` (icône History) optionnelle — l'entrée
 // avenant vivait dans PersonDetail (supprimé, Task 9 plan 2026-11-22-ged-
 // identities-ged-am) ; la prop reste branchable par une vue future.
+// Task 4 (viewer PDF) : action `onView` (icône Eye, AVANT Télécharger) —
+// rendue seulement si la prop existe ET que le filename finit par .pdf
+// (isPdfDocument, garde client) ; sémantique distincte de `onOpen`
+// (« Voir dans les documents », DeadlinesView) : ici on ouvre le viewer
+// PDF embarqué dans la vue appelante.
 export default function DocumentsTable({
   documents,
   canWrite = false,
   emptyLabel = 'Aucun document',
   onOpen,
+  onView,
   onVersions,
   onDownload,
   onEdit,
@@ -207,6 +214,13 @@ export default function DocumentsTable({
                         onClick={() => onVersions(doc)}
                       >
                         <History size={14} />
+                      </button>
+                    )}
+                    {onView && isPdfDocument(doc) && (
+                      <button type="button" className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Visualiser ${doc.titre}`} title="Visualiser le PDF"
+                        onClick={() => onView(doc)}>
+                        <Eye size={14} />
                       </button>
                     )}
                     <button

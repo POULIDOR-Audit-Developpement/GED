@@ -9,6 +9,7 @@ import DocumentUpload from './DocumentUpload.jsx'
 import DocumentsTable from './DocumentsTable.jsx'
 import KeysetPagination from './KeysetPagination.jsx'
 import Pagination from './Pagination.jsx'
+import PdfViewer from './PdfViewer.jsx'
 
 // Vue Documents globale (spec §6, cœur d'usage) — DEUX SOURCES selon q :
 // - q vide : liste v1 GET /api/documents (queryKey ['documents', filtres,
@@ -40,6 +41,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // curseurs d'une autre fenêtre n'ont plus aucun sens).
   const [cursorStack, setCursorStack] = useState([])
   const [uploadOpen, setUploadOpen] = useState(false)
+  // Task 4 (viewer PDF) : document affiché dans l'aperçu embarqué — null =
+  // viewer fermé, layout split inactif (la section résultats reste seule).
+  const [viewerDoc, setViewerDoc] = useState(null)
   const actions = useDocumentActions()
 
   // Seed (recherche globale dashboard / lien depuis une échéance) :
@@ -174,6 +178,10 @@ export default function DocumentsView({ canWrite, searchSeed }) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>
+      {/* Task 4 : wrapper split liste + viewer — la classe n'est active que
+          viewer ouvert (section résultats inchangée à l'intérieur) ; sous
+          820 px le viewer s'empile sous la liste (.ged-viewer-split). */}
+      <div className={viewerDoc ? 'ged-viewer-split' : undefined}>
       <section className="hub-panel hub-panel--padded">
         <div className="hub-toolbar">
           <div className="hub-search-input-wrapper" style={{ maxWidth: 380 }}>
@@ -232,6 +240,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               documents={visibleDocuments}
               canWrite={canWrite}
               emptyLabel="Aucun document"
+              onView={setViewerDoc}
               onDownload={actions.download}
               onEdit={actions.openEdit}
               onToggleStatus={actions.toggleStatus}
@@ -253,6 +262,20 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           </>
         )}
       </section>
+
+      {/* Task 4 : viewer PDF embarqué (fermeture = Échap ou bouton ✕ dans la
+          toolbar). Query seulement en mode recherche — en mode liste le
+          viewer s'ouvre sans couche de surlignage (spec §5.4) ; le
+          téléchargement réutilise l'action existante (useDocumentActions). */}
+      {viewerDoc && (
+        <PdfViewer
+          doc={viewerDoc}
+          query={searchMode ? (filters.q || null) : null}
+          onClose={() => setViewerDoc(null)}
+          onDownload={actions.download}
+        />
+      )}
+      </div>
 
       {uploadOpen && (
         <DocumentUpload

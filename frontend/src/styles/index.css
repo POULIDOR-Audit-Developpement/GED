@@ -121,3 +121,18 @@
 .ged-hl--current {
   box-shadow: 0 0 0 2px var(--hub-color-primary);
 }
+
+/* Task 4 : vue Documents en split liste + viewer (classe posée seulement
+   viewer ouvert) — empilement sous 820 px. Layout only, tokens. */
+.ged-viewer-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 44%);
+  gap: var(--hub-space-4);
+  align-items: start;
+}
+
+@media (max-width: 820px) {
+  .ged-viewer-split {
+    grid-template-columns: 1fr;
+  }
+}
