@@ -1,3 +1,19 @@
+## [0.7.1] - 27 novembre 2026
+
+### 🖥️ Affichage des notifications Hub (feuille CSS du socle)
+
+- **Import `@poulidor/hub-socle/styles.css` dans `frontend/src/main.jsx`** :
+  application du contrat CSS socle ≥ 2.39.0 (REFERENCE-APP-FINE.md §5.7) —
+  les classes émises par les composants JSX du paquet (`message-banner*`,
+  `login-prompt`, `data-*`) ne figurent pas dans le build HUBCSS.
+- Symptôme : le `MessageBanner` (panneau des notifications Hub reçu via
+  SSE) était monté dans `App.jsx` mais rendu sans style — notifications
+  invisibles pour l'utilisateur. L'import est placé après les liens
+  design-system (`index.html`) et avant le CSS applicatif
+  (`styles/index.css`) pour respecter la cascade.
+
+---
+
 ## [0.7.0] - 24 novembre 2026
 
 ### 🔐 Boot multi-instances sans churn d'identité M2M
