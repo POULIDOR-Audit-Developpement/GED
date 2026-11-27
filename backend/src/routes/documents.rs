@@ -2090,6 +2090,26 @@ fn meili_quote(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
+/// Porte l'extrait cropé balisé de [`attach_snippet`] sur un hit : si
+/// l'objet porte `_formatted.text_content` en string, insère `snippet` avec
+/// cette valeur et retire `_formatted` — G2 : `_formatted` (et
+/// `text_content` intégral) ne fuient JAMAIS dans les items.
+///
+/// spike 27/11 : mapping direct validé contre Meili v1.13.3, _formatted
+/// suit même sans retrieve.
+fn attach_snippet(hit: &mut Value) {
+    let Some(obj) = hit.as_object_mut() else { return };
+    let snippet = obj
+        .get("_formatted")
+        .and_then(|formatted| formatted.get("text_content"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(snippet) = snippet {
+        obj.insert("snippet".to_string(), Value::String(snippet));
+    }
+    obj.remove("_formatted");
+}
+
 async fn search_documents(
     State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
@@ -2178,6 +2198,14 @@ async fn search_documents(
         "q": query.q.as_deref().unwrap_or_default(),
         "facets": SEARCH_FACETS,
         "attributesToRetrieve": SEARCH_ATTRIBUTES_TO_RETRIEVE,
+        // Snippets (viewer PDF) : Meili balise les occurrences et cropé
+        // l'extrait (~30 mots) sur text_content — renvoyé via `_formatted`
+        // même sans retrieve (spike 27/11), mappé en `snippet` par
+        // [`attach_snippet`].
+        "attributesToHighlight": ["text_content"],
+        "attributesToCrop": ["text_content:30"],
+        "highlightPreTag": "<mark>",
+        "highlightPostTag": "</mark>",
         "page": page,
         "hitsPerPage": page_size,
     });
@@ -2190,7 +2218,12 @@ async fn search_documents(
         Ok(result) => {
             // Mapping canonique du contrat : items = hits, total =
             // totalHits, facets = facetDistribution, degraded = false.
-            let items = result.get("hits").cloned().unwrap_or_else(|| json!([]));
+            let mut items = result.get("hits").cloned().unwrap_or_else(|| json!([]));
+            if let Some(hits) = items.as_array_mut() {
+                for hit in hits {
+                    attach_snippet(hit);
+                }
+            }
             let total = result
                 .get("totalHits")
                 .and_then(Value::as_i64)

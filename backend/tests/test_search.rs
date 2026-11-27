@@ -283,6 +283,114 @@ async fn search_injects_domain_filter() {
     ctx.teardown().await;
 }
 
+// ---------------------------------------------------------------------------
+// Snippets Meili (viewer PDF + zones détectées, Task 1) — highlight+crop
+// transmis à Meili, _formatted.text_content mappé en `snippet`
+// ---------------------------------------------------------------------------
+
+/// Le body search porte les paramètres highlight/crop (occurrences balisées
+/// `<mark>…</mark>`, extrait ~30 mots sur text_content) — la réponse Meili
+/// suivra `_formatted` même sans `attributesToRetrieve` (spike 27/11).
+#[tokio::test]
+async fn search_sends_highlight_params() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({
+                "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
+                "totalHits": 1,
+                "facetDistribution": {"type_code": {"contrat": 1}},
+                "page": 1,
+                "hitsPerPage": 20,
+            })),
+        )
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents/search?q=dupont", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Paramètres highlight/crop transmis à Meili (spike 27/11 : crop
+    // « text_content:30 » = extrait ~30 mots, balises littérales <mark>).
+    let searches = received_json(&ctx.server, "POST", SEARCH_ROUTE).await;
+    assert_eq!(searches.len(), 1, "une seule requête search : {:?}", searches);
+    let sent = &searches[0];
+    assert_eq!(sent["attributesToHighlight"], json!(["text_content"]), "{sent}");
+    assert_eq!(sent["attributesToCrop"], json!(["text_content:30"]), "{sent}");
+    assert_eq!(sent["highlightPreTag"], json!("<mark>"), "{sent}");
+    assert_eq!(sent["highlightPostTag"], json!("</mark>"), "{sent}");
+
+    ctx.teardown().await;
+}
+
+/// Mapping de la réponse : `_formatted.text_content` (renvoyé par Meili même
+/// sans retrieve — spike 27/11) devient `snippet` sur le hit ; `_formatted`
+/// et `text_content` ne fuient JAMAIS dans les items (G2) ; un hit SANS
+/// `_formatted` ne porte PAS de `snippet` (pas de fabrication de null).
+#[tokio::test]
+async fn search_maps_formatted_to_snippet() {
+    let Some(ctx) = mount().await else { return };
+    grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
+    Mock::given(method("POST"))
+        .and(path(SEARCH_ROUTE))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({
+                "hits": [
+                    {
+                        "id": "hit-1",
+                        "titre": "Contrat Dupont",
+                        "_formatted": {
+                            "text_content": "…contexte <mark>dupont</mark> suite…",
+                        },
+                    },
+                    {"id": "hit-2", "titre": "Contrat Martin"},
+                ],
+                "totalHits": 2,
+                "facetDistribution": {},
+                "page": 1,
+                "hitsPerPage": 20,
+            })),
+        )
+        .mount(&ctx.server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents/search?q=dupont", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Extrait cropé balisé porté tel quel par `snippet`.
+    assert_eq!(
+        body["items"][0]["snippet"],
+        "…contexte <mark>dupont</mark> suite…",
+        "{body}"
+    );
+    // G2 : `_formatted` ET `text_content` jamais présents dans les items.
+    assert!(
+        body["items"][0].get("_formatted").is_none(),
+        "_formatted ne fuit pas : {body}"
+    );
+    assert!(
+        body["items"][0].get("text_content").is_none(),
+        "text_content ne fuit pas : {body}"
+    );
+    // Hit sans `_formatted` → PAS de snippet (le front teste sa présence).
+    assert!(
+        body["items"][1].get("snippet").is_none(),
+        "pas de snippet fabriqué sans _formatted : {body}"
+    );
+
+    ctx.teardown().await;
+}
+
 #[tokio::test]
 async fn search_empty_domains_short_circuits_without_meili() {
     let Some(ctx) = mount().await else { return };
