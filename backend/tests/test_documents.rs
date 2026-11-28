@@ -1737,3 +1737,95 @@ async fn upload_path_escape_message() {
 
     ctx.teardown().await;
 }
+
+/// GET /api/documents/stats — compteur SQL du dashboard (retour utilisateur
+/// 28/11/2026 : la carte « Documents actifs » lisait `total` sur la liste
+/// keyset, champ DISPARU du contrat vague 2 → `?? 0` permanent). Le compteur
+/// vit sur une route dédiée : reflète les filtres (`status`), respecte le
+/// soft delete, et la liste keyset ne ré-embarque AUCUN `total` (contrat
+/// §3.2 intact).
+#[tokio::test]
+async fn stats_counts_documents_by_status() {
+    let Some(ctx) = mount(&[]).await else { return };
+
+    // Base vide → 0 (jamais d'erreur, jamais de champ absent).
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/stats?status=actif",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 0, "{body}");
+
+    // Un document actif (statut par défaut à l'upload).
+    let (status, created) = upload_one(&ctx, None, SEED_CONTRAT, "stats.pdf", b"s").await;
+    assert_eq!(status, 201, "{created}");
+    let doc_id = created[0]["id"].as_str().expect("id créé").to_string();
+
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/stats?status=actif",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 1, "le compteur voit le document : {body}");
+
+    // Filtre status : un archive → 0 sur actif.
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/stats?status=archive",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 0, "{body}");
+
+    // La liste keyset ne porte TOUJOURS pas de total (contrat §3.2) : c'est
+    // bien /stats qui compte — régression « dashboard lit la liste » impossible.
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert!(
+        list.get("total").is_none(),
+        "la liste ne doit pas re-embarquer un total : {list}"
+    );
+
+    // Soft delete → le compteur suit (WHERE deleted_at IS NULL du filtre).
+    let (del_status, del_body) = serve(
+        ctx.router.clone(),
+        request(
+            "DELETE",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(del_status, 200, "{del_body}");
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/documents/stats?status=actif",
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(body["total"], 0, "soft delete exclu du compteur : {body}");
+
+    ctx.teardown().await;
+}

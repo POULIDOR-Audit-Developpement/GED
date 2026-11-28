@@ -2,15 +2,15 @@ import { useState } from 'react'
 import { CalendarClock, FileText, Search } from 'lucide-react'
 import { useApiQuery } from '@poulidor/hub-socle'
 
-// Tableau de bord (spec §6) : compteurs via les requêtes EXISTANTES
-// (aucun endpoint dédié) — documents actifs = total de
-// GET /api/documents?status=actif&page_size=1 ; échéances 30 j = longueur
-// du tableau GET /api/deadlines?days=30. Task 9 (plan 2026-11-22-ged-
-// identities-ged-am) : les cartes compteurs fiches disparaissent avec le
-// CRUD fiches supprimé (Task 9 du plan 2026-11-22-ged-identities-ged-am)
-// — compteurs documents uniquement. Les queryKeys sont
-// préfixes des clés métier : toute invalidation ['documents'] /
-// ['deadlines'] resynchronise le dashboard.
+// Tableau de bord (spec §6) : compteurs — documents actifs = total de
+// GET /api/documents/stats?status=actif (compteur SQL dédié : la liste
+// keyset ne renvoie PAS de total, spec vague 2 §3.2 — lire `total` sur la
+// liste donnait 0 permanent, cf. retour utilisateur 28/11/2026) ;
+// échéances 30 j = longueur du tableau GET /api/deadlines?days=30. Task 9
+// (plan 2026-11-22-ged-identities-ged-am) : les cartes compteurs fiches
+// disparaissent avec le CRUD fiches supprimé — compteurs documents
+// uniquement. Les queryKeys restent préfixes des clés métier : toute
+// invalidation ['documents'] / ['deadlines'] resynchronise le dashboard.
 //
 // Recherche globale : la saisie est poussée vers Documents (App porte le
 // seed) — la cible Fiches n'existe plus (Task 9).
@@ -39,9 +39,9 @@ export default function DashboardView({ onSearchDocuments, onOpenTab }) {
   const [search, setSearch] = useState('')
 
   const docsQuery = useApiQuery({
-    queryKey: ['documents', { status: 'actif', page_size: 1 }],
-    endpoint: '/api/documents',
-    params: { status: 'actif', page_size: 1 },
+    queryKey: ['documents', 'stats', { status: 'actif' }],
+    endpoint: '/api/documents/stats',
+    params: { status: 'actif' },
     auth: true,
   })
   const deadlinesQuery = useApiQuery({

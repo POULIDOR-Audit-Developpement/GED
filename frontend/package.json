@@ -13,6 +13,7 @@
     "@poulidor/hub-socle": "file:../socle/frontend",
     "@tanstack/react-query": "^5.62.0",
     "lucide-react": "^0.460.0",
+    "pdfjs-dist": "^4.10.38",
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },

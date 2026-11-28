@@ -66,3 +66,73 @@
   background: var(--hub-color-surface-muted);
   color: var(--hub-color-muted);
 }
+
+/* Extrait de recherche surligné (snippet Meili, viewer PDF) : le fond
+   jaune des occurrences vient de la classe HUBCSS hub-highlight-mark. */
+.ged-snippet {
+  color: var(--hub-color-muted);
+  font-size: var(--hub-font-size-xs);
+  margin-top: var(--hub-space-1);
+}
+
+/* Viewer PDF (spec §5.3, Task 3) : panneau type hub-panel (surface/border/
+   radius tokens), toolbar qui passe à la ligne, zone de page scrollable en
+   interne. Layout only — dark mode automatique via tokens. */
+.ged-viewer {
+  display: flex;
+  flex-direction: column;
+  background: var(--hub-color-surface);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+}
+
+.ged-viewer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hub-space-2);
+  padding: var(--hub-space-2) var(--hub-space-3);
+  border-bottom: 1px solid var(--hub-color-border);
+}
+
+/* Conteneur de page : position: relative requis par les overlays Task 5 ;
+   hauteur bornée pour que la page scrolle dans la zone, pas dans la vue. */
+.ged-viewer-page {
+  position: relative;
+  overflow: auto;
+  min-height: 240px;
+  max-height: 72vh;
+  margin: var(--hub-space-3);
+  padding: var(--hub-space-3);
+  background: var(--hub-color-surface-muted);
+  border-radius: var(--radius-hub-sm);
+}
+
+/* Réservées Task 5 (surlignage des occurrences du terme recherché) :
+   divs absolues sur le canvas — fond jaune token (--hub-color-highlight-bg,
+   dark auto) et liseré primaire pour l'occurrence courante. La couche ne
+   capte aucun événement (sélection/clics du PDF préservés). */
+.ged-hl {
+  position: absolute;
+  background: var(--hub-color-highlight-bg);
+  pointer-events: none;
+}
+
+.ged-hl--current {
+  box-shadow: 0 0 0 2px var(--hub-color-primary);
+}
+
+/* Task 4 : vue Documents en split liste + viewer (classe posée seulement
+   viewer ouvert) — empilement sous 820 px. Layout only, tokens. */
+.ged-viewer-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 44%);
+  gap: var(--hub-space-4);
+  align-items: start;
+}
+
+@media (max-width: 820px) {
+  .ged-viewer-split {
+    grid-template-columns: 1fr;
+  }
+}

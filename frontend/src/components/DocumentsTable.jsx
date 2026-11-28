@@ -1,5 +1,20 @@
+import { Fragment } from 'react'
 import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
+import { isPdfDocument } from '../lib/pdf.js'
+
+// Rendu sûr de l'extrait de recherche (snippet Meili, Task 1 viewer PDF) :
+// split sur les seules balises littérales <mark>/</mark> produites par
+// Meili — jamais dangerouslySetInnerHTML, le texte reste échappé par
+// React (Review Focus 4). Les occurrences balisées portent la classe
+// HUBCSS `hub-highlight-mark` (fond jaune token).
+function renderSnippet(snippet) {
+  return snippet.split(/<\/?mark>/).map((part, index) =>
+    index % 2 === 1
+      ? <mark key={index} className="hub-highlight-mark">{part}</mark>
+      : <Fragment key={index}>{part}</Fragment>,
+  )
+}
 
 // Tableau des documents — shape DocumentItem du backend (identité externe
 // embarquée ext_kind/ext_id/extNom/extPrenom + personName concaténé, Task 5
@@ -18,11 +33,17 @@ import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } fro
 // v2 (Task 10) : action `onVersions` (icône History) optionnelle — l'entrée
 // avenant vivait dans PersonDetail (supprimé, Task 9 plan 2026-11-22-ged-
 // identities-ged-am) ; la prop reste branchable par une vue future.
+// Task 4 (viewer PDF) : action `onView` (icône Eye, AVANT Télécharger) —
+// rendue seulement si la prop existe ET que le filename finit par .pdf
+// (isPdfDocument, garde client) ; sémantique distincte de `onOpen`
+// (« Voir dans les documents », DeadlinesView) : ici on ouvre le viewer
+// PDF embarqué dans la vue appelante.
 export default function DocumentsTable({
   documents,
   canWrite = false,
   emptyLabel = 'Aucun document',
   onOpen,
+  onView,
   onVersions,
   onDownload,
   onEdit,
@@ -83,6 +104,9 @@ export default function DocumentsTable({
                     {' · '}
                     {doc.filename}
                   </div>
+                  {typeof doc.snippet === 'string' && doc.snippet.length > 0 && (
+                    <div className="ged-snippet">{renderSnippet(doc.snippet)}</div>
+                  )}
                 </td>
                 <td>
                   <span className="hub-badge hub-badge--pill">{doc.type_libelle}</span>
@@ -190,6 +214,13 @@ export default function DocumentsTable({
                         onClick={() => onVersions(doc)}
                       >
                         <History size={14} />
+                      </button>
+                    )}
+                    {onView && isPdfDocument(doc) && (
+                      <button type="button" className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Visualiser ${doc.titre}`} title="Visualiser le PDF"
+                        onClick={() => onView(doc)}>
+                        <Eye size={14} />
                       </button>
                     )}
                     <button
