@@ -1,3 +1,46 @@
+## [0.8.0] - 28 novembre 2026
+
+### 📄 Viewer PDF embarqué + surlignage de recherche
+
+- **PdfViewer pdf.js côté client** (`frontend/src/components/PdfViewer.jsx`) :
+  action « Visualiser » sur les PDF de la liste (`DocumentsTable`), rendu
+  page à page (canvas), zoom, navigation, chargement authentifié via
+  `authFetch` (Bearer → blob), cleanup `AbortController` + `destroy` au
+  démontage et au changement de document.
+- **Snippets Meilisearch** dans les résultats : `_formatted` (highlight
+  `<mark>` + crop 30 mots) recopié en `hit.snippet` par le backend
+  (`attach_snippet`, transport épinglé par tests), rendu littéral côté front
+  (split sur les balises, jamais `dangerouslySetInnerHTML`).
+- **Surlignage des occurrences** du terme recherché dans le viewer :
+  normalisation NFD/sans diacritiques + `indexOf`, overlays canvas, cache
+  texte par document, cap 200 pages.
+- **nginx : location `.mjs`** placée AVANT la regex assets (worker pdf.js
+  servi en `application/javascript`, tier immutable — asset haché) ;
+  parité appliquée à `nginx-ssl.conf` (HTTPS).
+
+### 🐞 Correctifs (retours utilisateur 28/11/2026)
+
+- **Tableau de bord : total documents à 0 permanent** — la carte lisait
+  `total` sur la liste, champ disparu du contrat keyset (vague 2, spec
+  §3.2). Nouvelle route `GET /api/documents/stats` : compteur SQL dédié,
+  mêmes filtres que la liste (`build_documents_filters` partagé),
+  cloisonnement fail-closed identique (`Some([])` → 0 sans requête) ;
+  test d'intégration dédié (`stats_counts_documents_by_status`), doc
+  `docs/API.md` (« Compter les documents »). La liste ne ré-embarque PAS
+  de total (contrat intact, épinglé par test).
+- **Recherche : faux positifs typo** (« marie » matchait « matière » :
+  défaut Meili 1 typo dès 5 caractères + préfixe du dernier mot →
+  `matiè` à distance 1) — `typoTolerance.minWordSizeForTypos.oneTypo`
+  5 → 7 dans `meili.rs::ensure_settings` (vérifié sur index jetable :
+  vrai « Marie » toujours trouvé, « matière » toujours atteignable).
+- **Viewer : message 404 explicite** quand le fichier est absent du
+  volume (« Fichier introuvable sur le serveur — le document doit être
+  re-déposé ») au lieu du générique « Chargement impossible (erreur
+  404) ». Cause terrain : `GED_STORAGE_DIR` pointait sur un répertoire
+  volatile vidé — les déploiements doivent viser un chemin persistant.
+
+---
+
 ## [0.7.1] - 27 novembre 2026
 
 ### 🖥️ Affichage des notifications Hub (feuille CSS du socle)
