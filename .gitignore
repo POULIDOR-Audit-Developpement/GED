@@ -126,3 +126,6 @@ socle
 
 # Build Cargo (backend Rust — target/ jamais commité)
 backend/target/
+
+# Artefacts de session OpenChamber (screenshots, état local)
+.openchamber/
