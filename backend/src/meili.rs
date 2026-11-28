@@ -122,12 +122,24 @@ impl MeiliClient {
             }
         }
         let settings_path = format!("/indexes/{}/settings", self.index);
+        // Typo tolerance (retour utilisateur 28/11/2026) : les défauts Meili
+        // (1 typo dès 5 caractères + préfixe sur le dernier mot de requête)
+        // font matcher « marie » ≈ « matiè » préfixe de « matière »
+        // (distance 1 : substitution r→t) — un GED porte des noms propres
+        // courts (« Marie ») où le faux positif est pire que la typo ratée.
+        // `oneTypo=7` (validé sur index jetable le 28/11/2026 : « marie » ne
+        // matche plus « matière », matche toujours un vrai « Marie Dupont » ;
+        // « matière » reste atteignable) ; `twoTypos=9` = défaut inchangé.
         let response = self
             .request(reqwest::Method::PATCH, &settings_path)
             .json(&json!({
                 "searchableAttributes": ["titre", "filename", "person_name", "text_content"],
                 "filterableAttributes": FILTERABLE_ATTRIBUTES,
                 "sortableAttributes": ["created_at", "date_fin"],
+                "typoTolerance": {
+                    "enabled": true,
+                    "minWordSizeForTypos": { "oneTypo": 7, "twoTypos": 9 },
+                },
             }))
             .send()
             .await

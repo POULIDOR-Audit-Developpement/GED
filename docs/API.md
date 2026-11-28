@@ -661,6 +661,31 @@ concurrentes — la fenêtre avance sur le curseur, pas sur un rang) :
 > du dernier item rendu + son `id` (52 caractères, opaque — le front le
 > transmet tel quel).
 
+### Compter les documents
+
+```http
+GET /api/documents/stats
+```
+
+**Rôle minimum** : `user` — cloisonnement domaine appliqué serveur (`0` **sans requête** si aucune habilitation).
+
+Compteur SQL dédié (retour utilisateur 28/11/2026) : la carte « Documents actifs »
+du tableau de bord lisait `total` sur la **liste** — champ disparu du contrat
+keyset (vague 2) → `0` permanent. Le COUNT ne revient PAS dans la liste (coût
+à chaque page + régression « count avalé » historique) : il vit sur cette route,
+qui partage les filtres de la liste (mêmes paramètres que `GET /api/documents`,
+`cursor`/`page_size` exclus — sans objet sur un compteur).
+
+**Paramètres de requête** — mêmes filtres que la liste : `ext_id`, `type_id`,
+`status`, `q`, `meta`, `domain`, `ext_kind` (le dashboard appelle
+`?status=actif`).
+
+**Réponse** `200 OK`
+
+```json
+{ "total": 3 }
+```
+
 ### Rechercher (plein-texte + facettes)
 
 ```http

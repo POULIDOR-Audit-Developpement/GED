@@ -347,7 +347,15 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
         if (cancelled) return
         if (!response.ok) {
           setStatus('error')
-          setErrorMsg(`Chargement impossible (erreur ${response.status})`)
+          // 404 dédié : la ligne SQL existe mais le fichier est absent du
+          // volume (stockage re-pointé / purgé — cas vu le 28/11/2026) ;
+          // « Chargement impossible (erreur 404) » générique n'expliquait
+          // rien. Le bouton Télécharger 404e pareil (même endpoint).
+          setErrorMsg(
+            response.status === 404
+              ? 'Fichier introuvable sur le serveur — le document doit être re-déposé'
+              : `Chargement impossible (erreur ${response.status})`,
+          )
           return
         }
         // Review Focus 3 : le filename ne suffit pas, le Content-Type réel

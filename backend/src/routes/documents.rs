@@ -138,10 +138,12 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 /// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
 /// upload` + marge).
 pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
-    // Lecture (user) : liste, RECHERCHE à facettes (Task 7, route statique
-    // — matchit la priorise sur `/{id}`), détail, download.
+    // Lecture (user) : liste, stats (compteur SQL — le dashboard), RECHERCHE
+    // à facettes (Task 7, route statique — matchit la priorise sur `/{id}`),
+    // détail, download.
     let read = Router::new()
         .route("/api/documents", get(list_documents))
+        .route("/api/documents/stats", get(documents_stats))
         .route("/api/documents/search", get(search_documents))
         .route("/api/documents/{id}", get(document_detail))
         .route("/api/documents/{id}/versions", get(document_versions))
@@ -1571,6 +1573,54 @@ async fn list_documents(
         }))
         .into_response(),
         Err(response) => response,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/stats — compteur SQL (tableau de bord)
+// ---------------------------------------------------------------------------
+
+/// Compteur de documents (retour utilisateur 28/11/2026 : la carte
+/// « Documents actifs » du dashboard lisait `data?.total` sur la liste —
+/// champ DISPARU du contrat keyset pur (vague 2, spec §3.2), donc
+/// `?? 0` en permanence). La liste ne doit PAS re-embarquer un total
+/// (coût COUNT à chaque page + régression « count avalé » historique) :
+/// le compteur vit sur une route dédiée, en un `SELECT count(*)` qui
+/// partage les filtres de la liste via [`build_documents_filters`] —
+/// `?status=actif` (dashboard), et tous les autres filtres de
+/// [`ListQuery`] disponibles (type_id, domain, ext_kind…) pour les
+/// futurs compteurs. Cloisonnement identique à la liste : habilitations
+/// `domains`, `Some([])` → 0 SANS requête (fail-closed).
+async fn documents_stats(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListQuery>,
+    guard: RoleGuard,
+) -> Response {
+    let filters = ListFilters::from_query(&query);
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if let Some(list) = domains.as_ref() {
+        if list.is_empty() {
+            return Json(json!({ "total": 0 })).into_response();
+        }
+    }
+    let mut next_param = 1usize;
+    let (filter, binds) = match build_documents_filters(&filters, domains.as_ref(), &mut next_param)
+    {
+        Ok(built) => built,
+        Err(response) => return response,
+    };
+    // Même WHERE que la liste (JOIN document_types requis par la clause
+    // domaine ; FK 1:1 → aucune multiplication de lignes).
+    let count_sql = format!(
+        "SELECT count(*) FROM documents d \
+         JOIN document_types t ON t.id = d.type_id WHERE {filter}"
+    );
+    match bind_filters(sqlx::query_as::<_, (i64,)>(&count_sql), &binds)
+        .fetch_one(&state.pool)
+        .await
+    {
+        Ok((total,)) => Json(json!({ "total": total })).into_response(),
+        Err(err) => db_error("Statistiques documents", err),
     }
 }
 
