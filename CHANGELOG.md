@@ -1,3 +1,14 @@
+## [0.13.1] - 29 novembre 2026
+
+### 🩹 Retrait du titre et de l'identité user du header de page
+
+- Depuis l'arrivée du Header global socle (0.12.0), le titre « GED »
+  s'affichait en double et l'identité user (sub + rôle) n'apportait
+  rien — retirés ; le Header global fait foi.
+- Le header de page et la navigation d'onglets sont conservés ;
+  `user` retiré du destructuring useAuth (devenu inutilisé).
+  Vérifié : vite build OK, chaînes « · manager » / « · consultation »
+  absentes du bundle, onglets présents.
 ## [0.13.0] - 29 novembre 2026
 
 ### 📥 Dépôt en masse — doublons ignorés, 1000 fichiers
