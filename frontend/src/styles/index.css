@@ -136,3 +136,47 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Shell applicatif — recette canonique HUBCSS (HOW2USE.md) : hub-shell >
+   header global > hub-container. Le header global est HORS périmètre
+   HUBCSS : sa barre (surface, ombre, répartition, empilement mobile) se
+   style ICI, en tokens --hub-* uniquement. Les classes composants du
+   Header socle (header-version, theme-toggle, status-*, btn-*) viennent
+   de '@poulidor/hub-socle/styles.css' (main.jsx) — ne pas les dupliquer. */
+
+.loading {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100dvh;
+  font-size: 1.2rem;
+  color: var(--hub-color-muted);
+}
+
+/* Barre du header global socle — ciblage .hub-shell > header:not(.hub-container).
+   ATTENTION : le header de page inline (<header className="hub-container">,
+   rendu via un fragment) est AUSSI enfant direct de .hub-shell — le sélecteur
+   simple l'aurait restylé (fond, ombre, flex). On l'exclut donc par sa classe. */
+.hub-shell > header:not(.hub-container) {
+  background: var(--hub-color-surface);
+  padding: 15px 20px;
+  box-shadow: var(--shadow-hub);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.hub-shell > header:not(.hub-container) h1 {
+  font-size: var(--hub-font-size-2xl);
+  color: var(--hub-color-accent);
+}
+
+/* Mobile : les groupes du header s'empilent au lieu de déborder
+   horizontalement (le flex space-between compressait les libellés). */
+@media (max-width: 768px) {
+  .hub-shell > header:not(.hub-container) {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+}

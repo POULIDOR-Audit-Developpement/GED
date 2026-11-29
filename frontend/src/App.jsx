@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useAuth, useConfig } from '@poulidor/hub-socle'
-import { LoginPrompt, MessageBanner } from '@poulidor/hub-socle'
+import { LoginPrompt, MessageBanner, MessageArchive } from '@poulidor/hub-socle'
+import Header from '@poulidor/hub-socle/components/Header.jsx'
 import DashboardView from './components/DashboardView'
 import DocumentsView from './components/DocumentsView'
 import DeadlinesView from './components/DeadlinesView'
@@ -38,6 +39,15 @@ function App() {
   // un nonce force la resynchronisation même à q identique.
   const [documentsSeed, setDocumentsSeed] = useState(null) // { filters, nonce }
 
+  // Thème (contrat root.jsx du template de référence) : data-theme sur
+  // <html> + persistance localStorage, bascule par le Header socle.
+  const [theme, setTheme] = useState(() => localStorage.getItem('theme') || 'light')
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+    localStorage.setItem('theme', theme)
+  }, [theme])
+  const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+
   // Garde : onglet Admin perdu si le rôle change en cours de session.
   useEffect(() => {
     if (activeTab === 'admin' && !isAdmin) setActiveTab('dashboard')
@@ -45,7 +55,7 @@ function App() {
 
   if (!config.loaded) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', padding: 48 }}>
+      <div className="loading">
         <p>Chargement de la configuration…</p>
       </div>
     )
@@ -72,6 +82,7 @@ function App() {
 
   return (
     <div className="hub-shell">
+      <Header theme={theme} toggleTheme={toggleTheme} />
       <MessageBanner />
       {!isAuthenticated ? (
         <main className="hub-container">
@@ -141,6 +152,8 @@ function App() {
           </main>
         </>
       )}
+      {/* Messagerie Hub (SSE) — flottants, null si non authentifié */}
+      <MessageArchive />
     </div>
   )
 }
