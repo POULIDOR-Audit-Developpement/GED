@@ -237,3 +237,24 @@ pub async fn classify_document(
         }
     }
 }
+
+/// Trace un événement IA (best-effort : échec → `warn!`, jamais bloquant —
+/// même sémantique que le reste de l'IA). Consumé par
+/// [`classify_document`] (worker, event `suggested`) et par le PUT
+/// documents (events `accepted`/`corrected`/`cleared`).
+pub async fn record_event(pool: &sqlx::PgPool, document_id: &str, event: &str, type_code: Option<&str>) {
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) = sqlx::query(
+        "INSERT INTO ai_events (id, document_id, event, type_code) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&id)
+    .bind(document_id)
+    .bind(event)
+    .bind(type_code)
+    .execute(pool)
+    .await
+    {
+        warn!("🤖 event {event} {document_id} : {err}");
+    }
+}
