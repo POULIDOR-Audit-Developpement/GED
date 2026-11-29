@@ -1022,6 +1022,41 @@ PUT /api/document-types/{id}
 hors enum (« Input should be 'client', 'salarie' or 'both' »), « Code déjà utilisé »,
 `retention_years` hors bornes.
 
+### Documents sans type & `type_ids` par fichier
+
+> Type de document **optionnel** (2026-11-29) : un document peut exister sans
+> aucun type (document « général »).
+
+**Dépôt** — `POST /api/documents` :
+
+| Champ | Sémantique |
+|-------|------------|
+| `type_id` | type unique pour TOUT le lot (historique) · absent = documents sans type |
+| `type_ids` | tableau JSON `[string\|null]` **aligné sur l'ordre des parties `files`** : type par fichier, `null` = fichier sans type · **prioritaire** sur `type_id` · longueur ≠ nombre de fichiers → 422 « autant d'entrées » · JSON invalide → 422 « type_ids invalide » |
+
+**Filtre `sans_type`** — `GET /api/documents?sans_type=true` comme
+`GET /api/documents/search?sans_type=true` : **seul `true` filtre** (toute
+autre valeur ou absence du paramètre = aucun filtre).
+
+**Document sans type** :
+
+- `type_id`, `type_code`, `type_libelle` remontent `null` ;
+- **visible par tous** — aucun cloisonnement domaine ne s'applique, y compris
+  à un user SANS aucune habilitation (accès direct par id) ;
+- `retention_until` reste `null` : jamais purgé automatiquement.
+
+**Édition** — `PUT /api/documents/{id}` : `type_id` absent = inchangé ·
+`null` = efface le type · valeur = change. Un changement de type (modification
+OU vidage) **déclenche la réindexation de recherche** : `search_status`
+repasse à `pending` avec enqueue d'un job extract (miroir
+`POST /api/documents/{id}/reindex` — sans cela le `type_code` indexé dans
+Meili resterait stale : doc vidé invisible du filtre `sans_type=true` en mode
+recherche, déplacement rh↔medicosocial non cloisonné côté recherche).
+
+> **Écart assumé** : l'API n'exige pas `actif=true` sur le type fourni au
+> dépôt/PUT (un type désactivé reste accepté côté serveur) — l'UI filtre les
+> types actifs dans ses sélecteurs.
+
 ### Partage externe (FileTransfert)
 
 Partage M2M d'un document vers le flux FileTransfert `ged-share` (dépendance
