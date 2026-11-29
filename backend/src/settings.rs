@@ -70,6 +70,23 @@ pub struct GedSettings {
     /// Timeout des appels Meilisearch, ms (défaut 2000 — fail-open vers le
     /// repli SQL, spec v2 §7).
     pub meili_timeout_ms: u64,
+    /// Classification IA v1 (design 2026-11-29-ged-ia-classification) :
+    /// classification du type à la première extraction, activée par
+    /// `GED_AI_ENABLED=1` seul (défaut OFF — déploiements sans conteneur
+    /// `ai` inchangés, miroir `ged_worker_enabled` inversé).
+    pub ged_ai_enabled: bool,
+    /// URL du serveur Ollama dédié (réseau interne compose, défaut
+    /// `http://ai:11434`) — API OpenAI-compatible `/v1/chat/completions`.
+    pub ged_ai_url: String,
+    /// Modèle de classification tiré dans le conteneur `ai` (défaut
+    /// `qwen2.5:3b-instruct` — 3B, français correct, ~2 Go Q4).
+    pub ged_ai_model: String,
+    /// Timeout des appels IA, ms (défaut 10000 — best-effort : timeout =
+    /// document sans type, jamais d'échec d'ingestion).
+    pub ged_ai_timeout_ms: u64,
+    /// Taille de l'extrait de texte envoyé au modèle, octets (défaut 4000
+    /// — début du document, suffisant pour la classification).
+    pub ged_ai_max_text_bytes: usize,
 }
 
 impl GedSettings {
@@ -122,6 +139,11 @@ impl GedSettings {
             meili_master_key: get_or(&lookup, "MEILI_MASTER_KEY", ""),
             meili_index: get_or(&lookup, "MEILI_INDEX", "documents"),
             meili_timeout_ms: get_or_parse(&lookup, "MEILI_TIMEOUT_MS", 2000),
+            ged_ai_enabled: get_or(&lookup, "GED_AI_ENABLED", "0") != "0",
+            ged_ai_url: get_or(&lookup, "GED_AI_URL", "http://ai:11434"),
+            ged_ai_model: get_or(&lookup, "GED_AI_MODEL", "qwen2.5:3b-instruct"),
+            ged_ai_timeout_ms: get_or_parse(&lookup, "GED_AI_TIMEOUT_MS", 10_000),
+            ged_ai_max_text_bytes: get_or_parse(&lookup, "GED_AI_MAX_TEXT_BYTES", 4_000),
         }
     }
 }
