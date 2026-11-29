@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Search, UploadCloud } from 'lucide-react'
-import { useApiQuery } from '@poulidor/hub-socle'
+import { useApiQuery, useAuth } from '@poulidor/hub-socle'
 import { isRetentionWarning } from '../lib/format.js'
 import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import BadgeFilter from './BadgeFilter.jsx'
@@ -46,6 +46,21 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // viewer fermé, layout split inactif (la section résultats reste seule).
   const [viewerDoc, setViewerDoc] = useState(null)
   const actions = useDocumentActions()
+  const { authFetch } = useAuth()
+
+  // Dépôt en masse : « Visualiser le doublon » depuis l'avertissement du
+  // dialogue — charge le document existant et l'ouvre dans le viewer
+  // embarqué (le dialogue de dépôt se ferme).
+  const handleViewDocumentById = async (docId) => {
+    setUploadOpen(false)
+    try {
+      const response = await authFetch(`/api/documents/${docId}`)
+      if (!response.ok) return
+      setViewerDoc(await response.json())
+    } catch {
+      // silencieux : l'utilisateur peut réessayer depuis l'avertissement
+    }
+  }
 
   // Seed (recherche globale dashboard / lien depuis une échéance) :
   // remplace les filtres et repart à la page 1.
@@ -286,6 +301,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
         <DocumentUpload
           types={types}
           onClose={() => setUploadOpen(false)}
+          onViewDocument={handleViewDocumentById}
         />
       )}
 

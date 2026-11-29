@@ -423,7 +423,7 @@ async fn put_type_id_resets_ai_flag() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    let item = &body["items"].as_array().expect("tableau nu : {body}")[0];
     assert_eq!(
         item["aiSuggested"],
         json!(false),
@@ -510,7 +510,7 @@ async fn upload_and_list_expose_ai_suggested_false() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    let item = &body["items"].as_array().expect("tableau nu : {body}")[0];
     assert_eq!(item["aiSuggested"], json!(false), "201 : {item}");
     let doc_id = item["id"].as_str().unwrap().to_string();
 

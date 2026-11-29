@@ -1,6 +1,6 @@
 # 📚 Documentation API - HUBapp Template
 
-![Version](https://img.shields.io/badge/version-0.11.0-blue)
+![Version](https://img.shields.io/badge/version-0.13.0-blue)
 Cette documentation décrit tous les endpoints de l'API REST du template HUBapp.
 
 ## 🔗 Accès à la documentation interactive
@@ -589,10 +589,21 @@ POST /api/documents
 > n'est jamais accepté du client) — jamais de document rattaché à une identité
 > non vérifiée.
 
-**Réponse** `201 Created` — tableau nu des `DocumentItem` créés (ordre de dépôt conservé)
+**Réponse** `201 Created` — enveloppe `{items, skipped}` : les `DocumentItem`
+créés (ordre de dépôt conservé) + les fichiers **ignorés** comme doublons de
+contenu (SHA-256, périmètre GLOBAL, vivants uniquement ; intra-lot = premier
+gardé). Un lot 100 % doublon → `items: []` sans erreur.
 
 ```json
-[ { "id": "0d7c2e3a-…", "titre": "Contrat 2026", "search_status": "pending", "…": "…" } ]
+{
+  "items": [ { "id": "0d7c2e3a-…", "titre": "Contrat 2026", "search_status": "pending", "…": "…" } ],
+  "skipped": [
+    { "filename": "copie.pdf", "sha256": "53ea…", "reason": "duplicate_existing",
+      "existing_document_id": "0d7c2e3a-…", "existing_titre": "Contrat 2026" },
+    { "filename": "jumeau.pdf", "sha256": "53ea…", "reason": "duplicate_in_batch",
+      "existing_document_id": null, "existing_titre": null }
+  ]
+}
 ```
 
 **Erreurs possibles**
@@ -601,7 +612,6 @@ POST /api/documents
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » |
-| `409` | `{"detail": "Document identique déjà présent", "existing_document_id": ["id-1", "…"]}` — tout le batch refusé · `{"detail": "Le lot contient des fichiers identiques", "existing_document_id": []}` — deux fichiers identiques DANS le même lot (G12, rien d'écrit) |
 | `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue côté proxy-metier », « Identité non vérifiable : proxy-metier injoignable et identité absente du cache local », « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité externe), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 

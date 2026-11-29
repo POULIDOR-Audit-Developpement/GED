@@ -319,12 +319,12 @@ async fn user_without_domains_sees_nothing() {
     // DEUX sémantiques (review B : Some([]) = ne voit RIEN, même « both »).
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     let (status, body) =
         upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
     let contrat_doc_id =
-        body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+        body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     let nobody = ctx.token_for("u-x", "user");
     let (status, list) = serve(
@@ -444,10 +444,10 @@ async fn rh_cannot_see_medicosocial() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let contrat_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let contrat_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // Doc médico-social DANS la fenêtre échéances (date_fin < today+30) :
     // sans cloisonnement il remonterait dans /api/deadlines pour u-rh.
@@ -665,15 +665,15 @@ async fn list_filters_domain_and_ext_kind() {
     // cloisonnement au dépôt, le test cible la LECTURE).
     let (status, body) = upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "both.pdf", b"a").await;
     assert_eq!(status, 201, "{body}");
-    let both_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let both_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &both_id, "client", "101").await;
     let (status, body) = upload_one(&ctx, &ctx.admin, &rh_id, "rh.pdf", b"b").await;
     assert_eq!(status, 201, "{body}");
-    let rh_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let rh_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &rh_doc_id, "salarie", "202").await;
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     attach_ext(&ctx, &med_doc_id, "client", "103").await;
 
     let rh = ctx.token_for("u-rh", "user");

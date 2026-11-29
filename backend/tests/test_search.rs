@@ -124,7 +124,7 @@ async fn upload_pdf(ctx: &Ctx, bytes: Vec<u8>, titre: Option<&str>) -> String {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    body.as_array().unwrap()[0]["id"]
+    body["items"].as_array().unwrap()[0]["id"]
         .as_str()
         .expect("id du document créé")
         .to_string()

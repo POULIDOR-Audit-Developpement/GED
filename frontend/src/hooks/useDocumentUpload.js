@@ -88,12 +88,13 @@ export function useDocumentUpload({ invalidateKeys = [] } = {}) {
           throw new Error(formatApiError(body?.detail, `Erreur ${xhr.status}`))
         }
 
-        // 201 = tableau nu de DocumentItem (1..n fichiers créés).
-        const created = Array.isArray(body) ? body : body ? [body] : []
+        // 201 = enveloppe {items, skipped} (dépôt en masse, design
+        // 2026-11-29-ged-upload-bulk) : retourner le body BRUT — le
+        // composant consomme items (créés) ET skipped (doublons ignorés).
         for (const key of allInvalidateKeys) {
           queryClient.invalidateQueries({ queryKey: key })
         }
-        return created
+        return body
       } finally {
         setUploading(false)
         setProgress(0)

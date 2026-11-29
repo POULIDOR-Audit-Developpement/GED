@@ -131,7 +131,7 @@ fn qs(raw: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Dédoublonnage sha256 — 409 avant toute écriture, batch refusé entier
+// Dédoublonnage sha256 — doublons IGNORÉS (design 2026-11-29-ged-upload-bulk)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -142,44 +142,50 @@ async fn upload_duplicate_sha256_409() {
     // Premier dépôt → 201.
     let (status, body) = upload_one(&ctx, "premier.pdf", &content, None).await;
     assert_eq!(status, 201, "{body}");
-    let first_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let first_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
-    // Mêmes octets (nom différent) → 409 avec l'id du premier.
+    // Mêmes octets (nom différent) → 201 : ignoré + rapporté, un seul doc.
     let (status, body) = upload_one(&ctx, "second.pdf", &content, None).await;
-    assert_eq!(status, 409, "{body}");
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["items"], json!([]), "{body}");
     assert_eq!(
-        body,
-        json!({
-            "detail": "Document identique déjà présent",
-            "existing_document_id": [first_id],
-        }),
+        body["skipped"][0]["reason"], "duplicate_existing",
         "{body}"
     );
+    assert_eq!(body["skipped"][0]["existing_document_id"], json!(first_id));
 
-    // Un seul document en base (le second n'a PAS été écrit).
+    // Un seul document en base (le second ignoré).
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 1, "rien d'écrit par le 409 : {list}");
+    assert_eq!(list_len(&list), 1, "le doublon ignoré : {list}");
 
-    // Batch : 1 nouveau fichier + 1 doublon → TOUT le batch refusé (le
-    // nouveau non plus n'est pas écrit).
+    // Batch : 1 nouveau fichier + 1 doublon → le nouveau est créé, le
+    // doublon ignoré (le lot n'est plus bloqué).
     let parts = vec![
         file_part("files", "nouveau.pdf", "application/pdf", b"brand-new".to_vec()),
         file_part("files", "doublon.pdf", "application/pdf", content.clone()),
         text_part("type_id", SEED_CONTRAT),
     ];
     let (status, body) = upload_parts(&ctx, &parts).await;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(body["detail"], "Document identique déjà présent", "{body}");
+    assert_eq!(status, 201, "{body}");
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 1, "batch refusé entier : {list}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "le nouveau créé, le doublon ignoré : {body}");
+    assert_eq!(items[0]["filename"], json!("nouveau.pdf"));
+    assert_eq!(body["skipped"].as_array().unwrap().len(), 1, "{body}");
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list_len(&list), 2, "nouveau + premier : {list}");
 
     // Soft delete du premier → le même contenu re-déposable (201).
     let (status, _) = serve(
@@ -195,7 +201,7 @@ async fn upload_duplicate_sha256_409() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 1, "le deleted reste invisible : {list}");
+    assert_eq!(list_len(&list), 2, "le deleted reste invisible : {list}");
 
     ctx.teardown().await;
 }
@@ -213,7 +219,7 @@ async fn metadata_validation() {
     let ok_meta = r#"{"financeur":"CDAD","montant":1500,"imbrique":{"niveau":{"profond":1}}}"#;
     let (status, body) = upload_one(&ctx, "avec-meta.pdf", b"meta", Some(ok_meta)).await;
     assert_eq!(status, 201, "{body}");
-    let item = &body.as_array().unwrap()[0];
+    let item = &body["items"].as_array().unwrap()[0];
     assert_eq!(item["metadata"], json!({
         "financeur": "CDAD",
         "montant": 1500,
@@ -238,7 +244,7 @@ async fn metadata_validation() {
     // Champ metadata absent → null dans l'item.
     let (status, body) = upload_one(&ctx, "sans-meta.pdf", b"vide", None).await;
     assert_eq!(status, 201, "{body}");
-    assert!(body.as_array().unwrap()[0]["metadata"].is_null(), "{body}");
+    assert!(body["items"].as_array().unwrap()[0]["metadata"].is_null(), "{body}");
 
     // Profondeur 4 → 422.
     let (status, body) = upload_one(
@@ -287,8 +293,7 @@ async fn metadata_validation() {
 }
 
 // ---------------------------------------------------------------------------
-// G12 — dédoublonnage INTRA-batch : deux fichiers identiques du même lot →
-// 409 avant toute écriture
+// G12 — dédoublonnage INTRA-batch : le premier gardé, les suivants ignorés
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -296,38 +301,40 @@ async fn upload_intra_batch_duplicate_409() {
     let Some(ctx) = mount(&[]).await else { return };
     let content = b"%PDF-1.4 meme lot deux fois".to_vec();
 
-    // Deux parts `files` avec LES MÊMES octets → 409 message dédié,
-    // existing_document_id vide (rien n'existe en base).
+    // Deux parts `files` avec LES MÊMES octets → 201 : la première est
+    // gardée, la seconde ignorée (`duplicate_in_batch`).
     let parts = vec![
         file_part("files", "copie-a.pdf", "application/pdf", content.clone()),
         file_part("files", "copie-b.pdf", "application/pdf", content.clone()),
         text_part("type_id", SEED_CONTRAT),
     ];
     let (status, body) = upload_parts(&ctx, &parts).await;
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "detail": "Le lot contient des fichiers identiques",
-            "existing_document_id": [],
-        }),
-        "{body}"
-    );
+    assert_eq!(status, 201, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["filename"], json!("copie-a.pdf"));
+    let skipped = body["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{body}");
+    assert_eq!(skipped[0]["filename"], json!("copie-b.pdf"));
+    assert_eq!(skipped[0]["reason"], json!("duplicate_in_batch"));
 
-    // RIEN écrit : ni en base, ni sur le volume (aucun temporaire résiduel).
+    // Un seul doc en base, un seul fichier sur le volume (l'ignoré n'a
+    // jamais été persisté).
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 0, "rien d'écrit : {list}");
+    assert_eq!(list_len(&list), 1, "un seul doc : {list}");
     let volume = std::fs::read_dir(
         std::path::Path::new(&ctx.state.cfg.uploads_dir),
     )
     .expect("uploads dir lisible")
     .filter_map(|entry| entry.ok())
     .count();
-    assert_eq!(volume, 0, "aucun fichier écrit sur le volume");
+    // Racine du volume = l'arbo du doc CONSERVÉ (general/none/contrat/…) ;
+    // l'ignoré n'a jamais été persisté (aucun fichier à lui).
+    assert_eq!(volume, 1, "l'arbo du conservé seul à la racine : {volume} entrées");
 
     ctx.teardown().await;
 }
@@ -383,7 +390,7 @@ async fn list_meta_filter() {
     let (status, body) =
         upload_one(&ctx, "cdad.pdf", b"a", Some(r#"{"financeur":"CDAD","ville":"Lyon"}"#)).await;
     assert_eq!(status, 201, "{body}");
-    let cdad_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let cdad_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     let (status, _) =
         upload_one(&ctx, "autre.pdf", b"b", Some(r#"{"financeur":"Departement"}"#)).await;
     assert_eq!(status, 201);
@@ -438,7 +445,7 @@ async fn statuses_four_states() {
     let Some(ctx) = mount(&[]).await else { return };
     let (status, body) = upload_one(&ctx, "statuts.pdf", b"s", None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // Cycle des 4 états via PATCH.
     for wanted in ["brouillon", "en_attente_signature", "actif", "archive"] {
@@ -522,7 +529,7 @@ async fn put_retention_prolongation() {
     let Some(ctx) = mount(&[]).await else { return };
     let (status, body) = upload_one(&ctx, "prolonge.pdf", b"p", None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // retention_until absent à l'upload (aucun hook ici — Task 5).
     let (_, body) = serve(

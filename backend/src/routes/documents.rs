@@ -806,6 +806,123 @@ async fn upload_documents(
         None => None,
     };
 
+    // ---- 3ter. Doublons ignorés (design 2026-11-29-ged-upload-bulk) :
+    //         marquage single-pass AVANT les validations de type — un
+    //         fichier ignoré ne sera jamais déposé : valider SON type
+    //         (404/422/403) ne servirait qu'à bloquer le sous-lot pour
+    //         rien (fail-closed préservé pour les conservés). Périmètre
+    //         GLOBAL, vivants uniquement (un contenu purgé RGPD se
+    //         redépose). Ordre du marquage, fichier par fichier :
+    //         (1) hash déjà conservé DANS le lot → `duplicate_in_batch`
+    //         (le premier gardé fait foi) ; (2) hash vivant en base →
+    //         `duplicate_existing` (id + titre du doc existant) ;
+    //         (3) sinon conservé. Best-effort : temporaires des ignorés
+    //         supprimés par drop, pas de rename ni d'INSERT.
+    let mut conserved_hashes: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let all_hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
+    // Habilitations du déposant (revue I1) : le titre/id du doublon existant
+    // n'est divulgué QUE si le document est visible dans son périmètre
+    // (fail-closed, miroir ensure_document_allowed / step 6bis).
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let mut existing_by_hash: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    if !all_hashes.is_empty() {
+        let rows = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+            "SELECT d.sha256, d.id, d.titre, t.domain FROM documents d \
+             LEFT JOIN document_types t ON t.id = d.type_id \
+             WHERE d.sha256 = ANY($1) AND d.deleted_at IS NULL \
+             ORDER BY d.created_at",
+        )
+        .bind(&all_hashes)
+        .fetch_all(&state.pool)
+        .await;
+        match rows {
+            Ok(rows) => {
+                for (sha, id, titre, domain) in rows {
+                    existing_by_hash
+                        .entry(sha.clone())
+                        .or_insert((id, titre, domain));
+                }
+            }
+            Err(err) => return db_error("Dédoublonnage upload", err),
+        }
+    }
+    let mut skipped: Vec<Value> = Vec::new();
+    let mut conserved_idx: Vec<usize> = Vec::new();
+    // Mode VERSION (parent_document_id) : AUCUN dédoublonnage — un avenant
+    // au contenu identique au parent est un acte archivistique volontaire
+    // (nouvelle version), pas un doublon (ruling : revue de design).
+    let dedup_active = parent_id.is_none();
+    for (idx, file) in files.iter().enumerate() {
+        if dedup_active && !conserved_hashes.insert(file.sha256.as_str()) {
+            skipped.push(json!({
+                "filename": file.filename,
+                "sha256": file.sha256,
+                "reason": "duplicate_in_batch",
+                "existing_document_id": Value::Null,
+                "existing_titre": Value::Null,
+            }));
+            continue;
+        }
+        if dedup_active {
+            if let Some((id, titre, domain)) = existing_by_hash.get(file.sha256.as_str()) {
+                // Revue I1 : id/titre divulgués seulement si le doublon est
+                // VISIBLE (domaine NULL/both ou habilité) — sinon l'entrée
+                // reste (le fichier est bien ignoré) mais ne révèle rien.
+                let visible = domain
+                    .as_deref()
+                    .map(|d| type_allowed(domains.as_ref(), d))
+                    .unwrap_or(true);
+                skipped.push(json!({
+                    "filename": file.filename,
+                    "sha256": file.sha256,
+                    "reason": "duplicate_existing",
+                    "existing_document_id": if visible { json!(id) } else { Value::Null },
+                    "existing_titre": if visible { json!(titre) } else { Value::Null },
+                }));
+                continue;
+            }
+        }
+        conserved_idx.push(idx);
+    }
+    drop(conserved_hashes);
+    // Retrait des entrées `type_ids` des ignorés (aligné sur l'ordre
+    // d'arrivée) — SI le JSON est parsable ; sinon le brut passe tel quel
+    // et `build_per_file_types` répondra le 422 historique (requête
+    // malformée, miroir du comportement existant). Le retrait ne s'applique
+    // QUE si le tableau est ALIGNÉ sur les fichiers d'origine (sinon on
+    // laisse le brut : le 422 « longueur » historique doit survivre).
+    if (!conserved_idx.is_empty() || !skipped.is_empty()) && dedup_active {
+        if let Some(raw) = fields.get("type_ids") {
+            if let Ok(parsed) =
+                serde_json::from_str::<Vec<Option<String>>>(raw)
+            {
+                if parsed.len() == all_hashes.len() {
+                    let kept: Vec<Option<String>> = conserved_idx
+                        .iter()
+                        .map(|&i| parsed[i].clone())
+                        .collect();
+                    if let Ok(serialized) = serde_json::to_string(&kept) {
+                        fields.insert("type_ids".to_string(), serialized);
+                    }
+                }
+            }
+        }
+    }
+    // Reconstruction : seuls les conservés suivent (le temporaire des
+    // ignorés est supprimé par drop de `TempPath`).
+    let mut conserved_files: Vec<UploadFile> = Vec::with_capacity(conserved_idx.len());
+    {
+        let conserved_set: std::collections::HashSet<usize> =
+            conserved_idx.iter().copied().collect();
+        for (idx, file) in files.into_iter().enumerate() {
+            if conserved_set.contains(&idx) {
+                conserved_files.push(file);
+            }
+            // else : drop de `file` supprime le temporaire.
+        }
+    }
+    let files = conserved_files;
+
     // ---- 4. Types par fichier (design 2026-11-29-ged-generalisation) :
     //         `type_ids` prioritaire sur `type_id` (rétro-compat), aucun
     //         champ → lot SANS type. Puis lecture des types DISTINCTS
@@ -937,49 +1054,10 @@ async fn upload_documents(
         }
     }
 
-    // ---- 6ter. Dédoublonnage sha256 (Task 4 v2) : TOUT le batch est refusé
-    //         (409) si UN hash existe déjà en base (non soft-deleted) —
-    //         vérifié AVANT toute écriture de fichier/INSERT (décision
-    //         contrôleur : jamais de fichiers persistés puis annulés).
-    //         6quater (G12) : le DÉDOUBLONNAGE INTRA-batch est vérifié au
-    //         même endroit — deux fichiers identiques DANS le lot → 409
-    //         dédié avant toute écriture.
-    let mut seen_in_batch: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if files
-        .iter()
-        .any(|file| !seen_in_batch.insert(file.sha256.as_str()))
-    {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({
-                "detail": "Le lot contient des fichiers identiques",
-                "existing_document_id": [],
-            })),
-        )
-            .into_response();
-    }
-    let hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
-    let duplicates = sqlx::query_as::<_, (String,)>(
-        "SELECT id FROM documents WHERE sha256 = ANY($1) AND deleted_at IS NULL",
-    )
-    .bind(&hashes)
-    .fetch_all(&state.pool)
-    .await;
-    match duplicates {
-        Ok(rows) if !rows.is_empty() => {
-            let existing: Vec<String> = rows.into_iter().map(|(id,)| id).collect();
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "detail": "Document identique déjà présent",
-                    "existing_document_id": existing,
-                })),
-            )
-                .into_response();
-        }
-        Ok(_) => {}
-        Err(err) => return db_error("Dédoublonnage upload", err),
-    }
+    // ---- 6ter/6quater SUPPRIMÉS (design 2026-11-29-ged-upload-bulk) : le
+    //         dédoublonnage se fait EN TÊTE (---- 3ter, marquage skip) —
+    //         un doublon n'est plus un 409 mais un fichier ignoré, rapporté
+    //         dans la réponse 201.
 
     // ---- 7. Écriture finale (chemin serveur confiné, spec §8) + INSERT.
     //         FIX I-1 : la taille par fichier a DÉJÀ été appliquée pendant
@@ -1169,9 +1247,10 @@ async fn upload_documents(
         created_ids.push(doc_id);
     }
 
-    // ---- 9. 201 = tableau nu des DocumentItem créés (relecture LEFT JOIN :
-    //         type_* NULL pour les documents sans type), ordre de dépôt
-    //         conservé.
+    // ---- 9. 201 = enveloppe {items, skipped} (design 2026-11-29-ged-
+    //         upload-bulk) : les documents créés (relecture LEFT JOIN,
+    //         ordre de dépôt conservé) + les fichiers ignorés (doublons,
+    //         marquage ---- 3ter).
     let rows = sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = ANY($1)"
     ))
@@ -1187,7 +1266,11 @@ async fn upload_documents(
                 .filter_map(|id| by_id.get(id.as_str()).copied())
                 .map(document_item_json)
                 .collect();
-            (StatusCode::CREATED, Json(json!(items))).into_response()
+            (
+                StatusCode::CREATED,
+                Json(json!({"items": items, "skipped": skipped})),
+            )
+                .into_response()
         }
         Err(err) => db_error("Relecture documents créés", err),
     }
