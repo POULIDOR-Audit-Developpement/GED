@@ -1385,16 +1385,17 @@ fn build_documents_filters(
          AND (${pattern_i}::text IS NULL OR d.titre ILIKE ${pattern_i} \
          OR d.filename ILIKE ${pattern_i} \
          OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE ${pattern_i}) \
-         AND (${sans_type_i}::text IS NULL OR (${sans_type_i}::text = 'true' \
-         AND d.type_id IS NULL))"
+         AND (${sans_type_i}::text IS DISTINCT FROM 'true' \
+         OR d.type_id IS NULL)"
     );
     let mut binds = vec![
         FilterValue::Text(filters.ext_id.clone()),
         FilterValue::Text(filters.type_id.clone()),
         FilterValue::Text(filters.status.clone()),
         FilterValue::Text(pattern),
-        // Filtre « sans type » (design 2026-11-29) : texte brut, actif
-        // uniquement sur la valeur `true`.
+        // Filtre « sans type » (design 2026-11-29, ruling C1) : actif
+        // UNIQUEMENT sur la valeur `true` — absent ou toute autre valeur
+        // (p.ex. `false`) = aucun filtre (`IS DISTINCT FROM` couvre NULL).
         FilterValue::Text(filters.sans_type.clone()),
     ];
 

@@ -253,6 +253,20 @@ async fn list_sans_type_filter() {
     assert_eq!(items.len(), 1, "un seul doc sans type : {list}");
     assert!(items[0]["type_id"].is_null(), "{list}");
 
+    // Ruling C1 : absent ou ≠ 'true' = AUCUN filtre — sans_type=false →
+    // les 2 documents, même résultat que sans le paramètre.
+    let (status, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?sans_type=false", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(
+        list["items"].as_array().unwrap().len(),
+        2,
+        "sans_type=false : aucun filtre : {list}"
+    );
+
     // Sans filtre → les 2 documents.
     let (status, list) = serve(
         ctx.router.clone(),
