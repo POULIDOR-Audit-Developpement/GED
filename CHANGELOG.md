@@ -1,3 +1,33 @@
+## [0.10.0] - 29 novembre 2026
+
+### 🤖 Tableau de bord IA admin
+
+- **Onglet « IA » dans l'Admin** (garde ADMIN, 4e position) — vue
+  consultative 100 % HUBCSS :
+  - **Statut du service IA** : conteneur Ollama up/down + latence (sonde
+    best-effort de l'api sous 2 s, jamais 500), modèles chargés (nom, VRAM,
+    expiration keep-alive) et disponibles, modèle de classification actif ;
+    `GED_AI_ENABLED=0` → réponse immédiate sans sonde ;
+  - **Classification** : documents en attente de validation, suggestions
+    posées, corrigées, **vrai taux d'acceptation**, qualité par type
+    (badges ≥ 80 % vert / sinon orange).
+- **Migration 008 `ai_events`** (additive, CASCADE sur suppression) :
+  historique des événements — `suggested` (worker à la classification
+  réussie), `accepted` / `corrected` / `cleared` (première modification
+  humaine du type via PUT ; le type_code tracé est l'ANCIEN pour
+  accepted/cleared, le NOUVEAU pour corrected). Écriture best-effort
+  (jamais bloquante). Sauvegarde/restauration Hub automatique (découverte
+  information_schema).
+- **Endpoints ADMIN** `GET /api/admin/ai/status` et `GET /api/admin/ai/stats`
+  (garde ADMIN front/back) : tous les comptes portent sur les documents
+  vivants uniquement (`deleted_at IS NULL`) ; erreur SQL → 500
+  `detail_response` (convention endpoints DB — revue I1 : jamais de zéros
+  fabriqués) ; le « jamais 500 » reste réservé à la sonde Ollama.
+- Front : pas de polling automatique (chargement à l'ouverture + bouton
+  Actualiser) ; `package-lock` resynchronisé sur 0.9.0 (dérive pré-
+  existante). Validé : suite 196/196 DB réelle, cycle Docker (migration
+  008 au boot), revue finale indépendante (0 critical après correctif I1).
+
 ## [0.9.0] - 29 novembre 2026
 
 ### 🗂️ GED générique — types optionnels et aperçu images
