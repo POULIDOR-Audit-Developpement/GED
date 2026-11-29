@@ -1,3 +1,20 @@
+## [0.12.0] - 29 novembre 2026
+
+### ✨ Shell socle complet — Header version/dark mode/déconnexion
+
+- `App.jsx` : Header socle (`components/Header.jsx`) en premier enfant de
+  `.hub-shell` — badge version, statut Hub, dark mode persisté
+  (`data-theme` + localStorage), Connexion/Déconnexion ; MessageArchive
+  en flottant. Vues GED (dashboard, documents, échéances, admin) et header
+  de page inline inchangés.
+- `styles/index.css` : barre du header global ciblée
+  `.hub-shell > header:not(.hub-container)` — le header de page inline
+  (`<header className="hub-container">`, rendu via fragment) est aussi
+  enfant direct de `.hub-shell` et doit rester intact ; `.loading`.
+  Tokens `--hub-*` uniquement.
+- `main.jsx` inchangé (contrat CSS `styles.css` déjà importé).
+- Parité HUBapp_TEMPLATE_base (routes/root.jsx). Vérifié : npm ci + vite
+  build OK (1657 modules).
 ## [0.11.0] - 29 novembre 2026
 
 ### 🧱 Socle 2.41.0 (fork template Rust)
