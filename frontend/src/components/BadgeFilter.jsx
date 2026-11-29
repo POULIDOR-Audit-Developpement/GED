@@ -1,14 +1,15 @@
 // Filtres badges cliquables et COMBINABLES (spec §6 + v2 §5, pattern
-// badge-search du parc) : type de document, statut de cycle de vie (4 états
-// v2), domaine RH/Médico-social et identité client/salarié (ext_kind —
+// badge-search du parc) : type de document (dont « Sans type » — v3 Task 6,
+// type nullable), statut de cycle de vie (4 états v2), domaine
+// RH/Médico-social et identité client/salarié (ext_kind —
 // Task 9 : plus de chip fiche, les documents portent leur identité en
 // ext_kind/ext_id) — combinés avec la recherche q côté serveur.
 //
 // DEUX MODES :
 // - liste v1 (facets absent) : GET /api/documents — filtres type_id +
-//   ext_kind + status actif/archive, pas de domaine (endpoint v1 ne
-//   l'accepte pas) + chip « Bientôt purgeables » (v2 §9/§11, review finale
-//   I5 : FILTRE CLIENT sur les items de la page affichée via
+//   sans_type + ext_kind + status actif/archive, pas de domaine (endpoint
+//   v1 ne l'accepte pas) + chip « Bientôt purgeables » (v2 §9/§11, review
+//   finale I5 : FILTRE CLIENT sur les items de la page affichée via
 //   isRetentionWarning — l'endpoint n'a pas de filtre rétention serveur ;
 //   la limite est documentée en title) ;
 // - recherche v2 (facets = facetDistribution de /api/documents/search, mode
@@ -73,7 +74,8 @@ export default function BadgeFilter({
   const reset = () => onFiltersChange({ q: filters.q })
 
   const hasActive = Boolean(
-    filters.type_id || filters.status || filters.domain || filters.ext_kind || filters.retention_warning
+    filters.type_id || filters.status || filters.domain || filters.ext_kind ||
+      filters.retention_warning || filters.sans_type
   )
   const actifTypes = types.filter((type) => type.actif)
 
@@ -138,6 +140,17 @@ export default function BadgeFilter({
           Bientôt purgeables
         </button>
       )}
+
+      {/* v3 Task 6 : documents sans type (type nullable) — devant les
+          badges de type ; sans_type=true côté API (liste ET recherche). */}
+      <button
+        type="button"
+        className="hub-badge hub-search-badge ged-filter-badge"
+        aria-pressed={Boolean(filters.sans_type)}
+        onClick={() => onFiltersChange({ ...filters, sans_type: filters.sans_type ? undefined : true })}
+      >
+        Sans type
+      </button>
 
       {actifTypes.map((type) => (
         <button

@@ -16,8 +16,10 @@ import { formatDate, formatDateTime, todayISO } from '../lib/format.js'
 // « Type incohérent ».
 //
 // Sémantique backend (dual_option) : champ ABSENT = inchangé, null = remis à
-// NULL. Le formulaire envoie donc null (jamais "") pour les dates vides.
-// Cohérence type/kind re-validée côté serveur. Historique des partages
+// NULL. Le formulaire envoie donc null (jamais "") pour les dates vides —
+// et pour type_id quand « Sans type » est explicitement choisi (v3 Task 6 ;
+// inchangé depuis le montage = omis, voir initialTypeId). Cohérence
+// type/kind re-validée côté serveur. Historique des partages
 // FileTransfert (Task 11) : GET /api/ft-shares?document_id= affiché en
 // lecture seule si le document a déjà été partagé ; l'ENVOI arrive en
 // Task 12 (ShareFtDialog).
@@ -82,11 +84,17 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const [dateDebut, setDateDebut] = useState(doc.date_debut ?? '')
   const [dateFin, setDateFin] = useState(doc.date_fin ?? '')
   const [notes, setNotes] = useState(doc.notes ?? '')
-  // Hit /search dont le type_code est introuvable dans la liste des types →
-  // type_id non résolu (« ») : le select affiche le placeholder « — »
-  // (disabled, sinon il montrerait silencieusement la 1re option) et le
-  // PUT omet type_id (absent = inchangé côté backend).
-  const [typeId, setTypeId] = useState(doc.type_id ?? '')
+  // v3 Task 6 : type nullable — référence « inchangé » mémorisée au
+  // montage : le PUT n'envoie type_id QUE si l'utilisateur a changé le
+  // select (inchangé = omis → jamais d'effacement accidentel) ; « Sans
+  // type » choisi explicitement part en null (efface le type, contrat
+  // backend Task 3).
+  // Nuance hit /search dont le type_code est introuvable dans la liste des
+  // types → type_id non résolu ('') : le select affiche « Sans type » sans
+  // que ce soit un choix de l'utilisateur — le PUT reste omis tant que le
+  // select n'est pas touché (inchangé = inchangé côté backend).
+  const initialTypeId = doc.type_id ?? ''
+  const [typeId, setTypeId] = useState(initialTypeId)
   const [status, setStatus] = useState(doc.status ?? 'actif')
   const [retentionUntil, setRetentionUntil] = useState(doc.retention_until ?? '')
   // Backend PUT strict-future (422 « doit être une date future ») : la clé
@@ -170,9 +178,11 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
       id: doc.id,
       body: {
         titre: titre.trim(),
-        // Type non résolu (« — ») : type_id OMITTED (absent = inchangé —
-        // on ne remplace jamais le type existant par une valeur devinée).
-        ...(typeId ? { type_id: typeId } : {}),
+        // v3 Task 6 : type_id envoyé SEULEMENT si l'utilisateur a changé le
+        // select (inchangé = omis — on ne remplace jamais le type par une
+        // valeur non demandée) ; '' = « Sans type » → null explicite
+        // (efface le type, contrat backend Task 3).
+        ...(typeId !== initialTypeId ? { type_id: typeId || null } : {}),
         date_debut: dateDebut || null,
         date_fin: dateFin || null,
         notes: notes.trim() || null,
@@ -241,17 +251,13 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
           </div>
 
           <label className="hub-field">
-            <span className="hub-label">Type de document *</span>
+            <span className="hub-label">Type de document</span>
             <select className="hub-select" value={typeId} onChange={(event) => setTypeId(event.target.value)}>
-              {/* Placeholder : présent et sélectionné quand le type du hit
-                  /search est introuvable dans la liste (sinon le select
-                  tomberait visuellement sur la 1re option) — disabled,
-                  jamais re-sélectionnable. */}
-              {!typeId && (
-                <option value="" disabled>
-                  —
-                </option>
-              )}
+              {/* v3 Task 6 : « Sans type » TOUJOURS rendu et sélectionnable
+                  (type nullable) — choisi explicitement, il part en null au
+                  PUT (efface le type) ; inchangé depuis le montage = omis
+                  (voir initialTypeId). */}
+              <option value="">Sans type</option>
               {allowedTypes.map((type) => (
                 <option key={type.id} value={type.id}>
                   {type.libelle} ({type.applies_to === 'both' ? 'tous' : KIND_LABELS[type.applies_to]})

@@ -21,7 +21,8 @@ import PdfViewer from './PdfViewer.jsx'
 //   chip « Recherche dégradée » DISCRÈTE quand le repli SQL est actif
 //   (degraded:true — ruling 1, jamais de bannière pleine largeur).
 // Filtres combinables : type (id canonique, résolu en type_code en mode
-// recherche), statut 4 états, domaine (recherche uniquement), identité
+// recherche), « sans type » (sans_type=true côté API, liste ET recherche —
+// v3 Task 6), statut 4 états, domaine (recherche uniquement), identité
 // client/salarié (ext_kind — Task 9 : plus de filtre fiche, le chip
 // libellé lit personName depuis les items côté tableau), et « Bientôt
 // purgeables » (liste uniquement, v2 §9/§11 : FILTRE CLIENT sur
@@ -31,7 +32,7 @@ import PdfViewer from './PdfViewer.jsx'
 // Actions par ligne : télécharger, modifier, archiver/désarchiver,
 // supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
 export default function DocumentsView({ canWrite, searchSeed }) {
-  const [filters, setFilters] = useState({}) // { q, type_id, domain, status, ext_kind, retention_warning }
+  const [filters, setFilters] = useState({}) // { q, type_id, sans_type, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
   // Pagination keyset (vague 2 Task 7, mode liste uniquement) : pile de
@@ -111,6 +112,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           domain: listFilters.domain,
           status: listFilters.status,
           ext_kind: listFilters.ext_kind,
+          // v3 Task 6 : documents sans type (chaîne 'true', liste ET
+          // recherche — absent sinon, aucun filtre).
+          sans_type: listFilters.sans_type ? 'true' : undefined,
           page,
           page_size: 20,
         }
@@ -118,6 +122,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           type_id: listFilters.type_id,
           status: listFilters.status,
           ext_kind: listFilters.ext_kind,
+          sans_type: listFilters.sans_type ? 'true' : undefined,
           // Keyset vague 2 (§3.1) : le param `page` a disparu de l'API
           // liste ; curseur absent = première page. (q n'est pas envoyé :
           // non vide ⇒ mode recherche.)

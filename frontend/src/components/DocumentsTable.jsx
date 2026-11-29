@@ -111,7 +111,8 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td>
-                  <span className="hub-badge hub-badge--pill">{doc.type_libelle}</span>
+                  {/* v3 Task 6 : type nullable — badge « Sans type » quand null. */}
+                  <span className="hub-badge hub-badge--pill">{doc.type_libelle || 'Sans type'}</span>
                 </td>
                 <td>
                   {doc.date_fin ? (
