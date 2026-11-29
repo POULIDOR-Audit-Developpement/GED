@@ -1112,6 +1112,8 @@ POST   /api/admin/domains                # créer une habilitation (ADMIN)
 DELETE /api/admin/domains/{sub}/{domain} # retirer une habilitation (ADMIN)
 POST   /api/admin/search/reindex         # rebuild complet de l'index (ADMIN)
 GET    /api/admin/purge-log              # journal des purges RGPD (ADMIN)
+GET    /api/admin/ai/status              # statut du conteneur IA (ADMIN)
+GET    /api/admin/ai/stats               # stats de classification IA (ADMIN)
 ```
 
 **GET /api/admin/domains** → tableau nu trié `(sub, domain)` :
@@ -1136,6 +1138,46 @@ pousse **tous** les documents actifs par lots de 500 (texte tronqué à
 `GED_TEXT_MAX_BYTES` comme le worker). → `200 {"message": "42 documents réindexés"}` ·
 `500 « Recherche indisponible » / « Réindexation impossible »` (Meili HS — les
 recherches restent en repli SQL dégradé).
+
+**GET /api/admin/ai/status** — statut du conteneur IA (Ollama, réseau interne), sonde
+best-effort sous 2 s : **jamais 500** (injoignable → 200 + `up:false`). `enabled=false`
+→ réponse immédiate sans sonde. Tables consommées : aucune (lecture Ollama + config).
+
+```json
+{
+  "enabled": true,
+  "model": "qwen2.5:3b-instruct",
+  "container": { "up": true, "latency_ms": 12 },
+  "loaded": [
+    { "name": "qwen2.5:3b-instruct", "size_vram_bytes": 2946822144, "expires_in_seconds": 1680 }
+  ],
+  "available": [
+    { "name": "qwen2.5:3b-instruct", "size_bytes": 1929912432 },
+    { "name": "qwen2.5vl:7b", "size_bytes": 6442450944 }
+  ]
+}
+```
+
+**GET /api/admin/ai/stats** — agrégats de classification (migration 008 `ai_events`).
+**Tous les comptes portent sur les documents vivants uniquement**
+(`deleted_at IS NULL`) ; `acceptance_rate` = accepted/(accepted+corrected),
+`null` si aucune décision.
+
+```json
+{
+  "documents": { "pending": 3, "untyped": 1, "total": 42 },
+  "events": { "suggested": 23, "accepted": 17, "corrected": 3, "cleared": 1, "acceptance_rate": 0.85 },
+  "by_type": [
+    { "type_code": "facture", "suggested": 9, "accepted": 8, "corrected": 1 },
+    { "type_code": "contrat", "suggested": 8, "accepted": 7, "corrected": 1 }
+  ]
+}
+```
+
+Événements tracés : `suggested` (worker, classification réussie), `accepted`
+(PUT même type que suggéré), `corrected` (PUT autre type — code NOUVEAU tracé),
+`cleared` (PUT vidage — code ANCIEN tracé). Un PUT sans `type_id` ne trace rien ;
+l'écriture est best-effort (jamais bloquante).
 
 **GET /api/admin/purge-log** — `?page=1&page_size=20` (cap 100) :
 
