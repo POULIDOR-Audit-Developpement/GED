@@ -1,3 +1,20 @@
+## [0.11.0] - 29 novembre 2026
+
+### 🧱 Socle 2.41.0 (fork template Rust)
+
+- **Pin socle** : `APP_SOCLE_TARGET` 2.38.0 → 2.41.0 (`.env.example` + `.env`,
+  clé socle uniquement) — déclaré au runtime via `/api/health/detailed`
+  (`socle_version`). Le mécanisme fork est inchangé : crate `hub-client`
+  vendored (backend/hub-client), snapshot socle/ resynchronisé.
+- **Parité crate vérifiée** : la crate vendored 0.1.0 est fonctionnellement
+  en sync avec HUBsocle/rust HEAD (tmp unique inter-conteneurs + register
+  idempotent déjà vendored par fff7321/c5ad9d7) ; seuls des commentaires
+  (neutralisation OSS 338180c) et le défaut local `HUB_TRANSFERT_SLUG`
+  (file-transfert) diffèrent — écrasement non effectué, adaptations locales
+  préservées.
+- Aucun changement de code : pas de rebuild d'image requis (env de
+  conteneurs mise à jour via compose).
+
 ## [0.10.0] - 29 novembre 2026
 
 ### 🤖 Tableau de bord IA admin
