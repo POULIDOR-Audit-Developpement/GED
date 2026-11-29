@@ -12,8 +12,8 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    apply_app_migrations, fresh_pool, generate_key, grant_domains, mount_meili,
-    setup_test_db, state_with_jwks, teardown_db, test_config,
+    app_router_with_ged, apply_app_migrations, fresh_pool, generate_key, grant_domains,
+    mount_meili, request, serve, setup_test_db, state_with_jwks, teardown_db, test_config,
 };
 use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
@@ -22,10 +22,14 @@ use sqlx::PgPool;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Contexte dashboard : DB jetable + Meili/hub simulés (`server`) + serveur
-/// IA DÉDIÉ (`ai_server`) + router API avec tokens manager/admin/user.
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `attestation` (both) — migration 006.
+const SEED_ATTESTATION: &str = "3af2f89d-f65e-4390-9f85-d2158290e03d";
+
 struct Ctx {
     state: Arc<AppState>,
+    router: axum::Router,
     ged: Arc<GedSettings>,
     manager: String,
     admin: String,
@@ -52,11 +56,13 @@ async fn mount(enabled: bool) -> Option<Ctx> {
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
     grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let router = app_router_with_ged(state.clone(), ged.clone());
     Some(Ctx {
         manager: common::token_for(&key, "chef", "manager"),
         admin: common::token_for(&key, "chef", "admin"),
         user: common::token_for(&key, "alice", "user"),
         ged,
+        router,
         ai_server,
         state,
         db_name: db.name,
@@ -184,5 +190,244 @@ async fn classify_traces_suggested_event() {
         vec![("suggested".to_string(), Some("facture".to_string()))],
         "exactement 1 event suggested avec le code appliqué"
     );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — events PUT + endpoints admin (status / stats)
+// ---------------------------------------------------------------------------
+
+/// Montre les endpoints Ollama pour la sonde (ps + tags).
+async fn mount_probe(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/ps"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "qwen2.5:3b-instruct", "model": "qwen2.5:3b-instruct",
+                        "size": 1929912432i64, "size_vram": 2946822144i64,
+                        "expires_at": "2026-11-29T23:59:59Z"}]
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [{"name": "qwen2.5:3b-instruct", "size": 1929912432i64},
+                       {"name": "qwen2.5vl:7b", "size": 6442450944i64}]
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn status_ollama_up() {
+    let Some(ctx) = mount(true).await else { return };
+    mount_probe(&ctx.ai_server).await;
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], json!(true));
+    assert_eq!(body["container"]["up"], json!(true));
+    assert_eq!(body["loaded"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["loaded"][0]["name"], json!("qwen2.5:3b-instruct"));
+    assert_eq!(body["loaded"][0]["size_vram_bytes"], json!(2946822144i64));
+    assert_eq!(body["available"].as_array().map(Vec::len), Some(2));
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn status_ollama_down_still_200() {
+    let Some(ctx) = mount(true).await else { return };
+    // AUCUN mock → sonde 404 : 200 quand même, up=false, listes vides
+    // (Review Focus 1 — jamais 500).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["container"]["up"], json!(false));
+    assert_eq!(body["loaded"], json!([]));
+    assert_eq!(body["available"], json!([]));
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn status_disabled_no_probe() {
+    let Some(ctx) = mount(false).await else { return };
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["enabled"], json!(false));
+    assert_eq!(body["loaded"], json!([]));
+    let requests = ctx.ai_server.received_requests().await;
+    let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
+    assert!(no_call, "disabled : aucune sonde envoyée (Review Focus 2)");
+    ctx.teardown().await;
+}
+
+/// Pose directement les events d'un doc (helper stats).
+async fn insert_event(pool: &PgPool, document_id: &str, event: &str, type_code: &str) {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO ai_events (id, document_id, event, type_code) VALUES ($1, $2, $3, $4)")
+        .bind(&id)
+        .bind(document_id)
+        .bind(event)
+        .bind(type_code)
+        .execute(pool)
+        .await
+        .expect("INSERT event");
+}
+
+#[tokio::test]
+async fn stats_aggregates_and_by_type() {
+    let Some(ctx) = mount(true).await else { return };
+    let d1 = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), true, false).await;
+    let d2 = insert_doc(&ctx.state.pool, Some(SEED_CONTRAT), false, false).await;
+    let _d3 = insert_doc(&ctx.state.pool, None, false, false).await;
+    insert_event(&ctx.state.pool, &d1, "suggested", "facture").await;
+    insert_event(&ctx.state.pool, &d1, "accepted", "facture").await;
+    insert_event(&ctx.state.pool, &d2, "suggested", "contrat").await;
+    insert_event(&ctx.state.pool, &d1, "corrected", "attestation").await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/stats", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["documents"]["pending"], json!(1));
+    assert_eq!(body["documents"]["untyped"], json!(1));
+    assert_eq!(body["documents"]["total"], json!(3));
+    assert_eq!(body["events"]["suggested"], json!(2));
+    assert_eq!(body["events"]["accepted"], json!(1));
+    assert_eq!(body["events"]["corrected"], json!(1));
+    assert_eq!(body["events"]["cleared"], json!(0));
+    assert_eq!(body["events"]["acceptance_rate"], json!(0.5));
+    let by_type = body["by_type"].as_array().expect("by_type");
+    assert_eq!(by_type.len(), 3, "facture/contrat/attestation : {body}");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn stats_excludes_soft_deleted() {
+    let Some(ctx) = mount(true).await else { return };
+    let d1 = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), true, false).await;
+    let _d2 = insert_doc(&ctx.state.pool, None, true, true).await; // soft-deleté suggéré
+    insert_event(&ctx.state.pool, &d1, "suggested", "facture").await;
+    insert_event(&ctx.state.pool, &_d2, "suggested", "courrier").await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/stats", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["documents"]["pending"], json!(1), "soft-deleté exclu (Review Focus 4)");
+    assert_eq!(body["events"]["suggested"], json!(1), "events du soft-deleté exclus");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_ai_events_accepted_corrected_cleared() {
+    let Some(ctx) = mount(true).await else { return };
+    // 4 docs suggérés (contrat) : accepted / corrected / cleared / inchangé.
+    let d_acc = insert_doc(&ctx.state.pool, Some(SEED_CONTRAT), true, false).await;
+    let d_cor = insert_doc(&ctx.state.pool, Some(SEED_CONTRAT), true, false).await;
+    let d_clr = insert_doc(&ctx.state.pool, Some(SEED_CONTRAT), true, false).await;
+    let d_unchanged = insert_doc(&ctx.state.pool, Some(SEED_CONTRAT), true, false).await;
+
+    // accepted : PUT même type.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{d_acc}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_CONTRAT})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // corrected : PUT type différent.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{d_cor}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_FACTURE})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // cleared : PUT type null.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{d_clr}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // inchangé : PUT SANS type_id → aucun event.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{d_unchanged}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Retitré"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let mut events: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT event, type_code FROM ai_events WHERE document_id = ANY($1) \
+         ORDER BY event",
+    )
+    .bind(&[d_acc, d_cor, d_clr, d_unchanged])
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("SELECT events");
+    events.sort();
+    // accepted/cleared portent l'ANCIEN code, corrected le NOUVEAU (Review
+    // Focus 5) ; le doc inchangé n'a AUCUN event.
+    assert_eq!(
+        events,
+        vec![
+            ("accepted".to_string(), Some("contrat".to_string())),
+            ("cleared".to_string(), Some("contrat".to_string())),
+            ("corrected".to_string(), Some("facture".to_string())),
+        ]
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn admin_guard_403() {
+    let Some(ctx) = mount(true).await else { return };
+    for endpoint in ["/api/admin/ai/status", "/api/admin/ai/stats"] {
+        let (status, _) = serve(
+            ctx.router.clone(),
+            request("GET", endpoint, Some(&ctx.user), None),
+        )
+        .await;
+        assert_eq!(status, 403, "{endpoint} : user non-admin (Review Focus 6)");
+        let (status, _) = serve(ctx.router.clone(), request("GET", endpoint, None, None)).await;
+        assert_eq!(status, 401, "{endpoint} : sans token");
+    }
     ctx.teardown().await;
 }
