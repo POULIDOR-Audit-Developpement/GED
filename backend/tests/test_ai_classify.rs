@@ -12,10 +12,11 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    apply_app_migrations, fresh_pool, generate_key, mount_meili, setup_test_db,
-    state_with_jwks, teardown_db, test_config,
+    apply_app_migrations, fresh_pool, generate_key, has_bin, minimal_pdf, mount_meili,
+    setup_test_db, state_with_jwks, teardown_db, test_config,
 };
 use ged_am::settings::GedSettings;
+use ged_am::worker::run_once;
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -95,11 +96,13 @@ impl Ctx {
 
 /// INSERT direct d'un document (type/identité/texte paramétrables) —
 /// `classify_document` lit la LIGNE en base : aucun fichier requis.
+/// `text = None` = état PRÉ-extraction (`text_content` NULL, porté par le
+/// garde première-extraction du hook worker).
 async fn insert_doc(
     pool: &PgPool,
     type_id: Option<&str>,
     ext_kind: Option<&str>,
-    text: &str,
+    text: Option<&str>,
 ) -> String {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -117,6 +120,31 @@ async fn insert_doc(
     .await
     .expect("INSERT doc IA");
     id
+}
+
+/// INSERT direct d'un job (state='pending').
+async fn insert_job(pool: &PgPool, document_id: &str, job_type: &str) {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, $3)")
+        .bind(&id)
+        .bind(document_id)
+        .bind(job_type)
+        .execute(pool)
+        .await
+        .expect("INSERT job IA");
+}
+
+/// Nombre d'appels reçus sur l'endpoint chat du serveur IA.
+async fn chat_calls(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .map(|r| {
+            r.iter()
+                .filter(|req| req.url.path() == "/v1/chat/completions")
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// Mock de la réponse OpenAI-compatible du serveur IA (contenu du message
@@ -145,7 +173,7 @@ async fn doc_state(pool: &PgPool, id: &str) -> (Option<String>, bool, Option<chr
 #[tokio::test]
 async fn classify_happy_path_applies_type_and_retention() {
     let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, "Facture 150 euros").await;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     ctx.ai_server.reset().await;
@@ -162,7 +190,7 @@ async fn classify_happy_path_applies_type_and_retention() {
 #[tokio::test]
 async fn classify_ai_down_leaves_untyped() {
     let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, "Facture").await;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     // AUCUN mock sur ai_server → 404 : l'IA ne fait jamais échouer, ni typer.
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     ctx.ai_server.reset().await;
@@ -176,7 +204,7 @@ async fn classify_ai_down_leaves_untyped() {
 #[tokio::test]
 async fn classify_bad_json_no_write() {
     let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, "Facture").await;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     mount_chat(&ctx.ai_server, "voici mon avis: facture").await;
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     ctx.ai_server.reset().await;
@@ -193,7 +221,7 @@ async fn classify_unknown_code_no_write() {
     // Doc général (ext_kind NULL) : le catalogue proposé ne contient que les
     // types `both` — `bulletin_salaire` (salarie) hors catalogue = le modèle
     // ne fait pas autorité, aucune écriture.
-    let id = insert_doc(&ctx.state.pool, None, None, "Bulletin de paie janvier").await;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Bulletin de paie janvier")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"bulletin_salaire"}"#).await;
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     ctx.ai_server.reset().await;
@@ -207,7 +235,7 @@ async fn classify_unknown_code_no_write() {
 #[tokio::test]
 async fn classify_catalogue_filtered_by_ext_kind() {
     let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, "Facture 150 euros").await;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     let requests = ctx.ai_server.received_requests().await;
@@ -234,13 +262,111 @@ async fn classify_catalogue_filtered_by_ext_kind() {
 #[tokio::test]
 async fn classify_already_typed_no_call() {
     let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, "Facture").await;
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
     let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
     let requests = ctx.ai_server.received_requests().await;
     ctx.ai_server.reset().await;
     assert!(!applied, "doc déjà typé : aucun travail");
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
     assert!(no_call, "aucun appel IA pour un doc déjà typé");
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — hook worker : classification à la PREMIÈRE extraction seulement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn worker_hook_first_extraction_only() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP hook IA : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount(true).await else { return };
+    let stored_path = format!("ia/{}.pdf", uuid::Uuid::new_v4());
+    let dir = ctx.uploads.path().join("ia");
+    std::fs::create_dir_all(&dir).expect("répertoire ia/");
+    std::fs::write(
+        ctx.uploads.path().join(&stored_path),
+        minimal_pdf("Facture janvier ref IATEST2026"),
+    )
+    .expect("écriture PDF");
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET stored_path = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&stored_path)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE stored_path");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+
+    // 1) PREMIÈRE extraction : type posé par l'IA + sync planifié.
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "1er passage : type IA posé");
+    assert!(ai_suggested, "flag posé au 1er passage");
+    let sync: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&id)
+    .fetch_optional(&ctx.state.pool)
+    .await
+    .expect("SELECT job sync");
+    assert!(sync.is_some(), "le sync Meili est enqueue APRÈS classification");
+
+    // 2) GARDE (Review Focus 1) : type vidé par PUT → réindex (job extract)
+    // → l'IA ne re-tape JAMAIS un choix humain (text_content déjà présent).
+    sqlx::query(
+        "UPDATE documents SET type_id = NULL, ai_suggested = FALSE, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("UPDATE vidage type");
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job réindex traité");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None, "réindex : le doc reste SANS type");
+    assert!(!ai_suggested);
+    assert_eq!(
+        chat_calls(&ctx.ai_server).await,
+        1,
+        "exactement l'appel du 1er passage — la réindex n'appelle PAS l'IA"
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn worker_hook_disabled_no_call() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP hook IA : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount(false).await else { return };
+    let stored_path = format!("ia/{}.pdf", uuid::Uuid::new_v4());
+    let dir = ctx.uploads.path().join("ia");
+    std::fs::create_dir_all(&dir).expect("répertoire ia/");
+    std::fs::write(
+        ctx.uploads.path().join(&stored_path),
+        minimal_pdf("Facture février ref IATEST2026"),
+    )
+    .expect("écriture PDF");
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET stored_path = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&stored_path)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE stored_path");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None, "GED_AI_ENABLED=0 : doc sans type");
+    assert!(!ai_suggested);
+    assert_eq!(chat_calls(&ctx.ai_server).await, 0, "aucun appel IA (Review Focus 6)");
     ctx.teardown().await;
 }
 
