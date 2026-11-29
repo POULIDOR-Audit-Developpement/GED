@@ -820,10 +820,15 @@ async fn upload_documents(
     //         supprimés par drop, pas de rename ni d'INSERT.
     let mut conserved_hashes: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let all_hashes: Vec<String> = files.iter().map(|f| f.sha256.clone()).collect();
-    let mut existing_by_hash: HashMap<String, (String, String)> = HashMap::new();
+    // Habilitations du déposant (revue I1) : le titre/id du doublon existant
+    // n'est divulgué QUE si le document est visible dans son périmètre
+    // (fail-closed, miroir ensure_document_allowed / step 6bis).
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let mut existing_by_hash: HashMap<String, (String, String, Option<String>)> = HashMap::new();
     if !all_hashes.is_empty() {
-        let rows = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT d.sha256, d.id, d.titre FROM documents d \
+        let rows = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+            "SELECT d.sha256, d.id, d.titre, t.domain FROM documents d \
+             LEFT JOIN document_types t ON t.id = d.type_id \
              WHERE d.sha256 = ANY($1) AND d.deleted_at IS NULL \
              ORDER BY d.created_at",
         )
@@ -832,8 +837,10 @@ async fn upload_documents(
         .await;
         match rows {
             Ok(rows) => {
-                for (sha, id, titre) in rows {
-                    existing_by_hash.entry(sha.clone()).or_insert((id, titre));
+                for (sha, id, titre, domain) in rows {
+                    existing_by_hash
+                        .entry(sha.clone())
+                        .or_insert((id, titre, domain));
                 }
             }
             Err(err) => return db_error("Dédoublonnage upload", err),
@@ -857,13 +864,20 @@ async fn upload_documents(
             continue;
         }
         if dedup_active {
-            if let Some((id, titre)) = existing_by_hash.get(file.sha256.as_str()) {
+            if let Some((id, titre, domain)) = existing_by_hash.get(file.sha256.as_str()) {
+                // Revue I1 : id/titre divulgués seulement si le doublon est
+                // VISIBLE (domaine NULL/both ou habilité) — sinon l'entrée
+                // reste (le fichier est bien ignoré) mais ne révèle rien.
+                let visible = domain
+                    .as_deref()
+                    .map(|d| type_allowed(domains.as_ref(), d))
+                    .unwrap_or(true);
                 skipped.push(json!({
                     "filename": file.filename,
                     "sha256": file.sha256,
                     "reason": "duplicate_existing",
-                    "existing_document_id": id,
-                    "existing_titre": titre,
+                    "existing_document_id": if visible { json!(id) } else { Value::Null },
+                    "existing_titre": if visible { json!(titre) } else { Value::Null },
                 }));
                 continue;
             }

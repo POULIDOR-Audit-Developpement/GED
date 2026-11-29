@@ -41,6 +41,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `contrat` (both) / `diplome` (salarie) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `facture` (both) — migration 006.
+const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
 /// DocumentItem : 25 clés exactes (colonnes documents exposées +
@@ -794,15 +796,16 @@ async fn type_ids_aligned_after_skip() {
         upload_one(&ctx, None, SEED_CONTRAT, "centre.pdf", &content_dup).await;
     assert_eq!(status, 201, "{body}");
 
-    // Lot [nouveau A, doublon, nouveau C] — type_ids [contrat, contrat,
-    // contrat] : A et C doivent ressortir `contrat` (pas de décalage).
+    // Lot [nouveau A, doublon, nouveau C] — type_ids DISTINCTS
+    // [facture, contrat, facture] : un décalage d'indices ferait ressortir
+    // `contrat` sur A/C (le test ne peut pas passer par accident).
     let parts = [
         file_part("files", "a.pdf", "application/pdf", b"%PDF-1.4 A".to_vec()),
         file_part("files", "b.pdf", "application/pdf", content_dup.clone()),
         file_part("files", "c.pdf", "application/pdf", b"%PDF-1.4 C".to_vec()),
         text_part(
             "type_ids",
-            &format!("[\"{SEED_CONTRAT}\", \"{SEED_CONTRAT}\", \"{SEED_CONTRAT}\"]"),
+            &format!("[\"{SEED_FACTURE}\", \"{SEED_CONTRAT}\", \"{SEED_FACTURE}\"]"),
         ),
     ];
     let (status, body) = serve(
@@ -814,9 +817,9 @@ async fn type_ids_aligned_after_skip() {
     let items = body["items"].as_array().expect("items : {body}");
     assert_eq!(items.len(), 2, "{body}");
     assert_eq!(items[0]["filename"], json!("a.pdf"));
-    assert_eq!(items[0]["type_code"], json!("contrat"), "pas de décalage : {body}");
+    assert_eq!(items[0]["type_code"], json!("facture"), "pas de décalage : {body}");
     assert_eq!(items[1]["filename"], json!("c.pdf"));
-    assert_eq!(items[1]["type_code"], json!("contrat"), "{body}");
+    assert_eq!(items[1]["type_code"], json!("facture"), "{body}");
     assert_eq!(body["skipped"].as_array().map(Vec::len), Some(1), "{body}");
 
     ctx.teardown().await;
@@ -1990,6 +1993,73 @@ async fn stats_counts_documents_by_status() {
     )
     .await;
     assert_eq!(body["total"], 0, "soft delete exclu du compteur : {body}");
+
+    ctx.teardown().await;
+}
+
+/// Revue I1 — cloisonnement : le titre/id d'un doublon INVISIBLE (domaine
+/// non habilité du déposant) n'est PAS divulgué dans `skipped` (le fichier
+/// reste ignoré — le skip est global) ; pour un utilisateur habilité, ils
+/// le sont (contrôle positif).
+#[tokio::test]
+async fn skipped_invisible_doc_redacted() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // Type dédié domaine rh + doc confidentiel rattaché (déposé par le
+    // manager habilité rh).
+    let rh_id = "11111111-1111-4111-8111-111111111111";
+    sqlx::query(
+        "INSERT INTO document_types (id, code, libelle, applies_to, domain)          VALUES ($1, 'teste-rh', 'Teste RH', 'both', 'rh')",
+    )
+    .bind(rh_id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT type rh");
+    let content = b"%PDF-1.4 confidentiel rh".to_vec();
+    let (status, body) =
+        upload_one(&ctx, None, rh_id, "conf.pdf", &content).await;
+    assert_eq!(status, 201, "{body}");
+    let conf_titre = body["items"][0]["titre"].as_str().unwrap().to_string();
+
+    // bob (manager SANS habilitation rh) dépose le même contenu SANS type →
+    // 201, ignoré — mais l'entrée ne révèle NI l'id NI le titre.
+    let bob = common::token_for(&ctx.key, "bob", "manager");
+    let parts = [
+        file_part("files", "fuite.pdf", "application/pdf", content.clone()),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&bob), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let skipped = body["skipped"].as_array().expect("skipped : {body}");
+    assert_eq!(skipped.len(), 1, "{body}");
+    assert_eq!(skipped[0]["reason"], json!("duplicate_existing"));
+    assert!(
+        skipped[0]["existing_document_id"].is_null(),
+        "id non divulgué hors habilitation : {body}"
+    );
+    assert!(
+        skipped[0]["existing_titre"].is_null(),
+        "titre non divulgué hors habilitation : {body}"
+    );
+
+    // Contrôle positif : chef (habilité rh) voit l'id + le titre.
+    let parts = [
+        file_part("files", "chef.pdf", "application/pdf", content.clone()),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let skipped = body["skipped"].as_array().expect("skipped chef : {body}");
+    assert_eq!(skipped.len(), 1, "{body}");
+    assert_eq!(
+        skipped[0]["existing_titre"], json!(conf_titre),
+        "habilité : titre divulgué (contrôle positif)"
+    );
 
     ctx.teardown().await;
 }
