@@ -2020,7 +2020,9 @@ async fn update_document(
     };
     // Validation UNIQUEMENT sur changement EXPLICITE de type (`Some(Some)`)
     // : effacer (`Some(None)`) ou ne rien changer n'a pas de type visé à
-    // re-valider.
+    // re-valider. Le code du NOUVEAU type est capturé pour l'event IA
+    // `corrected` (dashboard : le type_code tracé est celui du NOUVEAU).
+    let mut new_type_code: Option<String> = None;
     if let Some(Some(id)) = &input.type_id {
         let (type_code, applies_to, new_type_domain) =
             match sqlx::query_as::<_, (String, String, String)>(
@@ -2030,7 +2032,10 @@ async fn update_document(
             .fetch_optional(&state.pool)
             .await
             {
-                Ok(Some(row)) => row,
+                Ok(Some(row)) => {
+                    new_type_code = Some(row.0.clone());
+                    row
+                }
                 Ok(None) => {
                     return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string())
                 }
@@ -2086,6 +2091,23 @@ async fn update_document(
     .await;
     if let Err(err) = updated {
         return db_error("Mise à jour document", err);
+    }
+
+    // Events IA (design 2026-11-29-ged-ia-dashboard) : tracé UNIQUEMENT si
+    // le doc portait une suggestion active ET que le PUT touche le type
+    // (dual_option : absent = inchangé = aucun event). accepted = même type
+    // que suggéré (code ANCIEN) ; corrected = autre type (code NOUVEAU) ;
+    // cleared = vidage (code ANCIEN). Best-effort (record_event logge).
+    if input.type_id.is_some() && row.ai_suggested {
+        let (event, code): (&str, Option<String>) = if new_type_id == row.type_id {
+            ("accepted", row.type_code.clone())
+        } else {
+            match &new_type_id {
+                Some(_) => ("corrected", new_type_code.clone()),
+                None => ("cleared", row.type_code.clone()),
+            }
+        };
+        crate::ai::record_event(&state.pool, &doc_id, event, code.as_deref()).await;
     }
 
     // Hook rétention (Task 5, ruling contrôleur étendu) : recalcule si une

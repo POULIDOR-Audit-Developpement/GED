@@ -21,6 +21,7 @@ use serde_json::json;
 
 use crate::settings::GedSettings;
 
+pub mod ai_admin;
 pub mod deadlines;
 pub mod domain;
 pub mod document_types;
@@ -49,6 +50,7 @@ pub fn ged_router(state: Arc<AppState>, ged: Arc<GedSettings>) -> Router {
         .merge(deadlines::deadlines_router(state.clone()))
         .merge(ft_shares::ft_shares_router(state.clone()))
         .merge(documents::documents_admin_router(state.clone()))
+        .merge(ai_admin::ai_admin_router(state.clone()))
         .merge(health::health_deps_router(state.clone()))
         .merge(domain::admin_domains_router(state))
         // Settings GED (Task 7b) : injectés en Extension sur TOUT le

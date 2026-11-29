@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
-import { Plus, Pencil, RefreshCw, Trash2 } from 'lucide-react'
+import { Bot, Check, Clock, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
-import { formatDate, formatDateTime } from '../lib/format.js'
+import { formatBytes, formatDate, formatDateTime } from '../lib/format.js'
 import ConfirmDialog from './ConfirmDialog.jsx'
 import Pagination from './Pagination.jsx'
 
@@ -25,6 +25,7 @@ const ADMIN_TABS = [
   { id: 'types', label: 'Types de documents' },
   { id: 'domains', label: 'Habilitations' },
   { id: 'search', label: 'Recherche & purge' },
+  { id: 'ai', label: 'IA' },
 ]
 
 const DOMAIN_LABELS = { rh: 'RH', medicosocial: 'Médico-social' }
@@ -586,6 +587,226 @@ export default function AdminView() {
       {tab === 'types' && <TypesPanel />}
       {tab === 'domains' && <DomainsPanel />}
       {tab === 'search' && <SearchPurgePanel />}
+      {tab === 'ai' && <AiPanel />}
+    </div>
+  )
+}
+
+// Onglet IA (dashboard, design 2026-11-29-ged-ia-dashboard) — vue
+// CONSULTATIVE : statut du conteneur Ollama (sonde best-effort de l'api)
+// + stats de classification (événements ai_events, vivants uniquement).
+// Pas de polling automatique (perf/stabilité) : chargement à l'ouverture
+// de l'onglet + bouton Actualiser. Taux = accepted/(accepted+corrected).
+function AiPanel() {
+  const statusQuery = useApiQuery({
+    queryKey: ['admin', 'ai', 'status'],
+    endpoint: '/api/admin/ai/status',
+    auth: true,
+  })
+  const statsQuery = useApiQuery({
+    queryKey: ['admin', 'ai', 'stats'],
+    endpoint: '/api/admin/ai/stats',
+    auth: true,
+  })
+  const refresh = () => {
+    statusQuery.refetch()
+    statsQuery.refetch()
+  }
+  const status = statusQuery.data
+  const stats = statsQuery.data
+  const up = status?.container?.up === true
+  const rate =
+    typeof stats?.events?.acceptance_rate === 'number'
+      ? `${Math.round(stats.events.acceptance_rate * 100)} %`
+      : '—'
+  const byType = Array.isArray(stats?.by_type) ? stats.by_type : []
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>
+      <section className="hub-panel hub-panel--padded">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--hub-space-3)', flexWrap: 'wrap', marginBottom: 'var(--hub-space-3)' }}>
+          <h2 style={{ fontSize: 'var(--hub-font-size-lg)', margin: 0 }}>Statut du service IA</h2>
+          {status && (
+            up ? (
+              <span className="hub-badge hub-badge-success hub-badge--pill">opérationnel · {status.container.latency_ms} ms</span>
+            ) : (
+              <span className="hub-badge hub-badge-danger hub-badge--pill">injoignable</span>
+            )
+          )}
+          <span className="hub-badge hub-badge--pill">modèle : {status?.model ?? '…'}</span>
+          <button
+            type="button"
+            className="hub-button hub-button-secondary"
+            style={{ minHeight: 32, padding: '0 10px', marginLeft: 'auto' }}
+            onClick={refresh}
+            disabled={statusQuery.isFetching || statsQuery.isFetching}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+              <RefreshCw size={14} />
+              Actualiser
+            </span>
+          </button>
+        </div>
+        {statusQuery.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            Impossible de lire le statut : {statusQuery.error.message}
+          </div>
+        )}
+        {status?.enabled === false ? (
+          <div className="hub-alert hub-alert-warning" role="status">
+            Classification désactivée (<code>GED_AI_ENABLED=0</code>) — aucun conteneur sondé.
+          </div>
+        ) : (
+          <>
+            {!statusQuery.isLoading && up && (
+              <div className="hub-alert hub-alert-success" role="status">
+                Conteneur <strong>opérationnel</strong> — <code>{'{GED_AI_URL}'}</code> sondé en {status.container.latency_ms} ms.
+              </div>
+            )}
+            {statusQuery.isLoading && <p style={{ color: 'var(--hub-color-muted)' }}>Sondage du conteneur…</p>}
+            {!statusQuery.isLoading && !up && status?.enabled && (
+              <div className="hub-alert hub-alert-warning" role="status">
+                Conteneur injoignable — la classification est en pause (documents sans type, ingestion nominale).
+              </div>
+            )}
+            <h3 style={{ margin: 'var(--hub-space-3) 0 var(--hub-space-2)' }}>Modèles chargés (VRAM)</h3>
+            <table className="hub-table hub-table--striped">
+              <thead>
+                <tr>
+                  <th>Modèle</th>
+                  <th>VRAM</th>
+                  <th>Keep-alive</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(status?.loaded ?? []).map((m) => (
+                  <tr key={m.name}>
+                    <td>{m.name}</td>
+                    <td>{formatBytes(m.size_vram_bytes)}</td>
+                    <td>
+                      {typeof m.expires_in_seconds === 'number'
+                        ? `expire dans ${Math.round(m.expires_in_seconds / 60)} min`
+                        : '—'}
+                    </td>
+                  </tr>
+                ))}
+                {(status?.loaded ?? []).length === 0 && (
+                  <tr><td colSpan={3} style={{ color: 'var(--hub-color-muted)' }}>Aucun modèle chargé</td></tr>
+                )}
+              </tbody>
+            </table>
+            <h3 style={{ margin: 'var(--hub-space-3) 0 var(--hub-space-2)' }}>Modèles disponibles</h3>
+            <table className="hub-table hub-table--striped">
+              <thead>
+                <tr>
+                  <th>Modèle</th>
+                  <th>Taille disque</th>
+                  <th>État</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(status?.available ?? []).map((m) => (
+                  <tr key={m.name}>
+                    <td>{m.name}</td>
+                    <td>{formatBytes(m.size_bytes)}</td>
+                    <td>
+                      {m.name === status?.model ? (
+                        <span className="hub-badge hub-badge--pill">actif</span>
+                      ) : (
+                        <span className="hub-badge hub-badge-warning hub-badge--pill">v2 — non câblé</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+                {(status?.available ?? []).length === 0 && (
+                  <tr><td colSpan={3} style={{ color: 'var(--hub-color-muted)' }}>Aucun modèle</td></tr>
+                )}
+              </tbody>
+            </table>
+          </>
+        )}
+      </section>
+
+      <section className="hub-panel hub-panel--padded">
+        <h2 style={{ fontSize: 'var(--hub-font-size-lg)', margin: '0 0 var(--hub-space-3)' }}>Classification</h2>
+        {statsQuery.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            Impossible de charger les stats : {statsQuery.error.message}
+          </div>
+        )}
+        {statsQuery.isLoading && <p style={{ color: 'var(--hub-color-muted)' }}>Chargement des stats…</p>}
+        {stats && (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 'var(--hub-space-3)', marginBottom: 'var(--hub-space-4)' }}>
+              <div className="hub-stat-card">
+                <div className="hub-stat-card-icon"><Clock className="hub-icon" /></div>
+                <div className="hub-stat-card-body">
+                  <p className="hub-stat-card-label">En attente de validation</p>
+                  <p className="hub-stat-card-value">{stats.documents.pending}</p>
+                </div>
+              </div>
+              <div className="hub-stat-card">
+                <div className="hub-stat-card-icon"><Check className="hub-icon" /></div>
+                <div className="hub-stat-card-body">
+                  <p className="hub-stat-card-label">Taux d'acceptation</p>
+                  <p className="hub-stat-card-value">{rate}</p>
+                </div>
+              </div>
+              <div className="hub-stat-card">
+                <div className="hub-stat-card-icon"><Bot className="hub-icon" /></div>
+                <div className="hub-stat-card-body">
+                  <p className="hub-stat-card-label">Suggestions posées</p>
+                  <p className="hub-stat-card-value">{stats.events.suggested}</p>
+                </div>
+              </div>
+              <div className="hub-stat-card">
+                <div className="hub-stat-card-icon"><Pencil className="hub-icon" /></div>
+                <div className="hub-stat-card-body">
+                  <p className="hub-stat-card-label">Corrigées par un humain</p>
+                  <p className="hub-stat-card-value">{stats.events.corrected}</p>
+                </div>
+              </div>
+            </div>
+            <p style={{ margin: '0 0 var(--hub-space-2)', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              Qualité par type — documents vivants uniquement
+            </p>
+            <table className="hub-table hub-table--striped">
+              <thead>
+                <tr>
+                  <th>Type</th>
+                  <th style={{ textAlign: 'right' }}>Suggérés</th>
+                  <th style={{ textAlign: 'right' }}>Acceptés</th>
+                  <th style={{ textAlign: 'right' }}>Corrigés</th>
+                  <th style={{ textAlign: 'right' }}>Taux</th>
+                </tr>
+              </thead>
+              <tbody>
+                {byType.map((t) => {
+                  const tRate = t.accepted + t.corrected > 0 ? Math.round((t.accepted / (t.accepted + t.corrected)) * 100) : null
+                  return (
+                    <tr key={t.type_code}>
+                      <td>{t.type_code}</td>
+                      <td style={{ textAlign: 'right' }}>{t.suggested}</td>
+                      <td style={{ textAlign: 'right' }}>{t.accepted}</td>
+                      <td style={{ textAlign: 'right' }}>{t.corrected}</td>
+                      <td style={{ textAlign: 'right' }}>
+                        {tRate === null ? (
+                          <span style={{ color: 'var(--hub-color-muted)' }}>—</span>
+                        ) : (
+                          <span className={`hub-badge hub-badge--pill ${tRate >= 80 ? 'hub-badge-success' : 'hub-badge-warning'}`}>{tRate} %</span>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+                {byType.length === 0 && (
+                  <tr><td colSpan={5} style={{ color: 'var(--hub-color-muted)' }}>Aucune suggestion encore classée</td></tr>
+                )}
+              </tbody>
+            </table>
+          </>
+        )}
+      </section>
     </div>
   )
 }
