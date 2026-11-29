@@ -26,6 +26,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 /// IA DÉDIÉ (`ai_server`) + router API avec tokens manager/admin/user.
 struct Ctx {
     state: Arc<AppState>,
+    ged: Arc<GedSettings>,
     manager: String,
     admin: String,
     user: String,
@@ -55,6 +56,7 @@ async fn mount(enabled: bool) -> Option<Ctx> {
         manager: common::token_for(&key, "chef", "manager"),
         admin: common::token_for(&key, "chef", "admin"),
         user: common::token_for(&key, "alice", "user"),
+        ged,
         ai_server,
         state,
         db_name: db.name,
@@ -68,8 +70,8 @@ impl Ctx {
     }
 }
 
-/// INSERT direct d'un document (type/flag IA/soft-delete paramétrables).
-#[allow(clippy::too_many_arguments)]
+/// INSERT direct d'un document (type/flag IA/soft-delete paramétrables) —
+/// texte posé : `classify_document` exige un `text_content` non vide.
 async fn insert_doc(
     pool: &PgPool,
     type_id: Option<&str>,
@@ -79,9 +81,9 @@ async fn insert_doc(
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
-         size_bytes, sha256, uploaded_by, ai_suggested, deleted_at) \
+         size_bytes, sha256, uploaded_by, ai_suggested, deleted_at, text_content) \
          VALUES ($1, $2, 'Doc IA', 'doc.pdf', $1 || '.pdf', 'application/pdf', 10, $3, \
-         'tester', $4, CASE WHEN $5 THEN NOW() ELSE NULL END)",
+         'tester', $4, CASE WHEN $5 THEN NOW() ELSE NULL END, 'Facture EDF janvier montant 89,50 euros')",
     )
     .bind(&id)
     .bind(type_id)
@@ -143,5 +145,44 @@ async fn record_event_missing_doc_is_quiet() {
         .await
         .expect("COUNT events");
     assert_eq!(count, 0, "aucune ligne insérée (FK violée, loggée)");
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 — event `suggested` côté worker
+// ---------------------------------------------------------------------------
+
+/// id du type seedé `facture` (both) — migration 006.
+const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
+
+/// Chaque classification réussie trace exactement 1 event `suggested` avec
+/// le code appliqué.
+#[tokio::test]
+async fn classify_traces_suggested_event() {
+    let Some(ctx) = mount(true).await else { return };
+    let doc = insert_doc(&ctx.state.pool, None, false, false).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": r#"{"type_code":"facture"}"#}}]
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &doc).await;
+    assert!(applied, "classification réussie attendue");
+
+    let events: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT event, type_code FROM ai_events WHERE document_id = $1",
+    )
+    .bind(&doc)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("SELECT events");
+    assert_eq!(
+        events,
+        vec![("suggested".to_string(), Some("facture".to_string()))],
+        "exactement 1 event suggested avec le code appliqué"
+    );
     ctx.teardown().await;
 }

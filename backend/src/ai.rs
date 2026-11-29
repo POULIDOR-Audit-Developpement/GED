@@ -223,6 +223,9 @@ pub async fn classify_document(
             if let Err(err) = recompute_for_document(pool, document_id).await {
                 error!("🤖 IA {document_id} : recalcul rétention : {err}");
             }
+            // Event `suggested` (dashboard IA) — best-effort (record_event
+            // logge lui-même, ne bloque jamais).
+            record_event(pool, document_id, "suggested", Some(&suggestion.type_code)).await;
             info!(
                 "🤖 IA : type {} proposé pour {document_id}",
                 suggestion.type_code
