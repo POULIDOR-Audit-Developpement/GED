@@ -1,4 +1,4 @@
-# GED Aide à Domicile — backend Rust (crate ged-am, hub-client embarqué)
+# GED — backend Rust (crate ged-am, hub-client embarqué)
 # Pattern dataplane (proxy-metier) : build multi-stage — la couche des
 # dépendances est mise en cache Docker tant que Cargo.toml / Cargo.lock ne
 # changent pas ; runtime debian:bookworm-slim minimal + curl (healthcheck

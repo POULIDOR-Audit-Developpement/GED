@@ -4,7 +4,7 @@ Date : 2026-11-29 · Branche : `feat/ged-generalisation` · Statut : approuvé (
 
 ## Intention et pourquoi
 
-La GED est aujourd'hui marquée « aide à domicile » et force l'utilisateur à
+La GED est aujourd'hui marquée par un intitulé sectoriel et force l'utilisateur à
 choisir un type de document unique, obligatoire, identique pour tout un lot de
 dépôt. On rend la GED générale : le type devient **optionnel**, applicable
 **fichier par fichier** en multi-dépôt, avec un **catalogue élargi**. L'aperçu
@@ -13,7 +13,7 @@ détection automatique des types est une vision à terme, hors scope ici.
 
 ## Goals
 
-- Retirer les mentions « aide à domicile » (README, `.env.example`, `Cargo.toml`,
+- Retirer les mentions sectorielles de l'intitulé (README, `.env.example`, `Cargo.toml`,
   doc-comment `lib.rs`, `docs/API.md`) ; titre générique « GED ».
 - Type de document **non obligatoire** : déposer un document sans type.
 - Multi-dépôt : un type optionnel global « appliqué à tous » + **override par

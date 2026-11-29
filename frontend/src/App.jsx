@@ -96,7 +96,7 @@ function App() {
               }}
             >
               <h1 style={{ margin: 0, fontSize: 'var(--hub-font-size-2xl)' }}>
-                GED Aide à Domicile
+                GED
               </h1>
               <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
                 {user?.sub}

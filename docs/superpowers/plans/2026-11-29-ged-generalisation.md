@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Rendre la GED générale : type de document optionnel, type par fichier en multi-dépôt, catalogue élargi (+10 types), aperçu images, retrait des mentions « aide à domicile ».
+**Goal:** Rendre la GED générale : type de document optionnel, type par fichier en multi-dépôt, catalogue élargi (+10 types), aperçu images, retrait des mentions sectorielles de l'intitulé.
 
 **Architecture:** Migration SQL additive (FK nullable + seed), upload multipart étendu d'un champ JSON `type_ids` aligné sur l'ordre des fichiers (rétro-compatible `type_id` unique), jointures passées en LEFT JOIN avec types Rust `Option<String>`, filtre « sans type » liste + recherche Meili, viewer PDF étendu d'une branche image.
 
@@ -366,7 +366,7 @@ git commit -m "feat(ged-ui): sans type - badge, filtre, édition vidable"
 
 ---
 
-### Task 7: Retrait des mentions « aide à domicile »
+### Task 7: Retrait des mentions sectorielles de l'intitulé
 
 **Files:**
 - Modify: `README.md:1,3` · `.env.example:10,11` · `backend/src/lib.rs:4` · `backend/Cargo.toml:9` · `docs/API.md:495` · `frontend/index.html:6`
@@ -379,13 +379,13 @@ git commit -m "feat(ged-ui): sans type - badge, filtre, édition vidable"
   - `docs/API.md` l. 495 : `GED documents clients et salariés — backend Rust (axum + sqlx).`
   - `frontend/index.html` l. 6 : `<title>GED</title>`
 
-- [ ] **Step 2: Vérifier** — `grep -rin "aide à domicile" --exclude=CHANGELOG.md .` → 0 occurrence (l'historique CHANGELOG reste) ; `npm run build` → OK ; `cargo build` (doc-comment/lib) → OK.
+- [ ] **Step 2: Vérifier** — grep sur l'intitulé sectoriel retiré (`--exclude=CHANGELOG.md`) → 0 occurrence (l'historique CHANGELOG reste) ; `npm run build` → OK ; `cargo build` (doc-comment/lib) → OK.
 
 - [ ] **Step 3: Commit**
 
 ```bash
 git add README.md .env.example backend/src/lib.rs backend/Cargo.toml docs/API.md frontend/index.html
-git commit -m "chore(ged): retrait des mentions aide à domicile - GED générique"
+git commit -m "chore(ged): retrait des mentions sectorielles - GED générique"
 ```
 
 ---
