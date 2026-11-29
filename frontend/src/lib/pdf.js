@@ -12,7 +12,10 @@ export function isPdfDocument(doc) {
 // extension, même règle : la vérification RÉELLE reste le Content-Type de
 // la réponse (« image/* » attendu du backend, sinon erreur dédiée).
 const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
-export function isViewableDocument(doc) {
-  return isPdfDocument(doc) || IMAGE_EXTENSIONS.some((ext) =>
+export function isImageDocument(doc) {
+  return IMAGE_EXTENSIONS.some((ext) =>
     typeof doc?.filename === 'string' && doc.filename.toLowerCase().endsWith(ext))
+}
+export function isViewableDocument(doc) {
+  return isPdfDocument(doc) || isImageDocument(doc)
 }

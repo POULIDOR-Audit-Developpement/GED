@@ -11,6 +11,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { useAuth } from '@poulidor/hub-socle'
+import { isImageDocument } from '../lib/pdf.js'
 import * as pdfjsLib from 'pdfjs-dist'
 // Worker pdf.js en asset Vite haché same-origin (?url) — la CSP nginx
 // `script-src 'self'` l'autorise ; CDN et blob: sont interdits (spec §5.2).
@@ -173,8 +174,14 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
   numPagesRef.current = numPages
 
   const title = doc?.titre || doc?.filename || 'Document'
-  // v3 Task 5 : mode image = un object URL est affiché (navigation de page
-  // et couche de surlignage restent PDF uniquement).
+  // v3 Task 5 : type de document DÉRIVÉ du filename (miroir de la gate
+  // isViewableDocument) — disponible dès le montage, y compris pendant le
+  // chargement (imageUrl n'est posé qu'au passage en ready) : sert au
+  // libellé « Chargement de l'image… », à l'icône d'en-tête et au masquage
+  // de la nav de page. La BRANCHE DE RENDU img/canvas, elle, reste basée
+  // sur le contenu réellement chargé (isImage = object URL posé, après que
+  // le Content-Type a tranché).
+  const isImageDoc = isImageDocument(doc)
   const isImage = Boolean(imageUrl)
 
   const goToPage = (next) => {
@@ -579,7 +586,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
             color: 'var(--hub-color-text)',
           }}
         >
-          {isImage ? (
+          {isImageDoc ? (
             <Image size={16} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--hub-color-primary)' }} />
           ) : (
             <FileText size={16} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--hub-color-primary)' }} />
@@ -588,7 +595,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
             {title}
           </span>
         </span>
-        {!isImage && (
+        {!isImageDoc && (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
             <button
               type="button"
@@ -718,7 +725,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
 
       {status === 'loading' && (
         <p style={{ color: 'var(--hub-color-muted)', margin: 'var(--hub-space-3)' }}>
-          {isImage ? 'Chargement de l’image…' : 'Chargement du PDF…'}
+          {isImageDoc ? 'Chargement de l’image…' : 'Chargement du PDF…'}
         </p>
       )}
       {status === 'error' && (
