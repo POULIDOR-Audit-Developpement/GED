@@ -111,7 +111,6 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td>
-                  {/* v3 Task 6 : type nullable — badge « Sans type » quand null. */}
                   {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
                       IA v1 : icône Bot quand le type a été posé par la
                       classification (title explicatif ; toute modification
