@@ -92,7 +92,7 @@ async fn upload_without_type_201_null() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let items = body.as_array().expect("tableau nu d'items : {body}");
+    let items = body["items"].as_array().expect("tableau nu d'items : {body}");
     assert_eq!(items.len(), 1, "{body}");
     let item = &items[0];
     assert!(item["type_id"].is_null(), "type_id null : {item}");
@@ -119,7 +119,7 @@ async fn upload_type_ids_mixed_lot() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let items = body.as_array().expect("tableau nu : {body}");
+    let items = body["items"].as_array().expect("tableau nu : {body}");
     assert_eq!(items.len(), 2, "{body}");
     assert!(items[0]["type_id"].is_null(), "fichier 1 sans type : {body}");
     assert!(
@@ -209,7 +209,7 @@ async fn upload_general_without_type_201() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let items = body.as_array().expect("tableau nu : {body}");
+    let items = body["items"].as_array().expect("tableau nu : {body}");
     assert!(items[0]["type_id"].is_null(), "{body}");
     assert!(items[0]["personName"].is_null(), "général : {body}");
 
@@ -298,7 +298,7 @@ async fn put_type_id_semantics() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // PUT type_id null → 200, type effacé.
     let (status, body) = serve(
@@ -403,7 +403,7 @@ async fn put_type_change_replans_search_reindex() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // Le worker a consommé le job d'upload (simulation) : 1 job extract,
     // search_status='indexed'.

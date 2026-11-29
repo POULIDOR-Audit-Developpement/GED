@@ -155,7 +155,7 @@ async fn upload_base_date_fin_plus_type_years() {
     // date_fin = 2025-06-01 + 3 ans → 2028-06-01 (hook upload, chaque doc).
     let (status, body) = upload_doc(&ctx, &type_id, Some("2025-06-01")).await;
     assert_eq!(status, 201, "{body}");
-    let item = &body.as_array().unwrap()[0];
+    let item = &body["items"].as_array().unwrap()[0];
     assert_eq!(
         item["retention_until"], "2028-06-01",
         "base date_fin + retention_years : {item}"
@@ -172,7 +172,7 @@ async fn upload_no_dates_base_created_at() {
     // Sans dates → base = created_at (aujourd'hui) + 5 ans.
     let (status, body) = upload_doc(&ctx, &type_id, None).await;
     assert_eq!(status, 201, "{body}");
-    let item = &body.as_array().unwrap()[0];
+    let item = &body["items"].as_array().unwrap()[0];
     let attendu = plus_years(chrono::Utc::now().date_naive(), 5);
     assert_eq!(
         item["retention_until"],
@@ -235,7 +235,7 @@ async fn put_type_years_recomputes_documents() {
     let (status, body) = upload_doc(&ctx, &type_id, Some("2025-06-01")).await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(
-        body.as_array().unwrap()[0]["retention_until"],
+        body["items"].as_array().unwrap()[0]["retention_until"],
         "2028-06-01",
         "prérequis : 3 ans"
     );
@@ -291,7 +291,7 @@ async fn manual_prolongation_preserved_when_dates_unchanged() {
 
     let (status, body) = upload_doc(&ctx, &type_id, None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     // Prolongation manuelle (Task 4) : 2030-12-31.
     let (status, body) = serve(
@@ -358,9 +358,9 @@ async fn put_type_change_recomputes_retention() {
     // Doc justificatif (3 ans, both) avec date_fin fixe → 2025-06-01 + 3 ans.
     let (status, body) = upload_doc(&ctx, SEED_JUSTIFICATIF, Some("2025-06-01")).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
     assert_eq!(
-        body.as_array().unwrap()[0]["retention_until"], "2028-06-01",
+        body["items"].as_array().unwrap()[0]["retention_until"], "2028-06-01",
         "prérequis : 3 ans (justificatif) : {body}"
     );
 

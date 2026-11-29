@@ -191,7 +191,7 @@ async fn avenant_chained_to_contrat() {
     let (status, body) =
         upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "contrat.pdf", b"contrat-v1", None).await;
     assert_eq!(status, 201, "{body}");
-    let contrat_id = body[0]["id"].as_str().expect("id contrat").to_string();
+    let contrat_id = body["items"][0]["id"].as_str().expect("id contrat").to_string();
 
     // Timestamps DISTINCTS garantis (tri created_at ASC déterministe).
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -207,7 +207,7 @@ async fn avenant_chained_to_contrat() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let avenant_id = body[0]["id"].as_str().expect("id avenant").to_string();
+    let avenant_id = body["items"][0]["id"].as_str().expect("id avenant").to_string();
     assert!(
         body[0].get("stored_path").is_none(),
         "stored_path jamais exposé : {body}"
@@ -284,7 +284,7 @@ async fn parent_deleted_422() {
     let (status, body) =
         upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "gone.pdf", b"gone", None).await;
     assert_eq!(status, 201, "{body}");
-    let gone_id = body[0]["id"].as_str().expect("id").to_string();
+    let gone_id = body["items"][0]["id"].as_str().expect("id").to_string();
     let (status, body) = serve(
         ctx.router.clone(),
         request(
@@ -327,7 +327,7 @@ async fn versions_no_hang_capped() {
     let (status, body) =
         upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "a.pdf", b"a1", None).await;
     assert_eq!(status, 201, "{body}");
-    let root = body[0]["id"].as_str().expect("id").to_string();
+    let root = body["items"][0]["id"].as_str().expect("id").to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (status, body) = upload_doc(
         &ctx,
@@ -346,7 +346,7 @@ async fn versions_no_hang_capped() {
         SEED_AVENANT,
         "c.pdf",
         b"c1",
-        Some(body[0]["id"].as_str().expect("id")),
+        Some(body["items"][0]["id"].as_str().expect("id")),
     )
     .await;
     assert_eq!(status, 201, "{body}");
@@ -394,7 +394,7 @@ async fn cycle_guard_422() {
     let (status, body) =
         upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "a.pdf", b"cycle-a", None).await;
     assert_eq!(status, 201, "{body}");
-    let a = body[0]["id"].as_str().expect("id").to_string();
+    let a = body["items"][0]["id"].as_str().expect("id").to_string();
     let (status, body) = upload_doc(
         &ctx,
         &ctx.manager,
@@ -405,7 +405,7 @@ async fn cycle_guard_422() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let b = body[0]["id"].as_str().expect("id").to_string();
+    let b = body["items"][0]["id"].as_str().expect("id").to_string();
     sqlx::query("UPDATE documents SET parent_document_id = $2 WHERE id = $1")
         .bind(&a)
         .bind(&b)
@@ -443,7 +443,7 @@ async fn versions_filtered_by_domain() {
     let (status, body) =
         upload_doc(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"mix-1", None).await;
     assert_eq!(status, 201, "{body}");
-    let contrat = body[0]["id"].as_str().expect("id").to_string();
+    let contrat = body["items"][0]["id"].as_str().expect("id").to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (status, body) = upload_doc(
         &ctx,
@@ -455,7 +455,7 @@ async fn versions_filtered_by_domain() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let medical = body[0]["id"].as_str().expect("id").to_string();
+    let medical = body["items"][0]["id"].as_str().expect("id").to_string();
 
     // User habilité rh UNIQUEMENT : depuis le contrat (both, visible), le
     // maillon medicosocial est FILTRÉ (clause canonique) → 1 item.
@@ -504,7 +504,7 @@ async fn versions_root_id_visible_only() {
     let (status, body) =
         upload_doc(&ctx, &ctx.admin, &medico_type, "root-med.pdf", b"root-med", None).await;
     assert_eq!(status, 201, "{body}");
-    let root_med = body[0]["id"].as_str().expect("id root").to_string();
+    let root_med = body["items"][0]["id"].as_str().expect("id root").to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (status, body) = upload_doc(
         &ctx,
@@ -516,7 +516,7 @@ async fn versions_root_id_visible_only() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let enfant = body[0]["id"].as_str().expect("id enfant").to_string();
+    let enfant = body["items"][0]["id"].as_str().expect("id enfant").to_string();
 
     // User rh (habilité rh uniquement) : depuis l'enfant (both, visible).
     let rh_user = ctx.token_for("u-rh", "user");

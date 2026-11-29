@@ -186,7 +186,7 @@ async fn upload_document(ctx: &Ctx, ext_id: &str, filename: &str) -> String {
     )
     .await;
     assert_eq!(status, 201, "prérequis upload : {body}");
-    body[0]["id"].as_str().unwrap().to_string()
+    body["items"][0]["id"].as_str().unwrap().to_string()
 }
 
 /// POST share-ft → (status, body).
@@ -733,7 +733,7 @@ async fn ft_shares_domain_scoped() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-9"})).await;
     let (status, body) = share_ft(&ctx, &med_doc_id, Some(&ctx.admin), FLUX_ID).await;
