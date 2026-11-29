@@ -981,7 +981,7 @@ async fn purge_log_endpoint_paginates() {
 fn pushed_doc_exposes_all_filterable_attributes() {
     let row = DocumentRow {
         id: "d1".to_string(),
-        type_id: "t1".to_string(),
+        type_id: Some("t1".to_string()),
         titre: "Titre".to_string(),
         filename: "fichier.pdf".to_string(),
         stored_path: "client/201/contrat/2026/11/d1.pdf".to_string(),
@@ -1004,9 +1004,10 @@ fn pushed_doc_exposes_all_filterable_attributes() {
         ext_id: Some("201".to_string()),
         ext_nom: Some("DUPONT".to_string()),
         ext_prenom: Some("Eve".to_string()),
-        type_code: "contrat".to_string(),
-        type_libelle: "Contrat".to_string(),
-        type_domain: "rh".to_string(),
+        type_code: Some("contrat".to_string()),
+        type_libelle: Some("Contrat".to_string()),
+        type_domain: Some("rh".to_string()),
+        ai_suggested: false,
     };
     let doc = meili_doc_json(&row, Some("texte extrait"));
     for attribute in FILTERABLE_ATTRIBUTES {

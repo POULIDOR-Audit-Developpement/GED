@@ -68,7 +68,7 @@ pub fn test_config(server: &MockServer) -> BTreeMap<String, String> {
     let (host, port) = rest.rsplit_once(':').expect("host:port");
     map(&[
         ("APP_SLUG", "mon-app"),
-        ("APP_NAME", "GED Aide à Domicile"),
+        ("APP_NAME", "GED"),
         ("APP_SOCLE_TARGET", "2.36.1"),
         ("HUB_INTERNAL_HOST", host),
         ("HUB_API_PORT", port),

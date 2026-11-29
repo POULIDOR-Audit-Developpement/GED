@@ -173,12 +173,13 @@ async fn share_document(
 
     // ---- 1bis. Cloisonnement (Task 3 v2) : partager un document hors
     //         habilitations → 403 « Domaine non habilité » (fail-closed,
-    //         avant la lecture du fichier et tout appel FT).
+    //         avant la lecture du fichier et tout appel FT). Document SANS
+    //         type → visible par tous (garde `None`).
     if let Err(response) = ensure_document_allowed(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -361,7 +362,7 @@ async fn refresh_ft_share(
     //         doc absent OU soft-deleted → 404 « Document introuvable »,
     //         hors habilitations → 403 « Domaine non habilité ». AVANT tout
     //         appel FT (la garde ne fuit ni l'existence du transfert).
-    let doc_type = match sqlx::query_as::<_, (String,)>(
+    let doc_type = match sqlx::query_as::<_, (Option<String>,)>(
         "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&row.document_id)
@@ -376,7 +377,7 @@ async fn refresh_ft_share(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &doc_type,
+        doc_type.as_deref(),
     )
     .await
     {
@@ -518,19 +519,22 @@ async fn list_ft_shares(
         }
     }
 
-    // JOIN documents + document_types pour la clause domaine (types « both »
-    // toujours visibles à un habilité) ; G18 : `d.deleted_at IS NULL` — un
-    // document soft-deleté sort de l'historique (cohérence avec le refresh,
-    // qui répond déjà 404 sur le même maillon ; la ligne reste en base pour
-    // la traçabilité, seule la LECTURE la masque). $2 = habilitations.
+    // JOIN documents + LEFT JOIN document_types pour la clause domaine
+    // (types « both » toujours visibles à un habilité ; design 2026-11-29 :
+    // un document SANS type est visible par tous) ; G18 :
+    // `d.deleted_at IS NULL` — un document soft-deleté sort de l'historique
+    // (cohérence avec le refresh, qui répond déjà 404 sur le même maillon ;
+    // la ligne reste en base pour la traçabilité, seule la LECTURE la
+    // masque). $2 = habilitations.
     let mut sql = "SELECT f.id, f.document_id, f.destination_label, f.transfer_id, \
          f.status, f.shared_by, f.created_at FROM ft_shares f \
          JOIN documents d ON d.id = f.document_id AND d.deleted_at IS NULL \
-         JOIN document_types t ON t.id = d.type_id \
+         LEFT JOIN document_types t ON t.id = d.type_id \
          WHERE ($1::text IS NULL OR f.document_id = $1)"
         .to_string();
     if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
+                      OR d.type_id IS NULL)");
     }
     sql.push_str(" ORDER BY f.created_at DESC, f.id DESC");
     let mut rows_q = sqlx::query_as::<_, FtShareRow>(&sql).bind(&query.document_id);

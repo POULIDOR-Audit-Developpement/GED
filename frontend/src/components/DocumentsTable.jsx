@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
-import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { Archive, Bot, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
-import { isPdfDocument } from '../lib/pdf.js'
+import { isViewableDocument } from '../lib/pdf.js'
 
 // Rendu sûr de l'extrait de recherche (snippet Meili, Task 1 viewer PDF) :
 // split sur les seules balises littérales <mark>/</mark> produites par
@@ -33,11 +33,13 @@ function renderSnippet(snippet) {
 // v2 (Task 10) : action `onVersions` (icône History) optionnelle — l'entrée
 // avenant vivait dans PersonDetail (supprimé, Task 9 plan 2026-11-22-ged-
 // identities-ged-am) ; la prop reste branchable par une vue future.
-// Task 4 (viewer PDF) : action `onView` (icône Eye, AVANT Télécharger) —
-// rendue seulement si la prop existe ET que le filename finit par .pdf
-// (isPdfDocument, garde client) ; sémantique distincte de `onOpen`
+// Task 4 (viewer) : action `onView` (icône Eye, AVANT Télécharger) —
+// rendue seulement si la prop existe ET que le filename est visible dans le
+// viewer (isViewableDocument : PDF ou image .png/.jpg/.jpeg/.webp/.gif,
+// garde client ; le Content-Type réel re-tranche dans le viewer) ;
+// sémantique distincte de `onOpen`
 // (« Voir dans les documents », DeadlinesView) : ici on ouvre le viewer
-// PDF embarqué dans la vue appelante.
+// embarqué dans la vue appelante.
 export default function DocumentsTable({
   documents,
   canWrite = false,
@@ -109,7 +111,21 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td>
-                  <span className="hub-badge hub-badge--pill">{doc.type_libelle}</span>
+                  {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
+                      IA v1 : icône Bot quand le type a été posé par la
+                      classification (title explicatif ; toute modification
+                      humaine du type fait tomber aiSuggested côté API). */}
+                  <span
+                    className="hub-badge hub-badge--pill"
+                    title={doc.aiSuggested && doc.type_libelle
+                      ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                      : undefined}
+                  >
+                    {doc.type_libelle || 'Sans type'}
+                    {doc.aiSuggested && doc.type_libelle && (
+                      <Bot size={14} className="hub-icon" aria-hidden="true" />
+                    )}
+                  </span>
                 </td>
                 <td>
                   {doc.date_fin ? (
@@ -216,9 +232,9 @@ export default function DocumentsTable({
                         <History size={14} />
                       </button>
                     )}
-                    {onView && isPdfDocument(doc) && (
+                    {onView && isViewableDocument(doc) && (
                       <button type="button" className="hub-button hub-button-secondary hub-button--sm"
-                        aria-label={`Visualiser ${doc.titre}`} title="Visualiser le PDF"
+                        aria-label={`Visualiser ${doc.titre}`} title="Visualiser"
                         onClick={() => onView(doc)}>
                         <Eye size={14} />
                       </button>

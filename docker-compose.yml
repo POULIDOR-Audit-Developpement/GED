@@ -1,5 +1,5 @@
 # ============================================================
-# Docker Compose — GED Aide à Domicile (ged-am)
+# Docker Compose — GED (ged-am)
 # App fine sur socle POULIDOR (pattern canari, cf. docs/REFERENCE-APP-FINE.md)
 # ============================================================
 # Usage:
@@ -95,6 +95,49 @@ services:
     cap_drop:
       - ALL
 
+  # === IA (v1 — classification des types, Ollama GPU, OPT-IN) ===
+  # PROFIL "ai" : n'instancié QUE si COMPOSE_PROFILES contient "ai"
+  # (.env) — un déploiement sans GPU/cette fonction démarre exactement
+  # comme avant. Réseau INTERNE (aucun ports) ; modèles persistés dans
+  # le volume ; OLLAMA_KEEP_ALIVE garde le modèle chargé (pas de
+  # cold-start timeout après idle). Le worker ne dépend PAS de ce
+  # service : GED_AI_ENABLED=0 ou conteneur down = documents sans type,
+  # ingestion nominale (best-effort, miroir Meili).
+  ai:
+    image: ollama/ollama:0.40.19 # tag figé 2026-11-29 — jamais latest
+    profiles: ["ai"]
+    container_name: ${APP_SLUG:-ged-am}-ai
+    environment:
+      - OLLAMA_KEEP_ALIVE=30m
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - app-network
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 8G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
   # === API BACKEND (Rust — crate ged-am, hub-client embarqué) ===
   api:
     build:
@@ -160,6 +203,13 @@ services:
       - GED_TEXT_MAX_BYTES=${GED_TEXT_MAX_BYTES:-2000000}
       - GED_METADATA_MAX_BYTES=${GED_METADATA_MAX_BYTES:-8192}
       - GED_RETENTION_WARNING_DAYS=${GED_RETENTION_WARNING_DAYS:-30}
+      # Classification IA v1 (design 2026-11-29) — best-effort, OFF par
+      # défaut. Le conteneur ai n'existe QUE sous le profil compose "ai".
+      - GED_AI_ENABLED=${GED_AI_ENABLED:-0}
+      - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
+      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5:3b-instruct}
+      - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
+      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
     volumes:
       # Stockage externe — bind mount hôte (spec GED §3) : uid/gid 999 requis
       # (appuser image Rust)
@@ -273,6 +323,13 @@ services:
       - GED_TEXT_MAX_BYTES=${GED_TEXT_MAX_BYTES:-2000000}
       - GED_METADATA_MAX_BYTES=${GED_METADATA_MAX_BYTES:-8192}
       - GED_RETENTION_WARNING_DAYS=${GED_RETENTION_WARNING_DAYS:-30}
+      # Classification IA v1 (design 2026-11-29) — best-effort, OFF par
+      # défaut. Le conteneur ai n'existe QUE sous le profil compose "ai".
+      - GED_AI_ENABLED=${GED_AI_ENABLED:-0}
+      - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
+      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5:3b-instruct}
+      - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
+      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
     volumes:
       # Même bind mount que l'api — sain en multi-réplicas : seul le worker
       # qui a CLAIMÉ un job (lease) lit/traite le fichier, et les chemins
@@ -389,6 +446,10 @@ volumes:
   # api et worker(s) — /app/storage dans les deux containers.
   hub_shared_state:
     name: ${APP_SLUG:-ged-am}-hub-shared-state
+  # Modèles Ollama (classification IA v1, profil "ai" opt-in) — persistés
+  # entre les recréations du conteneur (`make ai-pull` n'est fait qu'une fois).
+  ollama_data:
+    name: ${APP_SLUG:-ged-am}-ollama-data
 
 # === RÉSEAUX ===
 networks:

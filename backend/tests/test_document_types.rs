@@ -58,16 +58,33 @@ async fn list_document_types_seeds_ordered() {
     assert_eq!(status, 200, "{body}");
 
     let items = body.as_array().expect("tableau nu (pas de pagination)");
-    assert_eq!(items.len(), 4, "4 seed types : {body}");
+    // Migration 006 (design 2026-11-29-ged-generalisation) : le catalogue
+    // seedé passe de 4 à 14 types (10 types ajoutés, sort_order 5-14).
+    assert_eq!(items.len(), 14, "14 seed types (4 v1 + 10 de la 006) : {body}");
 
-    // Ordre : actif=true d'abord (tous actifs au seed) puis sort_order 1..4.
+    // Ordre : actif=true d'abord (tous actifs au seed) puis sort_order 1..14.
     let codes: Vec<&str> = items
         .iter()
         .map(|t| t["code"].as_str().expect("code string"))
         .collect();
     assert_eq!(
         codes,
-        vec!["contrat", "avenant", "justificatif", "diplome"],
+        vec![
+            "contrat",
+            "avenant",
+            "justificatif",
+            "diplome",
+            "facture",
+            "devis",
+            "attestation",
+            "bulletin_salaire",
+            "certificat",
+            "piece_identite",
+            "rib",
+            "courrier",
+            "assurance",
+            "autre",
+        ],
         "ORDER BY actif DESC, sort_order ASC : {codes:?}"
     );
 
@@ -127,8 +144,10 @@ async fn create_type_admin_only() {
     let admin = common::token_for(&key, "root", "admin");
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
+    // Migration 006 : le code « attestation » est seedé — le test utilise un
+    // code libre (le POST doit rester une CRÉATION, pas un conflit d'unicité).
     let payload = json!({
-        "code": "attestation",
+        "code": "attestation-crud",
         "libelle": "Attestation d'accueil",
         "applies_to": "both",
         "sort_order": 5,
@@ -189,7 +208,7 @@ async fn create_type_admin_only() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    assert_eq!(body["code"], "attestation");
+    assert_eq!(body["code"], "attestation-crud");
     assert_eq!(body["libelle"], "Attestation d'accueil");
     assert_eq!(body["applies_to"], "both");
     assert_eq!(body["sort_order"], 5);
@@ -284,7 +303,7 @@ async fn create_type_validation_422_pydantic_shape() {
     assert_eq!(body["detail"][0]["type"], "enum", "{body}");
     assert_eq!(body["detail"][0]["loc"], json!(["body", "applies_to"]), "{body}");
 
-    // Rien n'a été écrit (3 validations rejetées + 4 seeds).
+    // Rien n'a été écrit (3 validations rejetées + les 14 seeds v1+006).
     let user = common::token_for(&key, "alice", "user");
     let (_, list) = serve(
         router,
@@ -293,7 +312,7 @@ async fn create_type_validation_422_pydantic_shape() {
     .await;
     assert_eq!(
         list.as_array().unwrap().len(),
-        4,
+        14,
         "aucun type écrit : {list}"
     );
 
@@ -594,6 +613,7 @@ async fn toggle_then_list() {
     let user = common::token_for(&key, "alice", "user");
 
     // Type créé avec sort_order=0 (devrait passer premier s'il était actif).
+    // Migration 006 : le code « attestation » est seedé — code libre ici.
     let (_, created) = serve(
         router.clone(),
         request(
@@ -601,7 +621,7 @@ async fn toggle_then_list() {
             "/api/document-types",
             Some(&admin),
             Some(json!({
-                "code": "attestation",
+                "code": "attestation-toggle",
                 "libelle": "Attestation",
                 "applies_to": "both",
                 "sort_order": 0,
@@ -629,7 +649,11 @@ async fn toggle_then_list() {
     )
     .await;
     let items = list.as_array().unwrap();
-    assert_eq!(items.len(), 5, "l'inactif reste listé : {list}");
+    assert_eq!(
+        items.len(),
+        15,
+        "l'inactif reste listé (14 seeds + le créé) : {list}"
+    );
     let codes: Vec<&str> = items
         .iter()
         .map(|t| t["code"].as_str().unwrap())
@@ -641,11 +665,21 @@ async fn toggle_then_list() {
             "avenant",
             "justificatif",
             "diplome",
+            "facture",
+            "devis",
             "attestation",
+            "bulletin_salaire",
+            "certificat",
+            "piece_identite",
+            "rib",
+            "courrier",
+            "assurance",
+            "autre",
+            "attestation-toggle",
         ],
         "actifs d'abord (sort_order), inactif en dernier : {codes:?}"
     );
-    assert_eq!(items[4]["actif"], false, "{list}");
+    assert_eq!(items[14]["actif"], false, "{list}");
 
     state.pool.close().await;
     teardown_db(&db.name).await;
@@ -1073,10 +1107,11 @@ async fn type_code_charset_rejected() {
         .expect("lecture type");
     assert_eq!(stored.0, "valide-put", "PUT refusés : code inchangé");
 
-    // Rien n'a été écrit à côté : les seeds (4) + le type du PUT seulement.
+    // Rien n'a été écrit à côté : les seeds (14 : v1 + 006) + le type du PUT
+    // seulement.
     let count: (i64,) =
         sqlx::query_as("SELECT count(*) FROM document_types").fetch_one(&state.pool).await.expect("count");
-    assert_eq!(count.0, 5, "les 422 n'écrivent rien : {}", count.0);
+    assert_eq!(count.0, 15, "les 422 n'écrivent rien : {}", count.0);
 
     state.pool.close().await;
     teardown_db(&db.name).await;
@@ -1120,6 +1155,96 @@ async fn type_code_charset_accepted() {
         .await;
         assert_eq!(status, 201, "code={code:?} : {body}");
         assert_eq!(body["code"], code, "{body}");
+    }
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+// ---------------------------------------------------------------------------
+// Migration 006 — catalogue élargi : les 10 nouveaux types sont seedés
+// (UUIDs figés, design 2026-11-29-ged-generalisation)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn seed_catalogue_elargi() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let router = app_router(state.clone());
+    let user = common::token_for(&key, "alice", "user");
+    let (status, body) = serve(
+        router,
+        request("GET", "/api/document-types", Some(&user), None),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let codes: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["code"].as_str().unwrap())
+        .collect();
+    for code in [
+        "facture",
+        "devis",
+        "attestation",
+        "bulletin_salaire",
+        "certificat",
+        "piece_identite",
+        "rib",
+        "courrier",
+        "assurance",
+        "autre",
+    ] {
+        assert!(codes.contains(&code), "type manquant : {code}");
+    }
+
+    // Domaines/rétentions par défaut posés par la 006 (facture : both/10 ans
+    // ; bulletin_salaire : rh/5 ans ; les 8 autres : both/rétention NULL =
+    // jamais purgée).
+    let facture = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["code"] == "facture")
+        .expect("facture présent");
+    assert_eq!(facture["domain"], "both");
+    assert_eq!(facture["retention_years"], 10);
+    let bulletin = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["code"] == "bulletin_salaire")
+        .expect("bulletin_salaire présent");
+    assert_eq!(bulletin["domain"], "rh");
+    assert_eq!(bulletin["retention_years"], 5);
+    assert_eq!(bulletin["applies_to"], "salarie");
+    for code in [
+        "devis",
+        "attestation",
+        "certificat",
+        "piece_identite",
+        "rib",
+        "courrier",
+        "assurance",
+        "autre",
+    ] {
+        let item = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["code"] == code)
+            .unwrap_or_else(|| panic!("{code} présent"));
+        assert_eq!(item["domain"], "both", "{code}");
+        assert!(
+            item["retention_years"].is_null(),
+            "{code} : rétention NULL (jamais purgée) : {item}"
+        );
     }
 
     state.pool.close().await;

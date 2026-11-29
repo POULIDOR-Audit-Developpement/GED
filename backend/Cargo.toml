@@ -1,4 +1,4 @@
-# GED Aide à Domicile — backend Rust de l'app fine (généré par INITIALISE v2).
+# GED — backend Rust de l'app fine (généré par INITIALISE v2).
 # Contrat Hub : hub-client embarqué (path dep backend/hub-client) — parité
 # stricte avec le socle Python ; matrice : HUBsocle/rust/CHANGELOG.md.
 [package]
@@ -6,7 +6,7 @@ name = "ged-am"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "GED documents clients et salariés (aide à domicile)"
+description = "GED documents clients et salariés"
 
 [dependencies]
 hub-client = { path = "hub-client" }

@@ -1,0 +1,542 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests classification IA v1 (design 2026-11-29-ged-ia-classification) —
+//! settings `GED_AI_*`, client `classify_document` (wiremock), hook worker
+//! première extraction, API `aiSuggested`. IA mockée PAR test (jamais
+//! d'Ollama en test) ; PostgreSQL réel jetable, skip gracieux sans
+//! `HUB_TEST_DATABASE_URL`.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{
+    app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains,
+    has_bin, minimal_pdf, mount_meili, multipart_request, request, serve, setup_test_db,
+    state_with_jwks, teardown_db, test_config, text_part,
+};
+use ged_am::settings::GedSettings;
+use ged_am::worker::run_once;
+use hub_client::state::AppState;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// id du type seedé `facture` (both, rétention 10 ans) — migration 006.
+const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
+/// id du type seedé `bulletin_salaire` (applies_to `salarie`) — migration 006.
+const SEED_BULLETIN: &str = "20765de9-8f07-4dc3-b91e-90a311edf334";
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+
+/// Task 1 — défauts `GED_AI_*` : OFF par défaut (seul `"1"` active), URL/
+/// modèle/timeout/extrait conformes au design ; `GED_AI_ENABLED=1` active.
+#[test]
+fn settings_defaults_ai_off() {
+    let d = GedSettings::defaults();
+    assert!(!d.ged_ai_enabled);
+    assert_eq!(d.ged_ai_url, "http://ai:11434");
+    assert_eq!(d.ged_ai_model, "qwen2.5:3b-instruct");
+    assert_eq!(d.ged_ai_timeout_ms, 10_000);
+    assert_eq!(d.ged_ai_max_text_bytes, 4_000);
+    let on = GedSettings::from_map(&common::map(&[("GED_AI_ENABLED", "1")]));
+    assert!(on.ged_ai_enabled);
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 — classify_document (wiremock, AUCUN Ollama en test)
+// ---------------------------------------------------------------------------
+
+/// Contexte IA : DB jetable + Meili/hub simulés (`server`) + serveur IA
+/// DÉDIÉ (`ai_server` — miroir test_worker, isolation par test) + router
+/// API (tokens chef manager / alice user, habilitations complètes).
+struct Ctx {
+    state: Arc<AppState>,
+    router: axum::Router,
+    manager: String,
+    user: String,
+    ged: Arc<GedSettings>,
+    ai_server: MockServer,
+    uploads: tempfile::TempDir,
+    db_name: String,
+}
+
+async fn mount(enabled: bool) -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let server = MockServer::start().await;
+    mount_meili(&server).await;
+    let key = generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
+    let ai_server = MockServer::start().await;
+    let mut cfg = test_config(&server);
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
+    cfg.insert("MEILI_URL".to_string(), server.uri());
+    cfg.insert("GED_AI_URL".to_string(), ai_server.uri());
+    if enabled {
+        cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
+    }
+    // Settings AVANT le move de cfg (miroir test_worker).
+    let ged = Arc::new(GedSettings::from_map(&cfg));
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    // Habilitations complètes (le cloisonnement v2 rend les types « both »
+    // invisibles d'un user sans habilitation) + tokens métier.
+    grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let manager = common::token_for(&key, "chef", "manager");
+    let user = common::token_for(&key, "alice", "user");
+    let router = app_router(state.clone());
+    Some(Ctx {
+        state,
+        router,
+        manager,
+        user,
+        ged,
+        ai_server,
+        uploads,
+        db_name: db.name,
+    })
+}
+
+impl Ctx {
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
+}
+
+/// INSERT direct d'un document (type/identité/texte paramétrables) —
+/// `classify_document` lit la LIGNE en base : aucun fichier requis.
+/// `text = None` = état PRÉ-extraction (`text_content` NULL, porté par le
+/// garde première-extraction du hook worker).
+async fn insert_doc(
+    pool: &PgPool,
+    type_id: Option<&str>,
+    ext_kind: Option<&str>,
+    text: Option<&str>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, ext_kind, text_content, date_debut) \
+         VALUES ($1, $2, 'Doc IA', 'doc.pdf', $1 || '.pdf', 'application/pdf', 10, $3, \
+         'tester', $4, $5, '2026-01-15')",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind("0".repeat(64))
+    .bind(ext_kind)
+    .bind(text)
+    .execute(pool)
+    .await
+    .expect("INSERT doc IA");
+    id
+}
+
+/// INSERT direct d'un job (state='pending').
+async fn insert_job(pool: &PgPool, document_id: &str, job_type: &str) {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, $3)")
+        .bind(&id)
+        .bind(document_id)
+        .bind(job_type)
+        .execute(pool)
+        .await
+        .expect("INSERT job IA");
+}
+
+/// Nombre d'appels reçus sur l'endpoint chat du serveur IA.
+async fn chat_calls(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .map(|r| {
+            r.iter()
+                .filter(|req| req.url.path() == "/v1/chat/completions")
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Mock de la réponse OpenAI-compatible du serveur IA (contenu du message
+/// assistant, tel quel).
+async fn mount_chat(server: &MockServer, content: &str) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": content}}]
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Lecture (type_id, ai_suggested, retention_until) d'une ligne document.
+async fn doc_state(pool: &PgPool, id: &str) -> (Option<String>, bool, Option<chrono::NaiveDate>) {
+    sqlx::query_as::<_, (Option<String>, bool, Option<chrono::NaiveDate>)>(
+        "SELECT type_id, ai_suggested, retention_until FROM documents WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .expect("SELECT doc IA")
+}
+
+#[tokio::test]
+async fn classify_happy_path_applies_type_and_retention() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    ctx.ai_server.reset().await;
+    assert!(applied, "classification réussie attendue");
+    let (type_id, ai_suggested, retention_until) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE));
+    assert!(ai_suggested, "flag ai_suggested posé");
+    // Review Focus 5 : rétention recalculée (facture = 10 ans depuis
+    // date_debut 2026-01-15) — sinon le doc IA-typé échappe à la purge RGPD.
+    assert_eq!(retention_until, Some(chrono::NaiveDate::from_ymd_opt(2036, 1, 15).unwrap()));
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_ai_down_leaves_untyped() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
+    // AUCUN mock sur ai_server → 404 : l'IA ne fait jamais échouer, ni typer.
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    ctx.ai_server.reset().await;
+    assert!(!applied);
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_bad_json_no_write() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
+    mount_chat(&ctx.ai_server, "voici mon avis: facture").await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    ctx.ai_server.reset().await;
+    assert!(!applied);
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_unknown_code_no_write() {
+    let Some(ctx) = mount(true).await else { return };
+    // Doc général (ext_kind NULL) : le catalogue proposé ne contient que les
+    // types `both` — `bulletin_salaire` (salarie) hors catalogue = le modèle
+    // ne fait pas autorité, aucune écriture.
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Bulletin de paie janvier")).await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"bulletin_salaire"}"#).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    ctx.ai_server.reset().await;
+    assert!(!applied);
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_catalogue_filtered_by_ext_kind() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let requests = ctx.ai_server.received_requests().await;
+    ctx.ai_server.reset().await;
+    assert!(applied);
+    let requests = requests.expect("requête IA capturée");
+    let chat: Vec<&wiremock::Request> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(chat.len(), 1, "exactement un appel IA");
+    let body: Value = serde_json::from_slice(&chat[0].body).expect("body JSON");
+    assert_eq!(body["model"], json!(ctx.ged.ged_ai_model));
+    assert_eq!(body["temperature"], json!(0));
+    let prompt = body["messages"][1]["content"].as_str().expect("user content");
+    assert!(prompt.contains("facture — Facture"), "libellé catalogue présent");
+    assert!(
+        !prompt.contains("bulletin_salaire"),
+        "type salarie filtré du catalogue d'un doc général (Review Focus 4)"
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_already_typed_no_call() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let requests = ctx.ai_server.received_requests().await;
+    ctx.ai_server.reset().await;
+    assert!(!applied, "doc déjà typé : aucun travail");
+    let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
+    assert!(no_call, "aucun appel IA pour un doc déjà typé");
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — hook worker : classification à la PREMIÈRE extraction seulement
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn worker_hook_first_extraction_only() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP hook IA : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount(true).await else { return };
+    let stored_path = format!("ia/{}.pdf", uuid::Uuid::new_v4());
+    let dir = ctx.uploads.path().join("ia");
+    std::fs::create_dir_all(&dir).expect("répertoire ia/");
+    std::fs::write(
+        ctx.uploads.path().join(&stored_path),
+        minimal_pdf("Facture janvier ref IATEST2026"),
+    )
+    .expect("écriture PDF");
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET stored_path = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&stored_path)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE stored_path");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+
+    // 1) PREMIÈRE extraction : type posé par l'IA + sync planifié.
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "1er passage : type IA posé");
+    assert!(ai_suggested, "flag posé au 1er passage");
+    let sync: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&id)
+    .fetch_optional(&ctx.state.pool)
+    .await
+    .expect("SELECT job sync");
+    assert!(sync.is_some(), "le sync Meili est enqueue APRÈS classification");
+
+    // 2) GARDE (Review Focus 1) : type vidé par PUT → réindex (job extract)
+    // → l'IA ne re-tape JAMAIS un choix humain (text_content déjà présent).
+    // Non-vacuité : on DRAINE d'abord le sync hérité de l'étape 1 (claim
+    // created_at ASC sinon), on RE-MONTE le mock après reset (sinon même
+    // une garde cassée ne typerait pas — 404), et on épingle le traitement
+    // EFFECTIF du job réindex (state='done').
+    sqlx::query(
+        "UPDATE documents SET type_id = NULL, ai_suggested = FALSE, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("UPDATE vidage type");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    // Draine TOUTE la file (sync hérité PUIS réindex) — le dernier tour
+    // ne trouve plus rien.
+    while run_once(&ctx.state, &ctx.ged).await {}
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None, "réindex traitée : le doc reste SANS type");
+    assert!(!ai_suggested);
+    let reindex_state: String = sqlx::query_scalar(
+        "SELECT state FROM jobs WHERE document_id = $1 AND job_type = 'extract' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("SELECT job réindex");
+    assert_eq!(reindex_state, "done", "la réindex a bien ÉTÉ traitée (non-vacuité)");
+    assert_eq!(
+        chat_calls(&ctx.ai_server).await,
+        1,
+        "exactement l'appel du 1er passage — la réindex n'appelle PAS l'IA"
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn worker_hook_disabled_no_call() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP hook IA : pdftotext absent de l'hôte");
+        return;
+    }
+    let Some(ctx) = mount(false).await else { return };
+    let stored_path = format!("ia/{}.pdf", uuid::Uuid::new_v4());
+    let dir = ctx.uploads.path().join("ia");
+    std::fs::create_dir_all(&dir).expect("répertoire ia/");
+    std::fs::write(
+        ctx.uploads.path().join(&stored_path),
+        minimal_pdf("Facture février ref IATEST2026"),
+    )
+    .expect("écriture PDF");
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET stored_path = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(&stored_path)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE stored_path");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None, "GED_AI_ENABLED=0 : doc sans type");
+    assert!(!ai_suggested);
+    assert_eq!(chat_calls(&ctx.ai_server).await, 0, "aucun appel IA (Review Focus 6)");
+    ctx.teardown().await;
+}
+
+
+// ---------------------------------------------------------------------------
+// Task 4 — API : `aiSuggested` exposé, PUT type fait tomber le flag
+// ---------------------------------------------------------------------------
+
+/// PUT avec `type_id` (changement OU vidage) → `aiSuggested: false` ;
+/// PUT SANS `type_id` → flag inchangé (sémantique `dual_option`).
+#[tokio::test]
+async fn put_type_id_resets_ai_flag() {
+    let Some(ctx) = mount(true).await else { return };
+    let parts = [
+        file_part("files", "f.pdf", "application/pdf", b"f".to_vec()),
+        text_part("type_id", SEED_FACTURE),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    assert_eq!(
+        item["aiSuggested"],
+        json!(false),
+        "201 expose aiSuggested:false : {item}"
+    );
+    let doc_id = item["id"].as_str().unwrap().to_string();
+
+    // Simule la classification IA du worker : flag posé en base.
+    sqlx::query("UPDATE documents SET ai_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE ai_suggested");
+
+    // PUT SANS type_id → flag INCHANGÉ (Review Focus dual_option).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Retitré"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(true),
+        "PUT sans type_id : flag inchangé : {body}"
+    );
+
+    // PUT CHANGEMENT de type → flag tombé.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_CONTRAT})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(false),
+        "changement de type : flag tombé : {body}"
+    );
+
+    // Flag re-posé + PUT VIDAGE (`type_id: null`) → tombé aussi.
+    sqlx::query("UPDATE documents SET ai_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE ai_suggested 2");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(false),
+        "vidage de type : flag tombé : {body}"
+    );
+    ctx.teardown().await;
+}
+
+/// 201 upload + GET liste/détail exposent `aiSuggested` (false à création).
+#[tokio::test]
+async fn upload_and_list_expose_ai_suggested_false() {
+    let Some(ctx) = mount(true).await else { return };
+    let parts = [file_part("files", "s.pdf", "application/pdf", b"s".to_vec())];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    assert_eq!(item["aiSuggested"], json!(false), "201 : {item}");
+    let doc_id = item["id"].as_str().unwrap().to_string();
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiSuggested"], json!(false), "détail : {body}");
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["items"].as_array().expect("items : {body}");
+    assert!(
+        items.iter().all(|i| i["aiSuggested"] == json!(false)),
+        "liste : tous aiSuggested:false : {body}"
+    );
+    ctx.teardown().await;
+}

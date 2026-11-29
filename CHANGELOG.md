@@ -1,3 +1,49 @@
+## [0.9.0] - 29 novembre 2026
+
+### 🗂️ GED générique — types optionnels et aperçu images
+
+- **Type de document optionnel** : un dépôt sans type est possible (badge
+  « Sans type », filtre dédié liste + recherche, édition vidable) — les
+  documents sans type restent visibles par tous (aucun cloisonnement).
+- **Type par fichier en multi-dépôt** : un type global « appliqué à tous » +
+  override par fichier via `type_ids` (JSON aligné sur l'ordre des fichiers) ;
+  rétro-compatible `type_id` unique (un seul appel HTTP conservé : atomicité
+  + dédoublonnage SHA-256 intra-lot).
+- **Catalogue élargi** (+10 types : Facture, Devis, Attestation, Bulletin de
+  salaire, Certificat, Pièce d'identité, RIB, Courrier, Assurance, Autre) —
+  toujours éditable dans l'Admin ; migration 006 additive (FK nullable).
+- **Aperçu images** dans le viewer embarqué (PNG/JPEG/WebP/GIF), zoom
+  partagé avec le PDF, aucune animation.
+- **Retrait des mentions sectorielles** : l'app s'intitule « GED ».
+- Sémantique API détaillée : `sans_type`, PUT `type_id: null` (vidage),
+  visibilité « sans type = both », rétention des docs non typés (jamais
+  purgés automatiquement).
+
+### 🤖 Classification IA v1 — conteneur dédié (Ollama)
+
+- **Conteneur `ai` dédié** (Ollama 0.40.19, GPU NVIDIA réservé, réseau
+  interne, aucun port publié, modèles persistés en volume) — OPT-IN par
+  profil compose (`COMPOSE_PROFILES=ai` + `GED_AI_ENABLED=1` +
+  `make ai-pull`) : sans activation, comportement strictement identique.
+- **Classification à la première extraction** des dépôts sans type :
+  catalogue filtré par cohérence d'identité (`ext_kind`, miroir
+  `check_coherence`), réponse revalidée côté worker (le modèle ne fait
+  jamais autorité), UPDATE gardé anti-course (`AND type_id IS NULL`).
+- **Type posé automatiquement + flag `ai_suggested`** (badge avec icône
+  dans la liste) : la première modification humaine du type (changement
+  ou vidage via PUT) fait tomber le flag ; les documents déjà typés ne
+  sont jamais re-classés (garde `text_content IS NULL`).
+- **RGPD identique au typage manuel** : `retention_until` recalculé par
+  `recompute_for_document` avant la synchro Meili.
+- **Best-effort absolu** : IA en panne/timeout/réponse malformée → `warn!`
+  + document sans type, ingestion et recherche jamais bloquées (miroir
+  sémantique Meili dégradé). `OLLAMA_KEEP_ALIVE=30m` (modèle chaud),
+  timeout `GED_AI_TIMEOUT_MS=10000`, extrait `GED_AI_MAX_TEXT_BYTES=4000`.
+- Migration 007 (`documents.ai_suggested`), champ API `aiSuggested`,
+  settings `GED_AI_*`, cible `make ai-pull`, README « Classification IA
+  (v1) ». Validé en réel : GPU RTX 3090 (`cap_drop: ALL` suffisant),
+  classification 224 tok/s à chaud, panne IA sans impact.
+
 ## [0.8.0] - 28 novembre 2026
 
 ### 📄 Viewer PDF embarqué + surlignage de recherche

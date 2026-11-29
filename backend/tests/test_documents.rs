@@ -43,12 +43,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 24 clés exactes (colonnes documents exposées +
+/// DocumentItem : 25 clés exactes (colonnes documents exposées +
 /// search_status/retention_until/metadata v2 Task 4 + identité externe
 /// Task 5 : extKind/extId/extNom/extPrenom/personName — camelCase, miroir
-/// du lookup persons — + type_* du type) — `stored_path` JAMAIS exposé,
-/// `person_id`/`person_*` du JOIN persons disparus (shape unique, Tasks
-/// 8/10/11/12).
+/// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007)
+/// — `stored_path` JAMAIS exposé, `person_id`/`person_*` du JOIN persons
+/// disparus (shape unique, Tasks 8/10/11/12).
 fn assert_document_item_shape(item: &Value) {
     let obj = item.as_object().expect("objet DocumentItem");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -56,6 +56,7 @@ fn assert_document_item_shape(item: &Value) {
     assert_eq!(
         keys,
         vec![
+            "aiSuggested",
             "created_at",
             "date_debut",
             "date_fin",
@@ -83,7 +84,7 @@ fn assert_document_item_shape(item: &Value) {
         ],
         "shape DocumentItem exacte : {item}"
     );
-    assert_eq!(obj.len(), 24, "set de clés épinglé (aucune extra) : {item}");
+    assert_eq!(obj.len(), 25, "set de clés épinglé (aucune extra) : {item}");
     assert!(
         obj.get("stored_path").is_none(),
         "stored_path jamais exposé : {item}"
@@ -1601,7 +1602,7 @@ async fn patch_status_lifecycle() {
 
 // ---------------------------------------------------------------------------
 // Upload — dates invalides, type/person inconnus (ordre du plan : type AVANT
-// person), shape pydantic sur champ requis manquant
+// person), type_id absent → 201 sans type (design 2026-11-29)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1656,16 +1657,20 @@ async fn upload_validation_errors() {
         "type inconnu : aucun appel proxy"
     );
 
-    // type_id absent → 422 shape pydantic loc ["body","type_id"].
+    // type_id absent → 201 SANS type (design 2026-11-29-ged-generalisation :
+    // `documents.type_id` est nullable, la shape pydantic « Field required »
+    // a disparu — contract piné aussi dans
+    // test_type_optional::upload_without_type_201_null).
     let parts = [file_part("files", "d.pdf", "application/pdf", b"d".to_vec())];
     let (status, body) = serve(
         ctx.router,
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
     )
     .await;
-    assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "type_id"]), "{body}");
-    assert_eq!(body["detail"][0]["type"], "missing", "{body}");
+    assert_eq!(status, 201, "{body}");
+    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    assert!(item["type_id"].is_null(), "type_id null : {body}");
+    assert!(item["type_code"].is_null(), "type_code null : {body}");
 }
 
 // ---------------------------------------------------------------------------

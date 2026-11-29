@@ -17,10 +17,14 @@
 //!   UPLOADS_DIR, taille + SHA-256 incrémentaux — jamais d'octets complets
 //!   en RAM) avec abort early au fil des parts : nb fichiers > limite (422
 //!   « Trop de fichiers ») ou taille > limite (422 « Fichier trop
-//!   volumineux ») arrêtent la lecture dès détection. Puis dates → type
-//!   existe (404) → identité externe résolue SERVEUR (422 fail-closed) →
-//!   cohérence applies_to/kind (422), toutes AVANT tout déplacement de
-//!   temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
+//!   volumineux ») arrêtent la lecture dès détection. Puis dates → types
+//!   par fichier (design 2026-11-29-ged-generalisation : champ `type_ids`
+//!   JSON `[string|null,…]` aligné sur l'ordre des parties `files`,
+//!   prioritaire sur `type_id` unique — rétro-compat ; aucun champ → lot
+//!   SANS type, `documents.type_id` NULL depuis la migration 006) → types
+//!   distincts existent (404) → identité externe résolue SERVEUR (422
+//!   fail-closed) → cohérence applies_to/kind (422) par type, toutes AVANT
+//!   tout déplacement de temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
 //!   ENSEMBLE, résolution 1) proxy-metier `resolve_by_id` (snapshot
 //!   ext_nom/ext_prenom frais) → 2) repli `person_cache::get` → 3) 422
 //!   « Identité inconnue » (404 amont) / « Identité non vérifiable » (proxy
@@ -176,11 +180,14 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
 // ---------------------------------------------------------------------------
 
 /// Ligne document + champs du type (miroir SELECT_DOCUMENT) — jamais
-/// sérialisée directement : passer par [`document_item_json`].
+/// sérialisée directement : passer par [`document_item_json`]. Type
+/// NULLABLE (design 2026-11-29-ged-generalisation) : `type_id`/`type_code`/
+/// `type_libelle`/`type_domain` sont `Option<String>` — `None` = document
+/// sans type (visible par tous).
 #[derive(Debug, sqlx::FromRow)]
 pub struct DocumentRow {
     pub id: String,
-    pub type_id: String,
+    pub type_id: Option<String>,
     pub titre: String,
     pub filename: String,
     pub stored_path: String,
@@ -206,27 +213,32 @@ pub struct DocumentRow {
     pub ext_id: Option<String>,
     pub ext_nom: Option<String>,
     pub ext_prenom: Option<String>,
-    pub type_code: String,
-    pub type_libelle: String,
+    pub type_code: Option<String>,
+    pub type_libelle: Option<String>,
     /// Domaine métier du type (`rh` | `medicosocial` | `both`) — v2 Task 7,
-    /// consommé par le doc Meili (facet `domain`).
-    pub type_domain: String,
+    /// consommé par le doc Meili (facet `domain`) ; `None` = document sans
+    /// type.
+    pub type_domain: Option<String>,
+    /// Type posé par la classification IA v1 (migration 007) — `true`
+    /// jusqu'à la première modification humaine du type (PUT).
+    pub ai_suggested: bool,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
-/// deadlines Task 8) — JOIN document_types SANS join persons (Task 5 : les
-/// documents portent leur identité en colonnes ext_* ; la colonne legacy
-/// des fiches internes n'est plus projetée, Task 7). `pub` : partagée avec
-/// `routes::deadlines` et `routes::ft_shares` (une seule définition,
-/// shape DocumentRow unique).
+/// deadlines Task 8) — LEFT JOIN document_types (design 2026-11-29 : un
+/// document SANS type reste lisible, type_* à NULL) SANS join persons
+/// (Task 5 : les documents portent leur identité en colonnes ext_* ; la
+/// colonne legacy des fiches internes n'est plus projetée, Task 7). `pub` :
+/// partagée avec `routes::deadlines` et `routes::ft_shares` (une seule
+/// définition, shape DocumentRow unique).
 pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
-     d.search_status, d.retention_until, d.metadata, \
+     d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
-     JOIN document_types t ON t.id = d.type_id";
+     LEFT JOIN document_types t ON t.id = d.type_id";
 
 /// Shape `DocumentItem` du plan — centralisée UNE fois, utilisée partout
 /// (stored_path volontairement absent : jamais exposé, spec §8). v2
@@ -266,6 +278,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "personName": person_name,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
+        "aiSuggested": row.ai_suggested,
     })
 }
 
@@ -591,6 +604,53 @@ impl ResolvedIdentity {
     const EXT_SOURCE: &'static str = "philia";
 }
 
+/// Segment de chemin de stockage d'un document SANS type (design
+/// 2026-11-29-ged-generalisation) — arbo
+/// `{kind}/{identité}/non-classe/{YYYY}/{MM}/` (format `is_safe_component`
+/// respecté : alnum + tiret).
+const STORAGE_UNTYPED: &str = "non-classe";
+
+/// Types EFFECTIFS par fichier du dépôt (design 2026-11-29-ged-generalisation)
+/// — `type_ids` présent → prioritaire sur `type_id` (rétro-compat) :
+/// - `type_ids` (chaîne JSON `[string|null, …]`, alignée sur l'ordre
+///   d'ARRIVÉE des parties `files` — les champs texte partent dans une
+///   HashMap, seul l'ordre des fichiers compte) : JSON invalide ou entrée
+///   non string/null → 422 « type_ids invalide : tableau JSON attendu » ;
+///   longueur ≠ nombre de fichiers → 422 « type_ids doit contenir autant
+///   d'entrées que de fichiers ({n}) » ;
+/// - sinon `type_id` unique non vide → le même type pour tout le lot
+///   (comportement historique inchangé) ;
+/// - sinon (aucun champ, ou vide) → tout le lot sans type (`None`).
+fn build_per_file_types(
+    fields: &HashMap<String, String>,
+    n_files: usize,
+) -> Result<Vec<Option<String>>, Response> {
+    if let Some(raw) = fields.get("type_ids").filter(|v| !v.is_empty()) {
+        let parsed: Vec<Option<String>> = match serde_json::from_str(raw) {
+            Ok(value) => value,
+            Err(_) => {
+                return Err(detail_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "type_ids invalide : tableau JSON attendu".to_string(),
+                ))
+            }
+        };
+        if parsed.len() != n_files {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "type_ids doit contenir autant d'entrées que de fichiers ({n_files})"
+                ),
+            ));
+        }
+        return Ok(parsed);
+    }
+    if let Some(id) = fields.get("type_id").filter(|v| !v.is_empty()) {
+        return Ok(vec![Some(id.clone()); n_files]);
+    }
+    Ok(vec![None; n_files])
+}
+
 async fn upload_documents(
     State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
@@ -699,7 +759,10 @@ async fn upload_documents(
     //         posée par fichier juste avant l'INSERT (version_cycle_detected).
     let parent_id = match fields.get("parent_document_id").filter(|p| !p.is_empty()) {
         Some(raw) => {
-            let parent_row = sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, String)>(
+            // type_id est NULLABLE (migration 006) : un parent sans type est
+            // référençable — la garde de cloisonnement le traite comme
+            // visible par tous (`ensure_document_allowed(None)` → Ok).
+            let parent_row = sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, Option<String>)>(
                 "SELECT deleted_at, type_id FROM documents WHERE id = $1",
             )
             .bind(raw)
@@ -726,12 +789,13 @@ async fn upload_documents(
             // 403 « Domaine non habilité » AVANT toute écriture (miroir
             // download/PUT ; sinon un manager rh chaînerait un avenant sur
             // un doc médico invisible). La garde prend le TYPE du parent
-            // (même contrat que download/PUT).
+            // (même contrat que download/PUT) ; parent SANS type → visible
+            // par tous (garde `None` → Ok).
             if let Err(response) = ensure_document_allowed(
                 &state.pool,
                 guard.payload(),
                 &state.cfg.app_slug,
-                &parent_type_id,
+                parent_type_id.as_deref(),
             )
             .await
             {
@@ -742,35 +806,44 @@ async fn upload_documents(
         None => None,
     };
 
-    // ---- 4. Type existe (404 « Type introuvable »).
-    let type_id = match fields.get("type_id") {
-        Some(id) if !id.is_empty() => id.clone(),
-        _ => {
-            return (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({"detail": [{
-                    "type": "missing",
-                    "loc": ["body", "type_id"],
-                    "msg": "Field required",
-                    "input": Value::Null,
-                    "ctx": {},
-                }]})),
-            )
-                .into_response();
-        }
+    // ---- 4. Types par fichier (design 2026-11-29-ged-generalisation) :
+    //         `type_ids` prioritaire sur `type_id` (rétro-compat), aucun
+    //         champ → lot SANS type. Puis lecture des types DISTINCTS
+    //         fournis (404 « Type introuvable » contrôlé AVANT la résolution
+    //         identité — aucun appel proxy, ordre historique conservé) :
+    //         id → (code, libellé, applies_to, domain) pour la cohérence,
+    //         le cloisonnement, le stockage et la réponse 201.
+    let per_file_types = match build_per_file_types(&fields, files.len()) {
+        Ok(types) => types,
+        Err(response) => return response,
     };
-    let (type_code, applies_to, type_domain) =
-        match sqlx::query_as::<_, (String, String, String)>(
-            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+    let mut seen_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let distinct_type_ids: Vec<String> = per_file_types
+        .iter()
+        .flatten()
+        .filter(|id| seen_ids.insert(id.as_str()))
+        .cloned()
+        .collect();
+    let mut types_by_id: HashMap<String, (String, String, String, String)> = HashMap::new();
+    if !distinct_type_ids.is_empty() {
+        let rows = sqlx::query_as::<_, (String, String, String, String, String)>(
+            "SELECT id, code, libelle, applies_to, domain FROM document_types WHERE id = ANY($1)",
         )
-        .bind(&type_id)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some(row)) => row,
-            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        .bind(&distinct_type_ids)
+        .fetch_all(&state.pool)
+        .await;
+        match rows {
+            Ok(rows) => {
+                for (id, code, libelle, applies_to, domain) in rows {
+                    types_by_id.insert(id, (code, libelle, applies_to, domain));
+                }
+            }
             Err(err) => return db_error("Upload lecture type", err),
-        };
+        }
+        if types_by_id.len() != distinct_type_ids.len() {
+            return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string());
+        }
+    }
 
     // ---- 5. Identité externe (Task 6, specs D7/D8) : champs texte
     //         `ext_kind` + `ext_id` fournis ENSEMBLE ou absents ENSEMBLE
@@ -833,26 +906,35 @@ async fn upload_documents(
     };
 
     // ---- 6. Cohérence applies_to / kind (422, Review Focus 2 — rien écrit)
-    //         : kind = celui de l'identité externe (doc typé), None pour un
-    //         document général — sémantique inchangée.
-    if let Err(response) = check_coherence(
-        &applies_to,
-        &type_code,
-        identity.as_ref().map(|identity| identity.ext_kind.as_str()),
-    ) {
-        return response;
+    //         par type DISTINCT fourni (design 2026-11-29 : les entrées
+    //         `null` de `type_ids` n'ont pas de type → aucune contrainte) :
+    //         kind = celui de l'identité externe (commune au lot), None pour
+    //         un document général — sémantique inchangée.
+    for id in &distinct_type_ids {
+        let (code, _, applies_to, _) = &types_by_id[id];
+        if let Err(response) = check_coherence(
+            applies_to,
+            code,
+            identity.as_ref().map(|identity| identity.ext_kind.as_str()),
+        ) {
+            return response;
+        }
     }
 
-    // ---- 6bis. Cloisonnement (Task 3 v2, fail-closed) : le domaine du type
-    //         visé doit être habilité (types « both » visibles par tout
-    //         habilité ; admin/service bypassent). 403 AVANT toute écriture.
+    // ---- 6bis. Cloisonnement (Task 3 v2, fail-closed) : le domaine de
+    //         CHAQUE type visé doit être habilité (types « both » visibles
+    //         par tout habilité ; admin/service bypassent). 403 AVANT toute
+    //         écriture.
     let domains =
         allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
-    if !type_allowed(domains.as_ref(), &type_domain) {
-        return detail_response(
-            StatusCode::FORBIDDEN,
-            "Domaine non habilité".to_string(),
-        );
+    for id in &distinct_type_ids {
+        let (_, _, _, domain) = &types_by_id[id];
+        if !type_allowed(domains.as_ref(), domain) {
+            return detail_response(
+                StatusCode::FORBIDDEN,
+                "Domaine non habilité".to_string(),
+            );
+        }
     }
 
     // ---- 6ter. Dédoublonnage sha256 (Task 4 v2) : TOUT le batch est refusé
@@ -925,7 +1007,7 @@ async fn upload_documents(
     let uploaded_by = guard.payload().sub.clone();
 
     let mut created_ids: Vec<String> = Vec::with_capacity(files.len());
-    for file in files {
+    for (file_index, file) in files.into_iter().enumerate() {
         let doc_id = uuid::Uuid::new_v4().to_string();
         // Garde anti-cycle défensive (Task 8, spec §8) : le parent visé ne
         // doit avoir AUCUNE chaîne d'ancêtres contenant l'id du NOUVEAU
@@ -945,13 +1027,18 @@ async fn upload_documents(
         }
         // Nommage UUID pur (spec v2 §4) : nom = id serveur + extension
         // sûre (le nom original n'entre plus dans le chemin) ; partition
-        // année/mois du dépôt.
+        // année/mois du dépôt. Segment type PAR FICHIER : code du type visé
+        // ou « non-classe » ([`STORAGE_UNTYPED`]) pour un doc sans type.
         let ext = storage::safe_extension(&file.filename);
+        let type_segment = match &per_file_types[file_index] {
+            Some(id) => types_by_id[id].0.as_str(),
+            None => STORAGE_UNTYPED,
+        };
         let full = match storage::build_stored_path(
             base,
             &storage_kind,
             &storage_identity,
-            &type_code,
+            type_segment,
             &doc_id,
             &ext,
             Utc::now().date_naive(),
@@ -1029,7 +1116,9 @@ async fn upload_documents(
         .bind(ext_id)
         .bind(ext_nom)
         .bind(ext_prenom)
-        .bind(&type_id)
+        // Type PAR FICHIER : Option → NULL pour un document sans type
+        // (migration 006, design 2026-11-29-ged-generalisation).
+        .bind(per_file_types[file_index].clone())
         // titre défaut : nom de fichier (du dépôt, sinon filename nettoyé).
         .bind(if titre.is_empty() {
             &file.filename
@@ -1080,8 +1169,9 @@ async fn upload_documents(
         created_ids.push(doc_id);
     }
 
-    // ---- 9. 201 = tableau nu des DocumentItem créés (relecture JOIN pour
-    //         person_*/type_*), ordre de dépôt conservé.
+    // ---- 9. 201 = tableau nu des DocumentItem créés (relecture LEFT JOIN :
+    //         type_* NULL pour les documents sans type), ordre de dépôt
+    //         conservé.
     let rows = sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = ANY($1)"
     ))
@@ -1122,6 +1212,10 @@ pub struct ListQuery {
     /// Filtre kind de l'identité externe (spec §10, G3) : `client` |
     /// `salarie` (422 sinon) — les documents généraux sortent du filtre.
     ext_kind: Option<String>,
+    /// Filtre « sans type » (design 2026-11-29) : `true` → uniquement les
+    /// documents sans type (`type_id` NULL). Aucune validation (texte brut,
+    /// consommé par [`build_documents_filters`]).
+    sans_type: Option<String>,
     /// Curseur opaque de fenêtrage ([`keyset_encode_cursor`]) : absent =
     /// première page. L'ancien param `page` a DISPARU de la query (breaking
     /// assumé, spec vague 2 §3.1) : un ancien client qui l'envoie le voit
@@ -1161,6 +1255,9 @@ pub struct ListFilters {
     pub domain: Option<String>,
     /// Filtre kind de l'identité externe (spec §10, G3) — enum validé (422).
     pub ext_kind: Option<String>,
+    /// Filtre « sans type » (design 2026-11-29) : `true` → uniquement les
+    /// documents `type_id IS NULL`.
+    pub sans_type: Option<String>,
 }
 
 impl ListFilters {
@@ -1175,6 +1272,7 @@ impl ListFilters {
             meta: query.meta.clone(),
             domain: query.domain.clone(),
             ext_kind: query.ext_kind.clone(),
+            sans_type: query.sans_type.clone(),
         }
     }
 
@@ -1257,7 +1355,8 @@ fn next_binding(next_param: &mut usize) -> usize {
 ///   dans cet ordre, AVANT toute requête ;
 /// - `domains` = habilitations du porteur du token : `None` (admin/service)
 ///   → aucun filtrage, `Some(liste)` → clause habilitations parenthésée
-///   (`$n::text[]`, types `both` toujours visibles) ;
+///   (`$n::text[]`, types `both` toujours visibles, documents SANS type
+///   visibles par tous — design 2026-11-29) ;
 /// - le fail-closed `Some([])` (page vide sans requête) reste de la
 ///   responsabilité de l'appelant : il court-circuite AVANT tout SQL,
 ///   rien à construire dans ce cas ;
@@ -1281,6 +1380,7 @@ fn build_documents_filters(
     let type_id_i = next_binding(next_param);
     let status_i = next_binding(next_param);
     let pattern_i = next_binding(next_param);
+    let sans_type_i = next_binding(next_param);
     let mut clause = format!(
         "d.deleted_at IS NULL \
          AND (${ext_id_i}::text IS NULL OR d.ext_id = ${ext_id_i}) \
@@ -1288,13 +1388,19 @@ fn build_documents_filters(
          AND (${status_i}::text IS NULL OR d.status = ${status_i}) \
          AND (${pattern_i}::text IS NULL OR d.titre ILIKE ${pattern_i} \
          OR d.filename ILIKE ${pattern_i} \
-         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE ${pattern_i})"
+         OR (d.ext_nom || ' ' || d.ext_prenom) ILIKE ${pattern_i}) \
+         AND (${sans_type_i}::text IS DISTINCT FROM 'true' \
+         OR d.type_id IS NULL)"
     );
     let mut binds = vec![
         FilterValue::Text(filters.ext_id.clone()),
         FilterValue::Text(filters.type_id.clone()),
         FilterValue::Text(filters.status.clone()),
         FilterValue::Text(pattern),
+        // Filtre « sans type » (design 2026-11-29, ruling C1) : actif
+        // UNIQUEMENT sur la valeur `true` — absent ou toute autre valeur
+        // (p.ex. `false`) = aucun filtre (`IS DISTINCT FROM` couvre NULL).
+        FilterValue::Text(filters.sans_type.clone()),
     ];
 
     // Containment JSONB (v2 Task 4).
@@ -1323,11 +1429,14 @@ fn build_documents_filters(
         )));
     }
     // Clause habilitations parenthésée (Task 3 v2) : posée dès qu'une
-    // liste de domaines existe (bypass = None → aucune clause).
+    // liste de domaines existe (bypass = None → aucune clause). Design
+    // 2026-11-29 : un document SANS type est visible par tous (équivalent
+    // « both ») — `OR d.type_id IS NULL`.
     if let Some(list) = domains {
         let domains_i = next_binding(next_param);
         clause.push_str(&format!(
-            " AND (t.domain = 'both' OR t.domain = ANY(${domains_i}::text[]))"
+            " AND (t.domain = 'both' OR t.domain = ANY(${domains_i}::text[]) \
+             OR d.type_id IS NULL)"
         ));
         binds.push(FilterValue::TextList(list.clone()));
     }
@@ -1394,11 +1503,12 @@ pub async fn list_documents_sql(
     };
     match rows {
         Ok(items) => {
-            // Le compte partage le WHERE (JOIN document_types requis par la
-            // clause domaine ; FK 1:1 → aucune multiplication de lignes).
+            // Le compte partage le WHERE (LEFT JOIN document_types requis
+            // par la clause domaine ; FK 1:1 → aucune multiplication de
+            // lignes ; LEFT pour les documents sans type).
             let count_sql = format!(
                 "SELECT count(*) FROM documents d \
-                 JOIN document_types t ON t.id = d.type_id WHERE {filter}"
+                 LEFT JOIN document_types t ON t.id = d.type_id WHERE {filter}"
             );
             let total = bind_filters(sqlx::query_as::<_, (i64,)>(&count_sql), &binds)
                 .fetch_one(pool)
@@ -1609,11 +1719,11 @@ async fn documents_stats(
         Ok(built) => built,
         Err(response) => return response,
     };
-    // Même WHERE que la liste (JOIN document_types requis par la clause
-    // domaine ; FK 1:1 → aucune multiplication de lignes).
+    // Même WHERE que la liste (LEFT JOIN document_types requis par la
+    // clause domaine ; FK 1:1 → aucune multiplication de lignes).
     let count_sql = format!(
         "SELECT count(*) FROM documents d \
-         JOIN document_types t ON t.id = d.type_id WHERE {filter}"
+         LEFT JOIN document_types t ON t.id = d.type_id WHERE {filter}"
     );
     match bind_filters(sqlx::query_as::<_, (i64,)>(&count_sql), &binds)
         .fetch_one(&state.pool)
@@ -1651,7 +1761,7 @@ async fn download_document(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -1747,6 +1857,31 @@ where
     Option::<Value>::deserialize(deserializer).map(Some)
 }
 
+/// Planifie la réindexation Meili d'un document (miroir [`reindex_document`])
+/// : `search_status='pending'` + job extract enqueue — les deux écritures
+/// dans UNE transaction sqlx (G9 : pas de fenêtre « pending sans job »,
+/// le worker ré-extrait puis enchaîne le sync Meilisearch).
+async fn enqueue_search_reindex(pool: &sqlx::PgPool, doc_id: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(doc_id)
+    .execute(&mut *tx)
+    .await?;
+    let job_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+    )
+    .bind(&job_id)
+    .bind(doc_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn update_document(
     State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
@@ -1772,7 +1907,7 @@ async fn update_document(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -1871,44 +2006,49 @@ async fn update_document(
         }
     }
 
-    // ---- PAIRE EFFECTIVE (type) : fournie sinon existante, puis
-    //         re-validation complète cohérence (contrat du plan Task 7).
-    //         Task 7 : le kind de la cohérence vient UNIQUEMENT de
-    //         l'identité externe PORTÉE PAR LE DOCUMENT (`ext_kind`) — un
-    //         doc rattaché à une identité client garde la sémantique
-    //         « fiches client » au changement de type (général sans
-    //         identité → None, type « both » requis).
-    let new_type_id = match &input.type_id {
-        Some(v) => v.clone().unwrap_or_default(),
+    // ---- PAIRE EFFECTIVE (type) : design 2026-11-29 — `type_id` nullable :
+    //         `Some(Some(id))` = change (re-validé ci-dessous),
+    //         `Some(None)` = EFFACE le type (document sans type, visible par
+    //         tous), absent = inchangé (Review Focus 4). Task 7 : le kind de
+    //         la cohérence vient UNIQUEMENT de l'identité externe PORTÉE PAR
+    //         LE DOCUMENT (`ext_kind`) — un doc rattaché à une identité
+    //         client garde la sémantique « fiches client » au changement de
+    //         type (général sans identité → None, type « both » requis).
+    let new_type_id: Option<String> = match &input.type_id {
+        Some(v) => v.clone(),
         None => row.type_id.clone(),
     };
-
-    let (type_code, applies_to, new_type_domain) =
-        match sqlx::query_as::<_, (String, String, String)>(
-            "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
-        )
-        .bind(&new_type_id)
-        .fetch_optional(&state.pool)
-        .await
+    // Validation UNIQUEMENT sur changement EXPLICITE de type (`Some(Some)`)
+    // : effacer (`Some(None)`) ou ne rien changer n'a pas de type visé à
+    // re-valider.
+    if let Some(Some(id)) = &input.type_id {
+        let (type_code, applies_to, new_type_domain) =
+            match sqlx::query_as::<_, (String, String, String)>(
+                "SELECT code, applies_to, domain FROM document_types WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string())
+                }
+                Err(err) => return db_error("Édition lecture type", err),
+            };
+        let effective_kind = row.ext_kind.clone();
+        if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref())
         {
-            Ok(Some(row)) => row,
-            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
-            Err(err) => return db_error("Édition lecture type", err),
-        };
-    let effective_kind = row.ext_kind.clone();
-    if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref()) {
-        return response;
-    }
+            return response;
+        }
 
-    // Cloisonnement (Task 3 v2) : le type CIBLE doit être habilité (miroir
-    // upload, après check_coherence) — déplacement hors domaine → 403.
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
-    if !type_allowed(domains.as_ref(), &new_type_domain) {
-        return detail_response(
-            StatusCode::FORBIDDEN,
-            "Domaine non habilité".to_string(),
-        );
+        // Cloisonnement (Task 3 v2) : le type CIBLE doit être habilité
+        // (miroir upload, après check_coherence) — déplacement hors
+        // domaine → 403.
+        let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+        if !type_allowed(domains.as_ref(), &new_type_domain) {
+            return detail_response(StatusCode::FORBIDDEN, "Domaine non habilité".to_string());
+        }
     }
 
     // ---- UPDATE ciblé (seuls les champs fournis changent).
@@ -1922,10 +2062,14 @@ async fn update_document(
     let status = input.status.clone().flatten().unwrap_or(row.status.clone());
     let retention_until = new_retention_until.unwrap_or(row.retention_until);
     let metadata = new_metadata.unwrap_or(row.metadata.clone());
+    // Flag IA v1 : TOUTE modification humaine du type (changement ou
+    // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
+    // absent = inchangé (miroir `dual_option` du type lui-même).
+    let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
-         updated_at = NOW() \
+         ai_suggested = $10, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -1937,6 +2081,7 @@ async fn update_document(
     .bind(&status)
     .bind(retention_until)
     .bind(&metadata)
+    .bind(ai_suggested)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {
@@ -1955,6 +2100,21 @@ async fn update_document(
     {
         if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
             error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
+        }
+    }
+
+    // Réindexation Meili (review finale) : un changement de type —
+    // modification OU vidage (`Some(None)`) — désynchronise la recherche :
+    // le `type_code`/`domain` indexés dans Meili restent STALE (doc vidé
+    // invisible du filtre `sans_type=true` en mode recherche, déplacement
+    // rh↔medicosocial non cloisonné côté recherche). Miroir exact de
+    // [`reindex_document`] : search_status='pending' + job extract. Un PUT
+    // sans le champ type_id (type inchangé) ne déclenche RIEN. Best-effort,
+    // miroir du hook rétention ci-dessus (un doc resté stale sans job est
+    // rattrapé par le backfill au boot).
+    if new_type_id != row.type_id {
+        if let Err(err) = enqueue_search_reindex(&state.pool, &doc_id).await {
+            error!("❌ Enqueue réindexation après PUT ({doc_id}) : {err}");
         }
     }
 
@@ -2020,7 +2180,7 @@ async fn patch_status(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -2081,7 +2241,7 @@ async fn delete_document(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -2126,6 +2286,9 @@ struct SearchQuery {
     /// Filtre identité externe (Task 5) : id amont exact / kind.
     ext_id: Option<String>,
     ext_kind: Option<String>,
+    /// Filtre « sans type » (design 2026-11-29) : `true` → uniquement les
+    /// documents sans type (`type_code` null dans l'index).
+    sans_type: Option<String>,
     page: Option<i64>,
     page_size: Option<i64>,
 }
@@ -2197,15 +2360,21 @@ async fn search_documents(
     if let Some(list) = &domains {
         let quoted: Vec<String> = list.iter().map(|d| meili_quote(d)).collect();
         // Miroir de la clause SQL canonique (domain.rs) : les types « both »
-        // restent visibles à tout utilisateur HABILITÉ. Sans ce OR, les
-        // documents de types both (contrat/avenant/justificatif — seedés)
-        // seraient invisibles en recherche pour tout user habilité (gap
-        // adjacent du C1, révélé par la recette in-container).
+        // restent visibles à tout utilisateur HABILITÉ, et un document SANS
+        // type (`domain` null dans l'index — design 2026-11-29) est visible
+        // par tous. Sans ces OR, les documents de types both (contrat/
+        // avenant/justificatif — seedés) et les documents sans type
+        // seraient invisibles en recherche pour tout user habilité.
         clauses.push(format!(
-            "(domain IN [{}] OR domain = {})",
+            "(domain IN [{}] OR domain = {} OR domain IS NULL)",
             quoted.join(", "),
             meili_quote("both")
         ));
+    }
+    if query.sans_type.as_deref() == Some("true") {
+        // Design 2026-11-29 : « sans type » = `type_code` null dans l'index
+        // (miroir du filtre SQL `type_id IS NULL`).
+        clauses.push("type_code IS NULL".to_string());
     }
     if let Some(value) = query.type_code.as_deref().filter(|v| !v.is_empty()) {
         clauses.push(format!("type_code = {}", meili_quote(value)));
@@ -2320,6 +2489,9 @@ async fn search_documents(
                     // l'identité externe) — validation enum 422 incluse.
                     domain: query.domain.clone(),
                     ext_kind: query.ext_kind.clone(),
+                    // Design 2026-11-29 : parité « sans type » avec la liste
+                    // (clause `type_id IS NULL` via build_documents_filters).
+                    sans_type: query.sans_type.clone(),
                 },
                 page,
                 page_size,
@@ -2366,7 +2538,7 @@ async fn document_detail(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -2430,7 +2602,7 @@ async fn document_versions(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {
@@ -2489,7 +2661,10 @@ async fn document_versions(
          WHERE d.deleted_at IS NULL AND d.id IN (SELECT id FROM tree)"
     );
     if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($3::text[]))");
+        // Design 2026-11-29 : un document SANS type est visible par tous
+        // (`OR d.type_id IS NULL`, équivalent « both »).
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($3::text[]) \
+                      OR d.type_id IS NULL)");
     }
     sql.push_str(" ORDER BY d.created_at ASC, d.id ASC");
     let mut query = sqlx::query_as::<_, DocumentRow>(&sql)
@@ -2543,7 +2718,7 @@ async fn reindex_document(
         &state.pool,
         guard.payload(),
         &state.cfg.app_slug,
-        &row.type_id,
+        row.type_id.as_deref(),
     )
     .await
     {

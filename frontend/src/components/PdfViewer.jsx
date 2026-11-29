@@ -4,12 +4,14 @@ import {
   ChevronRight,
   Download,
   FileText,
+  Image,
   Maximize2,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
 import { useAuth } from '@poulidor/hub-socle'
+import { isImageDocument } from '../lib/pdf.js'
 import * as pdfjsLib from 'pdfjs-dist'
 // Worker pdf.js en asset Vite haché same-origin (?url) — la CSP nginx
 // `script-src 'self'` l'autorise ; CDN et blob: sont interdits (spec §5.2).
@@ -109,6 +111,14 @@ function applyCurrentHighlight(overlay, rectIndex) {
 // en divs absolues px viewport dérivées du rendu courant (aucun état React
 // pour les rects), navigation ‹ › occurrence avec compteur « n / total ».
 // query absent/null → aucun getTextContent, couche entièrement ignorée.
+//
+// v3 (Task 5, plan 2026-11-29-ged-generalisation) : le viewer affiche aussi
+// les IMAGES (Content-Type `image/*`) — blob → object URL (révoqué au
+// changement de doc / Réessayer / démontage), rendu <img> fit-width, zoom
+// en transform: scale (aucune animation, aucun re-render pixel) ;
+// couche de surlignage et navigation de page sautées (PDF uniquement).
+// Un Content-Type ni PDF ni image → erreur « Aperçu indisponible pour ce
+// format » existante.
 export default function PdfViewer({ doc, query, onClose, onDownload }) {
   const { authFetch } = useAuth()
   const [status, setStatus] = useState('loading') // 'loading' | 'error' | 'ready'
@@ -117,6 +127,10 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
   const [page, setPage] = useState(1)
   const [zoom, setZoom] = useState(null) // null = fit-width
   const [reloadNonce, setReloadNonce] = useState(0)
+  // v3 Task 5 — branche image : object URL du blob téléchargé (null = mode
+  // PDF / chargement). Révoqué systématiquement au cleanup de l'effet de
+  // chargement (changement de doc, Réessayer, démontage).
+  const [imageUrl, setImageUrl] = useState(null)
   // Task 5 — modèle occurrences : [{ page, rectIndex }] (rectIndex = index
   // du rect sur CETTE page, ordre = ordre des items puis des matches) ;
   // current = index dans occurrences, -1 = pas encore positionné ;
@@ -160,6 +174,15 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
   numPagesRef.current = numPages
 
   const title = doc?.titre || doc?.filename || 'Document'
+  // v3 Task 5 : type de document DÉRIVÉ du filename (miroir de la gate
+  // isViewableDocument) — disponible dès le montage, y compris pendant le
+  // chargement (imageUrl n'est posé qu'au passage en ready) : sert au
+  // libellé « Chargement de l'image… », à l'icône d'en-tête et au masquage
+  // de la nav de page. La BRANCHE DE RENDU img/canvas, elle, reste basée
+  // sur le contenu réellement chargé (isImage = object URL posé, après que
+  // le Content-Type a tranché).
+  const isImageDoc = isImageDocument(doc)
+  const isImage = Boolean(imageUrl)
 
   const goToPage = (next) => {
     const bounded = Math.min(numPagesRef.current, Math.max(1, next))
@@ -324,17 +347,21 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
     return () => observer.disconnect()
   }, [status])
 
-  // Chargement du PDF : flux /download existant (Bearer via authFetch) →
-  // garde Content-Type → arrayBuffer → getDocument({ data }). Le Réessayer
+  // Chargement du PDF OU de l'image (v3) : flux /download existant (Bearer
+  // via authFetch) → garde Content-Type → branche image (blob → object URL)
+  // ou branche PDF (arrayBuffer → getDocument({ data })). Le Réessayer
   // incrémente reloadNonce (remount du fetch). AbortController annulé au
-  // démontage et au changement de document.
+  // démontage et au changement de document ; l'object URL image est révoqué
+  // au même cleanup.
   useEffect(() => {
     if (!doc?.id) return undefined
     const controller = new AbortController()
     let cancelled = false
     let loadingTask = null
+    let objectUrl = null
     setStatus('loading')
     setErrorMsg(null)
+    setImageUrl(null)
     // Task 5 : le cache texte appartient au document précédent — vidé au
     // changement de doc (conservé entre deux changes de query, même doc).
     itemsCacheRef.current.clear()
@@ -359,8 +386,26 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
           return
         }
         // Review Focus 3 : le filename ne suffit pas, le Content-Type réel
-        // tranche (« application/pdf » attendu du backend).
+        // tranche (« application/pdf » ou « image/* » attendus du backend).
         const contentType = response.headers.get('content-type') || ''
+        if (contentType.startsWith('image/')) {
+          // v3 Task 5 — branche image : blob → object URL rendu en <img>
+          // (fit-width, zoom en transform: scale). La couche de surlignage
+          // n'existe pas ici (PDF uniquement) : aucun getTextContent.
+          const blob = await response.blob()
+          if (cancelled) return
+          objectUrl = URL.createObjectURL(blob)
+          pageRef.current = 1
+          setPage(1)
+          zoomRef.current = null
+          setZoom(null)
+          // Base du premier pas de zoom : « Ajusté » = 100 % pour une image
+          // (sinon le ref garderait l'échelle fit-width du PDF précédent).
+          effectiveZoomRef.current = 100
+          setImageUrl(objectUrl)
+          setStatus('ready')
+          return
+        }
         if (!contentType.startsWith('application/pdf')) {
           setStatus('error')
           setErrorMsg('Aperçu indisponible pour ce format')
@@ -402,6 +447,11 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
         pdfRef.current = null
       }
       if (loadingTask) loadingTask.destroy()
+      // v3 : l'object URL de la branche image est révoqué au changement de
+      // doc / Réessayer / démontage (miroir du controller.abort) — une
+      // nouvelle image recrée un URL frais.
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      setImageUrl(null)
       setNumPages(0)
     }
   }, [doc?.id, reloadNonce]) // eslint-disable-line react-hooks/exhaustive-deps
@@ -524,7 +574,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
   }
 
   return (
-    <section className="ged-viewer" aria-label={`Aperçu PDF : ${title}`}>
+    <section className="ged-viewer" aria-label={`Aperçu : ${title}`}>
       <div className="ged-viewer-toolbar">
         <span
           style={{
@@ -536,41 +586,47 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
             color: 'var(--hub-color-text)',
           }}
         >
-          <FileText size={16} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--hub-color-primary)' }} />
+          {isImageDoc ? (
+            <Image size={16} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--hub-color-primary)' }} />
+          ) : (
+            <FileText size={16} aria-hidden="true" style={{ flexShrink: 0, color: 'var(--hub-color-primary)' }} />
+          )}
           <span title={title} style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {title}
           </span>
         </span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
-          <button
-            type="button"
-            className="hub-button hub-button-secondary hub-button--sm"
-            aria-label="Page précédente"
-            onClick={() => goToPage(page - 1)}
-            disabled={page <= 1}
-          >
-            <ChevronLeft size={14} />
-          </button>
-          <span
-            style={{
-              color: 'var(--hub-color-muted)',
-              fontSize: 'var(--hub-font-size-sm)',
-              fontVariantNumeric: 'tabular-nums',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {page} / {numPages}
+        {!isImageDoc && (
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
+            <button
+              type="button"
+              className="hub-button hub-button-secondary hub-button--sm"
+              aria-label="Page précédente"
+              onClick={() => goToPage(page - 1)}
+              disabled={page <= 1}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span
+              style={{
+                color: 'var(--hub-color-muted)',
+                fontSize: 'var(--hub-font-size-sm)',
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {page} / {numPages}
+            </span>
+            <button
+              type="button"
+              className="hub-button hub-button-secondary hub-button--sm"
+              aria-label="Page suivante"
+              onClick={() => goToPage(page + 1)}
+              disabled={page >= numPages}
+            >
+              <ChevronRight size={14} />
+            </button>
           </span>
-          <button
-            type="button"
-            className="hub-button hub-button-secondary hub-button--sm"
-            aria-label="Page suivante"
-            onClick={() => goToPage(page + 1)}
-            disabled={page >= numPages}
-          >
-            <ChevronRight size={14} />
-          </button>
-        </span>
+        )}
         {query && status === 'ready' && (occurrences.length > 0 || scanCapped) && (
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
             <button
@@ -669,7 +725,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
 
       {status === 'loading' && (
         <p style={{ color: 'var(--hub-color-muted)', margin: 'var(--hub-space-3)' }}>
-          Chargement du PDF…
+          {isImageDoc ? 'Chargement de l’image…' : 'Chargement du PDF…'}
         </p>
       )}
       {status === 'error' && (
@@ -693,19 +749,37 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
       )}
       {status === 'ready' && (
         <div className="ged-viewer-page" ref={containerRef}>
-          {/* Wrapper positionné exactement sur le canvas ; Task 5 : la couche
-              d'overlay (divs .ged-hl absolues, px viewport) y est construite
-              par buildOverlay après chaque rendu — dérivée du rendu, jamais
-              d'un état React. pointer-events: none : la couche ne capte
-              rien (sélection/clics du PDF préservés). */}
-          <div style={{ position: 'relative', width: 'fit-content', margin: '0 auto' }}>
-            <canvas ref={canvasRef} aria-label={`Page ${page} sur ${numPages}`} />
-            <div
-              ref={overlayRef}
-              aria-hidden="true"
-              style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }}
+          {isImage ? (
+            /* v3 Task 5 — image : fit dans la largeur du conteneur, zoom
+               appliqué en transform: scale (réutilise zoom/stepZoom/
+               resetZoom, aucune animation) — le layout ne bouge pas,
+               choix perf/stabilité ; pas de couche de surlignage ici. */
+            <img
+              src={imageUrl}
+              alt={title}
+              style={{
+                display: 'block',
+                maxWidth: '100%',
+                margin: '0 auto',
+                transform: `scale(${(zoom ?? 100) / 100})`,
+                transformOrigin: 'center center',
+              }}
             />
-          </div>
+          ) : (
+            /* Wrapper positionné exactement sur le canvas ; Task 5 : la
+               couche d'overlay (divs .ged-hl absolues, px viewport) y est
+               construite par buildOverlay après chaque rendu — dérivée du
+               rendu, jamais d'un état React. pointer-events: none : la
+               couche ne capte rien (sélection/clics du PDF préservés). */
+            <div style={{ position: 'relative', width: 'fit-content', margin: '0 auto' }}>
+              <canvas ref={canvasRef} aria-label={`Page ${page} sur ${numPages}`} />
+              <div
+                ref={overlayRef}
+                aria-hidden="true"
+                style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none' }}
+              />
+            </div>
+          )}
         </div>
       )}
     </section>

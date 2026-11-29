@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! `ged-am` — GED documents clients et salariés (aide à domicile).
+//! `ged-am` — GED documents clients et salariés.
 //!
 //! Lib exposant le routeur métier ([`routes`]) ; le binaire `main.rs`
 //! assemble socle + métier (usage piné ruling G4 : register en fond, serve
 //! immédiat). App fine générée par INITIALISE v2 `--backend rust` (copie
 //! tokenisée du squelette, tests recopiés au fil des tâches).
 
+pub mod ai;
 pub mod extraction;
 pub mod meili;
 pub mod person_cache;

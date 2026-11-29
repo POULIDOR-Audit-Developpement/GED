@@ -1,6 +1,6 @@
 # 📚 Documentation API - HUBapp Template
 
-![Version](https://img.shields.io/badge/version-0.8.0-blue)
+![Version](https://img.shields.io/badge/version-0.9.0-blue)
 Cette documentation décrit tous les endpoints de l'API REST du template HUBapp.
 
 ## 🔗 Accès à la documentation interactive
@@ -492,7 +492,7 @@ PUT /api/preferences
 
 ## 🗂️ GED v2 (Documents)
 
-GED documents clients et salariés (aide à domicile) — backend Rust (axum + sqlx).
+GED documents clients et salariés — backend Rust (axum + sqlx).
 Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 
 ### Concepts v2
@@ -540,9 +540,15 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
   "extPrenom": "Claire",
   "personName": "Martin Claire",
   "type_code": "contrat",
-  "type_libelle": "Contrat"
+  "type_libelle": "Contrat",
+  "aiSuggested": false
 }
 ```
+
+> **`aiSuggested`** (IA v1) : `true` = type posé par la classification IA à
+> l'ingestion (badge « suggéré » dans l'UI) — la première modification
+> humaine du type via PUT (`type_id` fourni, changement ou vidage) repasse
+> le flag à `false`.
 
 > `extKind`/`extId`/`extNom`/`extPrenom` portent l'identité externe (clés
 > camelCase, miroir du lookup `/api/persons/lookup`) et `personName` est la
@@ -1021,6 +1027,41 @@ PUT /api/document-types/{id}
 (`string_pattern_mismatch`, cf. BUG-01 au POST), `applies_to`
 hors enum (« Input should be 'client', 'salarie' or 'both' »), « Code déjà utilisé »,
 `retention_years` hors bornes.
+
+### Documents sans type & `type_ids` par fichier
+
+> Type de document **optionnel** (2026-11-29) : un document peut exister sans
+> aucun type (document « général »).
+
+**Dépôt** — `POST /api/documents` :
+
+| Champ | Sémantique |
+|-------|------------|
+| `type_id` | type unique pour TOUT le lot (historique) · absent = documents sans type |
+| `type_ids` | tableau JSON `[string\|null]` **aligné sur l'ordre des parties `files`** : type par fichier, `null` = fichier sans type · **prioritaire** sur `type_id` · longueur ≠ nombre de fichiers → 422 « autant d'entrées » · JSON invalide → 422 « type_ids invalide » |
+
+**Filtre `sans_type`** — `GET /api/documents?sans_type=true` comme
+`GET /api/documents/search?sans_type=true` : **seul `true` filtre** (toute
+autre valeur ou absence du paramètre = aucun filtre).
+
+**Document sans type** :
+
+- `type_id`, `type_code`, `type_libelle` remontent `null` ;
+- **visible par tous** — aucun cloisonnement domaine ne s'applique, y compris
+  à un user SANS aucune habilitation (accès direct par id) ;
+- `retention_until` reste `null` : jamais purgé automatiquement.
+
+**Édition** — `PUT /api/documents/{id}` : `type_id` absent = inchangé ·
+`null` = efface le type · valeur = change. Un changement de type (modification
+OU vidage) **déclenche la réindexation de recherche** : `search_status`
+repasse à `pending` avec enqueue d'un job extract (miroir
+`POST /api/documents/{id}/reindex` — sans cela le `type_code` indexé dans
+Meili resterait stale : doc vidé invisible du filtre `sans_type=true` en mode
+recherche, déplacement rh↔medicosocial non cloisonné côté recherche).
+
+> **Écart assumé** : l'API n'exige pas `actif=true` sur le type fourni au
+> dépôt/PUT (un type désactivé reste accepté côté serveur) — l'UI filtre les
+> types actifs dans ses sélecteurs.
 
 ### Partage externe (FileTransfert)
 

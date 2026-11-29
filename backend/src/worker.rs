@@ -62,6 +62,7 @@ use hub_client::state::AppState;
 // résiduel — voir [`sweep_retention`]).
 use sqlx::Connection;
 
+use crate::ai;
 use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
 use crate::meili::MeiliClient;
 use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
@@ -550,13 +551,13 @@ async fn process_extract(
     document_id: &str,
     attempts: i32,
 ) {
-    let row = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT stored_path, mime_type FROM documents WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+        "SELECT stored_path, mime_type, text_content, type_id FROM documents WHERE id = $1",
     )
     .bind(document_id)
     .fetch_optional(&state.pool)
     .await;
-    let (stored_path, mime_type) = match row {
+    let (stored_path, mime_type, text_content, type_id) = match row {
         Ok(Some(row)) => row,
         Ok(None) => {
             warn!("⚠️ Job {job_id} : document {document_id} introuvable — job terminé");
@@ -599,6 +600,15 @@ async fn process_extract(
                 )
                 .await;
                 return;
+            }
+            // Classification IA v1 (design 2026-11-29-ged-ia-classification)
+            // : première extraction (text_content NULL AVANT extraction —
+            // un réindex PUT n'est JAMAIS re-classé) + document sans type.
+            // Best-effort : le résultat booléen est ignoré — l'IA ne fait
+            // jamais échouer l'ingestion, et le job `sync` enqueue plus bas
+            // indexera le type appliqué (une seule passe Meili).
+            if ged.ged_ai_enabled && text_content.is_none() && type_id.is_none() {
+                ai::classify_document(&state.pool, ged, document_id).await;
             }
             let _ = complete_job(&state.pool, job_id).await;
             // Enqueue du sync Meilisearch (Task 7, ruling 1 : l'INSERT est
