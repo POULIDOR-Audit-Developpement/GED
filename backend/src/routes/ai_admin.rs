@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
@@ -23,6 +25,7 @@ use tracing::warn;
 use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
+use super::detail_response;
 use crate::settings::GedSettings;
 
 /// Timeout de chaque sonde Ollama (miroir `health.rs::PROBE_TIMEOUT_MS`).
@@ -168,36 +171,56 @@ fn expires_in_seconds(raw: Option<&str>) -> Value {
 
 /// `GET /api/admin/ai/stats` — agrégats classification, documents VIVANTS
 /// uniquement (ruling builder-check : JOIN documents `deleted_at IS NULL`,
-/// périmètre homogène avec `pending` et les listes).
+/// périmètre homogène avec `pending` et les listes). Erreur SQL → 500
+/// `detail_response` (convention des endpoints DB — revue I1 : JAMAIS de
+/// zéros fabriqués ; le « jamais 500 » du design ne concerne que la sonde
+/// Ollama du status, dépendance externe).
 async fn ai_stats(
     State(state): State<Arc<AppState>>,
     Extension(_ged): Extension<Arc<GedSettings>>,
     _guard: RoleGuard,
-) -> Json<Value> {
+) -> Response {
     let pool = &state.pool;
-    let (pending, untyped, total): (i64, i64, i64) = sqlx::query_as(
-        "SELECT \
+    let (pending, untyped, total): (i64, i64, i64) =
+        match sqlx::query_as(
+            "SELECT \
            COUNT(*) FILTER (WHERE ai_suggested), \
            COUNT(*) FILTER (WHERE type_id IS NULL), \
            COUNT(*) \
          FROM documents WHERE deleted_at IS NULL",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or((0, 0, 0));
+        )
+        .fetch_one(pool)
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                return detail_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Stats IA indisponibles : {err}"),
+                )
+            }
+        };
 
     let mut suggested = 0i64;
     let mut accepted = 0i64;
     let mut corrected = 0i64;
     let mut cleared = 0i64;
-    let events = sqlx::query_as::<_, (String, i64)>(
+    let events = match sqlx::query_as::<_, (String, i64)>(
         "SELECT e.event, COUNT(*) FROM ai_events e \
          JOIN documents d ON d.id = e.document_id \
          WHERE d.deleted_at IS NULL GROUP BY e.event",
     )
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Stats IA indisponibles : {err}"),
+            )
+        }
+    };
     for (event, count) in events {
         match event.as_str() {
             "suggested" => suggested = count,
@@ -213,7 +236,7 @@ async fn ai_stats(
         Value::Null
     };
 
-    let by_type_rows = sqlx::query_as::<_, (String, i64, i64, i64)>(
+    let by_type_rows = match sqlx::query_as::<_, (String, i64, i64, i64)>(
         "SELECT e.type_code, \
            COUNT(*) FILTER (WHERE e.event = 'suggested'), \
            COUNT(*) FILTER (WHERE e.event = 'accepted'), \
@@ -226,7 +249,15 @@ async fn ai_stats(
     )
     .fetch_all(pool)
     .await
-    .unwrap_or_default();
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Stats IA indisponibles : {err}"),
+            )
+        }
+    };
     let by_type: Vec<Value> = by_type_rows
         .into_iter()
         .map(|(code, sugg, acc, corr)| {
@@ -245,4 +276,5 @@ async fn ai_stats(
         },
         "by_type": by_type,
     }))
+    .into_response()
 }

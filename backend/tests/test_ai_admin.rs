@@ -431,3 +431,26 @@ async fn admin_guard_403() {
     }
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Revue finale I1 — panne DB sur stats : 500, pas de zéros fabriqués
+// ---------------------------------------------------------------------------
+
+/// La table `ai_events` absente (panne/corruption) → 500 via detail_response
+/// (convention des endpoints DB) — JAMAIS un 200 aux compteurs à zéro qui
+/// ferait croire l'admin à « rien à valider » pendant une panne.
+#[tokio::test]
+async fn stats_db_error_is_500() {
+    let Some(ctx) = mount(true).await else { return };
+    sqlx::query("DROP TABLE ai_events")
+        .execute(&ctx.state.pool)
+        .await
+        .expect("DROP TABLE ai_events");
+    let (status, _) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/admin/ai/stats", Some(&ctx.admin), None),
+    )
+    .await;
+    assert_eq!(status, 500, "panne DB : 500 attendu (revue I1)");
+    ctx.teardown().await;
+}
