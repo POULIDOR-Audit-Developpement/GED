@@ -1,3 +1,37 @@
+## [0.12.0] - 29 novembre 2026
+
+### ✨ Shell socle complet — Header version/dark mode/déconnexion
+
+- `App.jsx` : Header socle (`components/Header.jsx`) en premier enfant de
+  `.hub-shell` — badge version, statut Hub, dark mode persisté
+  (`data-theme` + localStorage), Connexion/Déconnexion ; MessageArchive
+  en flottant. Vues GED (dashboard, documents, échéances, admin) et header
+  de page inline inchangés.
+- `styles/index.css` : barre du header global ciblée
+  `.hub-shell > header:not(.hub-container)` — le header de page inline
+  (`<header className="hub-container">`, rendu via fragment) est aussi
+  enfant direct de `.hub-shell` et doit rester intact ; `.loading`.
+  Tokens `--hub-*` uniquement.
+- `main.jsx` inchangé (contrat CSS `styles.css` déjà importé).
+- Parité HUBapp_TEMPLATE_base (routes/root.jsx). Vérifié : npm ci + vite
+  build OK (1657 modules).
+## [0.11.0] - 29 novembre 2026
+
+### 🧱 Socle 2.41.0 (fork template Rust)
+
+- **Pin socle** : `APP_SOCLE_TARGET` 2.38.0 → 2.41.0 (`.env.example` + `.env`,
+  clé socle uniquement) — déclaré au runtime via `/api/health/detailed`
+  (`socle_version`). Le mécanisme fork est inchangé : crate `hub-client`
+  vendored (backend/hub-client), snapshot socle/ resynchronisé.
+- **Parité crate vérifiée** : la crate vendored 0.1.0 est fonctionnellement
+  en sync avec HUBsocle/rust HEAD (tmp unique inter-conteneurs + register
+  idempotent déjà vendored par fff7321/c5ad9d7) ; seuls des commentaires
+  (neutralisation OSS 338180c) et le défaut local `HUB_TRANSFERT_SLUG`
+  (file-transfert) diffèrent — écrasement non effectué, adaptations locales
+  préservées.
+- Aucun changement de code : pas de rebuild d'image requis (env de
+  conteneurs mise à jour via compose).
+
 ## [0.10.0] - 29 novembre 2026
 
 ### 🤖 Tableau de bord IA admin
