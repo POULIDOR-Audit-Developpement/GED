@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { FileUp, Unlink, UserRound, X } from 'lucide-react'
+import { Eye, FileUp, Unlink, UserRound, X } from 'lucide-react'
 import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 import PersonSearchField from './PersonSearchField.jsx'
 
@@ -40,13 +40,17 @@ import PersonSearchField from './PersonSearchField.jsx'
 // `type_id` disparaît de l'envoi. Les overrides devenues invalides après
 // un changement d'identité retombent sur « Type global » (sinon un type
 // hors options partirait au dépôt → 422 « Type incohérent »).
-const MAX_FILES = 10
+const MAX_FILES = 1000
 const MAX_SIZE_BYTES = 50 * 1024 * 1024
+// Découpage des gros dépôts (design 2026-11-29-ged-upload-bulk) : sous-lots
+// séquentiels ≤ 100 fichiers ET ≤ 500 Mo par requête (nginx 1G inchangé).
+const MAX_BATCH_FILES = 100
+const MAX_BATCH_BYTES = 500 * 1024 * 1024
 const sizeLabel = `${Math.round(MAX_SIZE_BYTES / (1024 * 1024))} Mo`
 
 const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
 
-export default function DocumentUpload({ parentDocument = null, types = [], onClose, onUploaded }) {
+export default function DocumentUpload({ parentDocument = null, types = [], onClose, onUploaded, onViewDocument }) {
   const [files, setFiles] = useState([])
   const [dragActive, setDragActive] = useState(false)
   const [localError, setLocalError] = useState(null)
@@ -163,33 +167,77 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
     })
   }
 
+  // Dépôt en masse : découpage en sous-lots + accumulation des résultats.
+  const [batchLabel, setBatchLabel] = useState('')
+  const [createdCount, setCreatedCount] = useState(0)
+  const [skippedAll, setSkippedAll] = useState([])
+
+  const buildBatches = (list) => {
+    const batches = []
+    let current = []
+    let bytes = 0
+    for (const file of list) {
+      // Bornes : nb fichiers OU volume cumulé (un fichier isolé > 500 Mo
+      // part seul — le cap 50 Mo/fichier backend le refusera à part, 422).
+      if (current.length > 0 && (current.length >= MAX_BATCH_FILES || bytes + file.size > MAX_BATCH_BYTES)) {
+        batches.push(current)
+        current = []
+        bytes = 0
+      }
+      current.push(file)
+      bytes += file.size
+    }
+    if (current.length > 0) batches.push(current)
+    return batches
+  }
+
   const submit = async (event) => {
     event.preventDefault()
     setLocalError(null)
+    setSkippedAll([])
+    setCreatedCount(0)
     if (files.length === 0) {
       setLocalError(new Error('Ajoutez au moins un fichier.'))
       return
     }
+    const batches = buildBatches(files)
+    const createdAll = []
+    const skippedLocal = []
     try {
-      const created = await upload({
-        files,
-        fields: {
-          // v3 Task 4 : `type_ids` (chaîne JSON côté hook) — par fichier :
-          // override dédiée, sinon type global, sinon null = sans type.
-          // Aligné sur l'ordre des `files` (contrat backend Task 2).
-          type_ids: files.map((file) => fileTypes[`${file.name}:${file.size}`] || typeId || null),
-          // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
-          // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
-          ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
-          date_debut: dateDebut,
-          date_fin: dateFin,
-          notes: notes.trim(),
-          parent_document_id: parentDocument?.id,
-        },
-      })
-      onUploaded?.(created)
-      onClose()
+      // Séquentiel STRICT (anti-saturation) : un seul sous-lot en vol à la
+      // fois — le traitement aval reste dans la file du worker.
+      for (let index = 0; index < batches.length; index++) {
+        setBatchLabel(`Lot ${index + 1}/${batches.length}`)
+        const batch = batches[index]
+        const body = await upload({
+          files: batch,
+          fields: {
+            // v3 Task 4 : `type_ids` (chaîne JSON côté hook) — par fichier :
+            // override dédiée, sinon type global, sinon null = sans type.
+            // Aligné sur l'ordre des fichiers DU SOUS-LOT (contrat backend).
+            type_ids: batch.map((file) => fileTypes[`${file.name}:${file.size}`] || typeId || null),
+            // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
+            // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
+            ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
+            date_debut: dateDebut,
+            date_fin: dateFin,
+            notes: notes.trim(),
+            parent_document_id: parentDocument?.id,
+          },
+        })
+        const items = Array.isArray(body?.items) ? body.items : []
+        createdAll.push(...items)
+        if (Array.isArray(body?.skipped)) skippedLocal.push(...body.skipped)
+        setCreatedCount(createdAll.length)
+        setSkippedAll(skippedLocal)
+      }
+      setBatchLabel('')
+      if (createdAll.length > 0) onUploaded?.(createdAll)
+      // Des doublons ignorés → le dialogue RESTE ouvert (avertissement +
+      // « Visualiser »). Sinon : fermeture (comportement historique).
+      if (skippedLocal.length === 0) onClose()
     } catch (error) {
+      setBatchLabel('')
       setLocalError(error)
     }
   }
@@ -250,7 +298,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
               Glissez-déposez vos fichiers ici
             </p>
             <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-              ou cliquez pour parcourir — {sizeLabel} max par fichier, {MAX_FILES} fichiers max
+              ou cliquez pour parcourir — {sizeLabel} max par fichier, jusqu'à {MAX_FILES} fichiers (envoyés par lots)
             </p>
             <input
               ref={inputRef}
@@ -425,7 +473,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
             <div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 'var(--hub-font-size-sm)', color: 'var(--hub-color-muted)' }}>
                 <span>Envoi en cours…</span>
-                <span>{progress} %</span>
+                <span>{batchLabel ? `${batchLabel} — ` : ''}{progress} %</span>
               </div>
               <div className="ged-progress" role="progressbar" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
                 <div style={{ width: `${progress}%` }} />
@@ -434,6 +482,44 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
           )}
         </div>
         <div className="hub-modal-footer">
+          {skippedAll.length > 0 && (
+            <div className="hub-alert hub-alert-warning" role="status">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-2)', width: '100%' }}>
+                <strong>
+                  {createdCount} document{createdCount > 1 ? 's' : ''} déposé{createdCount > 1 ? 's' : ''},{' '}
+                  {skippedAll.length} fichier{skippedAll.length > 1 ? 's' : ''} ignoré{skippedAll.length > 1 ? 's' : ''} comme doublon{skippedAll.length > 1 ? 's' : ''} (même contenu) :
+                </strong>
+                <ul style={{ margin: 0, paddingLeft: 'var(--hub-space-4)', display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-1)' }}>
+                  {skippedAll.map((entry, index) => (
+                    <li key={`${entry.filename}:${index}`} style={{ display: 'flex', alignItems: 'center', gap: 'var(--hub-space-2)', flexWrap: 'wrap' }}>
+                      <span>{entry.filename}</span>
+                      {entry.reason === 'duplicate_existing' && entry.existing_titre && (
+                        <span style={{ color: 'var(--hub-color-muted)' }}>
+                          — déjà dans la GED : « {entry.existing_titre} »
+                        </span>
+                      )}
+                      {entry.reason === 'duplicate_in_batch' && (
+                        <span style={{ color: 'var(--hub-color-muted)' }}>— doublon d'un fichier de ce dépôt</span>
+                      )}
+                      {entry.reason === 'duplicate_existing' && entry.existing_document_id && onViewDocument && (
+                        <button
+                          type="button"
+                          className="hub-button hub-button-secondary"
+                          style={{ minHeight: 28, padding: '0 8px', fontSize: 'var(--hub-font-size-xs)' }}
+                          onClick={() => onViewDocument(entry.existing_document_id)}
+                        >
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
+                            <Eye size={14} className="hub-icon" />
+                            Visualiser le doublon
+                          </span>
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={uploading}>
             Annuler
           </button>
