@@ -30,6 +30,16 @@ import PersonSearchField from './PersonSearchField.jsx'
 // rattaché deviendrait un document général). La saisie metadata reste dans
 // le dialogue d'édition (ruling 5) ; le hook transporte `metadata` si un
 // jour nécessaire.
+//
+// v3 (Task 4, plan 2026-11-29-ged-generalisation) : le type n'est plus
+// obligatoire — type GLOBAL optionnel (« Aucun type », appliqué à tous les
+// fichiers) surchargé par fichier via un select « Type global » dans la
+// liste. Envoi via le champ multipart `type_ids` — chaîne JSON alignée sur
+// l'ordre des `files` (null = sans type), sérialisée par le hook (les
+// valeurs objets passent en JSON.stringify) ; l'ancien champ unique
+// `type_id` disparaît de l'envoi. Les overrides devenues invalides après
+// un changement d'identité retombent sur « Type global » (sinon un type
+// hors options partirait au dépôt → 422 « Type incohérent »).
 const MAX_FILES = 10
 const MAX_SIZE_BYTES = 50 * 1024 * 1024
 const sizeLabel = `${Math.round(MAX_SIZE_BYTES / (1024 * 1024))} Mo`
@@ -79,6 +89,10 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
       ? parentDocument.type_id
       : '',
   )
+  // Overrides de type PAR FICHIER (v3 Task 4) : clé `${name}:${size}` (même
+  // clé que la liste ci-dessous) → id de type ; '' ou absence = « Type
+  // global » (la valeur du select global s'applique).
+  const [fileTypes, setFileTypes] = useState({})
   const [dateDebut, setDateDebut] = useState('')
   const [dateFin, setDateFin] = useState('')
   const [notes, setNotes] = useState('')
@@ -111,7 +125,16 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
   }
 
   const removeFile = (target) => {
+    const key = `${target.name}:${target.size}`
     setFiles((previous) => previous.filter((file) => file !== target))
+    // L'override de type part avec le fichier (nouvel objet filtré, jamais
+    // de mutation de l'état existant).
+    setFileTypes((previous) => {
+      if (!(key in previous)) return previous
+      return Object.fromEntries(
+        Object.entries(previous).filter(([fileKey]) => fileKey !== key),
+      )
+    })
   }
 
   // Changement d'identité (choix via PersonSearchField ou détachement) : le
@@ -119,14 +142,24 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
   // kind (« both » toujours, kind ciblé si identique) — sinon le select
   // retombe sur « Choisir un type… » (sinon un type hors options resterait
   // dans l'état et partirait au dépôt → 422 « Type incohérent »).
+  // MIROIR v3 : les overrides par fichier suivent la même règle — toute
+  // entrée devenue invalide retombe sur « Type global » ('').
   const changeIdentity = (next) => {
     setIdentity(next)
-    setTypeId((current) => {
-      if (!current) return ''
-      const type = types.find((item) => item.id === current)
-      const stillValid =
-        type && (type.applies_to === 'both' || type.applies_to === next?.kind)
-      return stillValid ? current : ''
+    const stillAllowed = (id) => {
+      const type = types.find((item) => item.id === id)
+      return Boolean(type && (type.applies_to === 'both' || type.applies_to === next?.kind))
+    }
+    setTypeId((current) => (current && stillAllowed(current) ? current : ''))
+    setFileTypes((current) => {
+      let changed = false
+      const nextMap = {}
+      for (const [key, value] of Object.entries(current)) {
+        const keep = !value || stillAllowed(value)
+        if (!keep) changed = true
+        nextMap[key] = keep ? value : ''
+      }
+      return changed ? nextMap : current
     })
   }
 
@@ -137,15 +170,14 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
       setLocalError(new Error('Ajoutez au moins un fichier.'))
       return
     }
-    if (!typeId) {
-      setLocalError(new Error('Choisissez un type de document.'))
-      return
-    }
     try {
       const created = await upload({
         files,
         fields: {
-          type_id: typeId,
+          // v3 Task 4 : `type_ids` (chaîne JSON côté hook) — par fichier :
+          // override dédiée, sinon type global, sinon null = sans type.
+          // Aligné sur l'ordre des `files` (contrat backend Task 2).
+          type_ids: files.map((file) => fileTypes[`${file.name}:${file.size}`] || typeId || null),
           // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
           // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
           ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
@@ -252,6 +284,25 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
                       {(file.size / 1024 / 1024).toFixed(1)} Mo
                     </span>
                   </span>
+                  <select
+                    className="hub-select"
+                    aria-label={`Type de ${file.name}`}
+                    value={fileTypes[`${file.name}:${file.size}`] ?? ''}
+                    onChange={(e) =>
+                      setFileTypes((prev) => ({
+                        ...prev,
+                        [`${file.name}:${file.size}`]: e.target.value,
+                      }))
+                    }
+                    disabled={uploading}
+                  >
+                    <option value="">Type global</option>
+                    {allowedTypes.map((type) => (
+                      <option key={type.id} value={type.id}>
+                        {type.libelle}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     className="hub-icon-button"
@@ -320,13 +371,13 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
           </div>
 
           <label className="hub-field">
-            <span className="hub-label">Type de document *</span>
+            <span className="hub-label">Type de document (optionnel, appliqué à tous)</span>
             <select
               className="hub-select"
               value={typeId}
               onChange={(event) => setTypeId(event.target.value)}
             >
-              <option value="">Choisir un type…</option>
+              <option value="">Aucun type</option>
               {allowedTypes.map((type) => (
                 <option key={type.id} value={type.id}>
                   {type.libelle}
