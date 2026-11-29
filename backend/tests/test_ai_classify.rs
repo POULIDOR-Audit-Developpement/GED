@@ -334,6 +334,10 @@ async fn worker_hook_first_extraction_only() {
 
     // 2) GARDE (Review Focus 1) : type vidé par PUT → réindex (job extract)
     // → l'IA ne re-tape JAMAIS un choix humain (text_content déjà présent).
+    // Non-vacuité : on DRAINE d'abord le sync hérité de l'étape 1 (claim
+    // created_at ASC sinon), on RE-MONTE le mock après reset (sinon même
+    // une garde cassée ne typerait pas — 404), et on épingle le traitement
+    // EFFECTIF du job réindex (state='done').
     sqlx::query(
         "UPDATE documents SET type_id = NULL, ai_suggested = FALSE, updated_at = NOW() \
          WHERE id = $1",
@@ -342,11 +346,23 @@ async fn worker_hook_first_extraction_only() {
     .execute(&ctx.state.pool)
     .await
     .expect("UPDATE vidage type");
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
-    assert!(run_once(&ctx.state, &ctx.ged).await, "job réindex traité");
+    // Draine TOUTE la file (sync hérité PUIS réindex) — le dernier tour
+    // ne trouve plus rien.
+    while run_once(&ctx.state, &ctx.ged).await {}
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
-    assert_eq!(type_id, None, "réindex : le doc reste SANS type");
+    assert_eq!(type_id, None, "réindex traitée : le doc reste SANS type");
     assert!(!ai_suggested);
+    let reindex_state: String = sqlx::query_scalar(
+        "SELECT state FROM jobs WHERE document_id = $1 AND job_type = 'extract' \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("SELECT job réindex");
+    assert_eq!(reindex_state, "done", "la réindex a bien ÉTÉ traitée (non-vacuité)");
     assert_eq!(
         chat_calls(&ctx.ai_server).await,
         1,
