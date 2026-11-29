@@ -87,13 +87,18 @@ pub fn type_allowed(domains: Option<&Vec<String>>, type_domain: &str) -> bool {
 /// Garde d'accès à UN document (download, partage, refresh) : `Err(403 «
 /// Domaine non habilité »)` si le domaine du TYPE du document est hors
 /// habilitations — habilitations vides comprises (fail-closed strict,
-/// review B). Un id inconnu reste 404 côté appelant.
+/// review B). Un id inconnu reste 404 côté appelant. Document SANS type
+/// (`None` — design 2026-11-29 : `documents.type_id` nullable) : visible
+/// par tous, équivalent « both », aucune requête.
 pub async fn ensure_document_allowed(
     pool: &sqlx::PgPool,
     payload: &TokenPayload,
     app_slug: &str,
-    type_id: &str,
+    type_id: Option<&str>,
 ) -> Result<(), Response> {
+    let Some(type_id) = type_id else {
+        return Ok(());
+    };
     let domains = allowed_domains(pool, payload, app_slug).await;
     if domains.is_none() {
         return Ok(());

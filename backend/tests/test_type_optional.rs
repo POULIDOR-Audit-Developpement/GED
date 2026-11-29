@@ -25,11 +25,14 @@ use common::{
     app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, multipart_request,
     request, serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
-use serde_json::json;
+use ged_am::routes::documents::{meili_doc_json, DocumentRow};
+use serde_json::{json, Value};
 use wiremock::MockServer;
 
 /// id du type seedé `contrat` (both, migration 001).
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `facture` (both, rétention 10 ans — migration 006).
+const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 
 /// Contexte de test — miroir de `test_document_types.rs` (setup inline) :
 /// DB jetable + JWKS simulés + router ; habilitations complètes pour les
@@ -208,4 +211,177 @@ async fn upload_general_without_type_201() {
     assert!(items[0]["personName"].is_null(), "général : {body}");
 
     ctx.teardown().await;
+}
+// ---------------------------------------------------------------------------
+// Task 3 — lecture, filtres, édition avec type nullable
+// ---------------------------------------------------------------------------
+
+/// 1 doc typé (contrat) + 1 doc sans type : `sans_type=true` ne renvoie QUE
+/// le doc sans type ; sans filtre les DEUX sont visibles (clause domaine
+/// `OR d.type_id IS NULL` — un doc sans type est visible par tout habilité).
+#[tokio::test]
+async fn list_sans_type_filter() {
+    let Some(ctx) = mount().await else { return };
+    // Doc typé contrat.
+    let parts = [
+        file_part("files", "type.pdf", "application/pdf", b"t".to_vec()),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Doc sans type.
+    let parts = [file_part("files", "libre.pdf", "application/pdf", b"l".to_vec())];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    // Filtre sans_type=true → uniquement le doc sans type.
+    let (status, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents?sans_type=true", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let items = list["items"].as_array().expect("items : {list}");
+    assert_eq!(items.len(), 1, "un seul doc sans type : {list}");
+    assert!(items[0]["type_id"].is_null(), "{list}");
+
+    // Sans filtre → les 2 documents.
+    let (status, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "{list}");
+
+    ctx.teardown().await;
+}
+
+/// PUT `{"type_id": null}` efface le type ; PUT `{"type_id": facture}` le
+/// change ; PUT sans champ type_id = inchangé (Review Focus 4).
+#[tokio::test]
+async fn put_type_id_semantics() {
+    let Some(ctx) = mount().await else { return };
+    // Doc typé contrat, sans identité (général).
+    let parts = [
+        file_part("files", "c.pdf", "application/pdf", b"c".to_vec()),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+    // PUT type_id null → 200, type effacé.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["type_id"].is_null(), "type effacé : {body}");
+    // Re-lecture (détail) : type_id null persisté.
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request("GET", &format!("/api/documents/{doc_id}"), Some(&ctx.user), None),
+    )
+    .await;
+    assert!(body["type_id"].is_null(), "persisté null : {body}");
+
+    // PUT type_id = facture → type_code « facture ».
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_FACTURE})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type_id"], json!(SEED_FACTURE), "{body}");
+    assert_eq!(body["type_code"], "facture", "{body}");
+
+    // PUT SANS champ type_id → type inchangé (facture).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Titre modifié"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type_id"], json!(SEED_FACTURE), "inchangé : {body}");
+    assert_eq!(body["type_code"], "facture", "{body}");
+
+    ctx.teardown().await;
+}
+
+/// Doc Meili avec type_* None : les clés `type_code`/`type_libelle`/`domain`
+/// restent PRÉSENTES (attributs filterables Meili — une clé absente ne
+/// matcherait JAMAIS un filtre/facette) avec valeur null.
+#[test]
+fn meili_doc_json_null_type() {
+    let row = DocumentRow {
+        id: "d1".to_string(),
+        type_id: None,
+        titre: "Titre".to_string(),
+        filename: "f.pdf".to_string(),
+        stored_path: "general/none/non-classe/2026/11/d1.pdf".to_string(),
+        mime_type: None,
+        size_bytes: 1,
+        sha256: "0".repeat(64),
+        status: "actif".to_string(),
+        date_debut: None,
+        date_fin: None,
+        notes: None,
+        uploaded_by: "tester".to_string(),
+        deleted_at: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        search_status: "pending".to_string(),
+        retention_until: None,
+        metadata: None,
+        ext_source: None,
+        ext_kind: None,
+        ext_id: None,
+        ext_nom: None,
+        ext_prenom: None,
+        type_code: None,
+        type_libelle: None,
+        type_domain: None,
+    };
+    let doc = meili_doc_json(&row, None);
+    assert!(
+        doc.get("type_code").is_some(),
+        "clé type_code présente : {doc}"
+    );
+    assert_eq!(doc["type_code"], Value::Null, "{doc}");
+    assert!(
+        doc.get("type_libelle").is_some(),
+        "clé type_libelle présente : {doc}"
+    );
+    assert_eq!(doc["type_libelle"], Value::Null, "{doc}");
+    assert!(doc.get("domain").is_some(), "clé domain présente : {doc}");
+    assert_eq!(doc["domain"], Value::Null, "{doc}");
 }

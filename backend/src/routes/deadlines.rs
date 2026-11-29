@@ -86,13 +86,15 @@ async fn list_deadlines(
 
     // UNE seule requête JOIN (projection commune, tri croissant — les
     // dépassées remontent en tête, Review Focus 5) + clause domaine v2 :
-    // $2 = habilitations (types `both` toujours visibles).
+    // $2 = habilitations (types `both` toujours visibles) ; design
+    // 2026-11-29 : un document SANS type est visible par tous.
     let mut sql = format!(
         "{SELECT_DOCUMENT} \
          WHERE d.deleted_at IS NULL AND d.date_fin IS NOT NULL AND d.date_fin <= $1"
     );
     if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]))");
+        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
+                      OR d.type_id IS NULL)");
     }
     sql.push_str(" ORDER BY d.date_fin ASC, d.id DESC");
     let mut rows_q = sqlx::query_as::<_, DocumentRow>(&sql).bind(horizon);
