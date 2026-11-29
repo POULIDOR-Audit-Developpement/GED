@@ -912,9 +912,15 @@ async fn upload_oversize_422() {
 
 #[tokio::test]
 async fn upload_too_many_files_422() {
-    let Some(ctx) = mount(&[]).await else { return };
+    // Limite épinglée à 10 : le DÉFAUT est 1000 (dépôt en masse), la
+    // mécanique du 422 au 11e fichier reste la même (env explicite).
+    let Some(ctx) =
+        mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await
+    else {
+        return;
+    };
 
-    // 11 parties `files` (défaut GED_MAX_FILES_PER_UPLOAD=10) → 422.
+    // 11 parties `files` (GED_MAX_FILES_PER_UPLOAD=10) → 422.
     let mut parts: Vec<MpPart> = (0..11)
         .map(|i| file_part("files", &format!("f{i}.txt"), "text/plain", b"x".to_vec()))
         .collect();
@@ -941,7 +947,13 @@ async fn upload_too_many_files_422() {
 
 #[tokio::test]
 async fn upload_too_many_files_aborts_early() {
-    let Some(ctx) = mount(&[]).await else { return };
+    // Limite épinglée à 10 (le défaut est 1000) : le streaming abandonne
+    // dès la part excédentaire (n° 11), sans lire la suite.
+    let Some(ctx) =
+        mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await
+    else {
+        return;
+    };
 
     // 12 parties `files` → l'abort part au 11e (la part excédentaire) : le
     // compteur rapporte 11 (maximum 10), pas le total déclaré (12) — preuve

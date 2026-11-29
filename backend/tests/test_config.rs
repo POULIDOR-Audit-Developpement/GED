@@ -42,7 +42,7 @@ fn ged_upload_limits_from_env_and_defaults() {
         ged.ged_max_file_size_bytes, 52_428_800,
         "défaut 50 Mo (spec §5)"
     );
-    assert_eq!(ged.ged_max_files_per_upload, 10, "défaut 10 fichiers");
+    assert_eq!(ged.ged_max_files_per_upload, 1000, "défaut 1000 fichiers (dépôt en masse)");
 }
 
 /// GED v2 (plan 2026-11-22, Task 1) : extras worker/OCR/rétention + Meili
