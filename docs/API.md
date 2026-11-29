@@ -540,9 +540,15 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
   "extPrenom": "Claire",
   "personName": "Martin Claire",
   "type_code": "contrat",
-  "type_libelle": "Contrat"
+  "type_libelle": "Contrat",
+  "aiSuggested": false
 }
 ```
+
+> **`aiSuggested`** (IA v1) : `true` = type posé par la classification IA à
+> l'ingestion (badge « suggéré » dans l'UI) — la première modification
+> humaine du type via PUT (`type_id` fourni, changement ou vidage) repasse
+> le flag à `false`.
 
 > `extKind`/`extId`/`extNom`/`extPrenom` portent l'identité externe (clés
 > camelCase, miroir du lookup `/api/persons/lookup`) et `personName` est la

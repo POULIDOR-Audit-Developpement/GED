@@ -219,6 +219,9 @@ pub struct DocumentRow {
     /// consommé par le doc Meili (facet `domain`) ; `None` = document sans
     /// type.
     pub type_domain: Option<String>,
+    /// Type posé par la classification IA v1 (migration 007) — `true`
+    /// jusqu'à la première modification humaine du type (PUT).
+    pub ai_suggested: bool,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
@@ -231,7 +234,7 @@ pub struct DocumentRow {
 pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, \
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
-     d.search_status, d.retention_until, d.metadata, \
+     d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
@@ -275,6 +278,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "personName": person_name,
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
+        "aiSuggested": row.ai_suggested,
     })
 }
 
@@ -2058,10 +2062,14 @@ async fn update_document(
     let status = input.status.clone().flatten().unwrap_or(row.status.clone());
     let retention_until = new_retention_until.unwrap_or(row.retention_until);
     let metadata = new_metadata.unwrap_or(row.metadata.clone());
+    // Flag IA v1 : TOUTE modification humaine du type (changement ou
+    // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
+    // absent = inchangé (miroir `dual_option` du type lui-même).
+    let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
-         updated_at = NOW() \
+         ai_suggested = $10, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -2073,6 +2081,7 @@ async fn update_document(
     .bind(&status)
     .bind(retention_until)
     .bind(&metadata)
+    .bind(ai_suggested)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {

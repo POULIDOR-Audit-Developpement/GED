@@ -506,6 +506,7 @@ fn meili_doc_json_null_type() {
         type_code: None,
         type_libelle: None,
         type_domain: None,
+        ai_suggested: false,
     };
     let doc = meili_doc_json(&row, None);
     assert!(

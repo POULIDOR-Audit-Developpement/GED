@@ -12,8 +12,9 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    apply_app_migrations, fresh_pool, generate_key, has_bin, minimal_pdf, mount_meili,
-    setup_test_db, state_with_jwks, teardown_db, test_config,
+    app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains,
+    has_bin, minimal_pdf, mount_meili, multipart_request, request, serve, setup_test_db,
+    state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -27,6 +28,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 /// id du type seedé `bulletin_salaire` (applies_to `salarie`) — migration 006.
 const SEED_BULLETIN: &str = "20765de9-8f07-4dc3-b91e-90a311edf334";
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
 /// Task 1 — défauts `GED_AI_*` : OFF par défaut (seul `"1"` active), URL/
 /// modèle/timeout/extrait conformes au design ; `GED_AI_ENABLED=1` active.
@@ -47,9 +50,13 @@ fn settings_defaults_ai_off() {
 // ---------------------------------------------------------------------------
 
 /// Contexte IA : DB jetable + Meili/hub simulés (`server`) + serveur IA
-/// DÉDIÉ (`ai_server` — miroir test_worker, isolation par test).
+/// DÉDIÉ (`ai_server` — miroir test_worker, isolation par test) + router
+/// API (tokens chef manager / alice user, habilitations complètes).
 struct Ctx {
     state: Arc<AppState>,
+    router: axum::Router,
+    manager: String,
+    user: String,
     ged: Arc<GedSettings>,
     ai_server: MockServer,
     uploads: tempfile::TempDir,
@@ -78,8 +85,18 @@ async fn mount(enabled: bool) -> Option<Ctx> {
     // Settings AVANT le move de cfg (miroir test_worker).
     let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(&server, pool, &key, cfg).await;
+    // Habilitations complètes (le cloisonnement v2 rend les types « both »
+    // invisibles d'un user sans habilitation) + tokens métier.
+    grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let manager = common::token_for(&key, "chef", "manager");
+    let user = common::token_for(&key, "alice", "user");
+    let router = app_router(state.clone());
     Some(Ctx {
         state,
+        router,
+        manager,
+        user,
         ged,
         ai_server,
         uploads,
@@ -370,3 +387,140 @@ async fn worker_hook_disabled_no_call() {
     ctx.teardown().await;
 }
 
+
+// ---------------------------------------------------------------------------
+// Task 4 — API : `aiSuggested` exposé, PUT type fait tomber le flag
+// ---------------------------------------------------------------------------
+
+/// PUT avec `type_id` (changement OU vidage) → `aiSuggested: false` ;
+/// PUT SANS `type_id` → flag inchangé (sémantique `dual_option`).
+#[tokio::test]
+async fn put_type_id_resets_ai_flag() {
+    let Some(ctx) = mount(true).await else { return };
+    let parts = [
+        file_part("files", "f.pdf", "application/pdf", b"f".to_vec()),
+        text_part("type_id", SEED_FACTURE),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    assert_eq!(
+        item["aiSuggested"],
+        json!(false),
+        "201 expose aiSuggested:false : {item}"
+    );
+    let doc_id = item["id"].as_str().unwrap().to_string();
+
+    // Simule la classification IA du worker : flag posé en base.
+    sqlx::query("UPDATE documents SET ai_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE ai_suggested");
+
+    // PUT SANS type_id → flag INCHANGÉ (Review Focus dual_option).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Retitré"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(true),
+        "PUT sans type_id : flag inchangé : {body}"
+    );
+
+    // PUT CHANGEMENT de type → flag tombé.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_CONTRAT})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(false),
+        "changement de type : flag tombé : {body}"
+    );
+
+    // Flag re-posé + PUT VIDAGE (`type_id: null`) → tombé aussi.
+    sqlx::query("UPDATE documents SET ai_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("UPDATE ai_suggested 2");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiSuggested"],
+        json!(false),
+        "vidage de type : flag tombé : {body}"
+    );
+    ctx.teardown().await;
+}
+
+/// 201 upload + GET liste/détail exposent `aiSuggested` (false à création).
+#[tokio::test]
+async fn upload_and_list_expose_ai_suggested_false() {
+    let Some(ctx) = mount(true).await else { return };
+    let parts = [file_part("files", "s.pdf", "application/pdf", b"s".to_vec())];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let item = &body.as_array().expect("tableau nu : {body}")[0];
+    assert_eq!(item["aiSuggested"], json!(false), "201 : {item}");
+    let doc_id = item["id"].as_str().unwrap().to_string();
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.user),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiSuggested"], json!(false), "détail : {body}");
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body["items"].as_array().expect("items : {body}");
+    assert!(
+        items.iter().all(|i| i["aiSuggested"] == json!(false)),
+        "liste : tous aiSuggested:false : {body}"
+    );
+    ctx.teardown().await;
+}
