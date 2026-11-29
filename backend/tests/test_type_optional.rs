@@ -15,7 +15,10 @@
 //! - Task 3 (lecture/édition) : filtre `sans_type=true` (liste), visibilité
 //!   « doc sans type = visible par tous » (clause domaine), PUT
 //!   `{"type_id": null}` efface / absent = inchangé, doc Meili avec
-//!   `type_*` null mais clés PRÉSENTES (attributs filterables).
+//!   `type_*` null mais clés PRÉSENTES (attributs filterables) ;
+//! - Review finale (2026-11-29) : PUT changement OU vidage de type →
+//!   réindexation planifiée (`search_status` repasse à `pending` + job
+//!   extract enqueue), type inchangé → rien.
 //!
 //! PostgreSQL réel jetable via `HUB_TEST_DATABASE_URL` (skip gracieux sans).
 
@@ -347,6 +350,125 @@ async fn put_type_id_semantics() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["type_id"], json!(SEED_FACTURE), "inchangé : {body}");
     assert_eq!(body["type_code"], "facture", "{body}");
+
+    ctx.teardown().await;
+}
+
+/// Helpers locaux — miroir `test_worker.rs` (`search_status_of`,
+/// `extract_job_count`) : pins directs en base.
+async fn search_status_of(pool: &sqlx::PgPool, doc_id: &str) -> String {
+    sqlx::query_as::<_, (String,)>("SELECT search_status FROM documents WHERE id = $1")
+        .bind(doc_id)
+        .fetch_one(pool)
+        .await
+        .expect("lecture search_status")
+        .0
+}
+
+async fn extract_job_count(pool: &sqlx::PgPool, doc_id: &str) -> i64 {
+    sqlx::query_as::<_, (i64,)>(
+        "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'extract'",
+    )
+    .bind(doc_id)
+    .fetch_one(pool)
+    .await
+    .expect("count jobs extract")
+    .0
+}
+
+/// Simule le worker : extraction + sync Meili consommés (search_status='indexed').
+async fn set_indexed(pool: &sqlx::PgPool, doc_id: &str) {
+    sqlx::query("UPDATE documents SET search_status = 'indexed' WHERE id = $1")
+        .bind(doc_id)
+        .execute(pool)
+        .await
+        .expect("search_status indexed");
+}
+
+/// PUT changement de type OU vidage (`type_id: null`) → réindexation Meili
+/// planifiée : `search_status` repasse à `pending` + UN job extract enqueue
+/// (miroir exact de `reindex_document`) ; PUT SANS le champ type_id →
+/// AUCUNE réindexation (status inchangé, pas de job en plus).
+#[tokio::test]
+async fn put_type_change_replans_search_reindex() {
+    let Some(ctx) = mount().await else { return };
+    // Doc typé contrat, sans identité (général).
+    let parts = [
+        file_part("files", "c.pdf", "application/pdf", b"c".to_vec()),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let doc_id = body.as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+
+    // Le worker a consommé le job d'upload (simulation) : 1 job extract,
+    // search_status='indexed'.
+    assert_eq!(extract_job_count(&ctx.pool, &doc_id).await, 1, "{doc_id}");
+    set_indexed(&ctx.pool, &doc_id).await;
+    assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "indexed");
+
+    // PUT changement de type → search_status repasse à 'pending' + 2e job.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": SEED_FACTURE})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["type_code"], "facture", "{body}");
+    assert_eq!(
+        body["search_status"], "pending",
+        "réindexation planifiée : {body}"
+    );
+    assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "pending");
+    assert_eq!(extract_job_count(&ctx.pool, &doc_id).await, 2, "job enqueue");
+
+    // PUT vidage (`type_id: null`) → idem : 'pending' + 3e job.
+    set_indexed(&ctx.pool, &doc_id).await;
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"type_id": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["type_id"].is_null(), "{body}");
+    assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "pending");
+    assert_eq!(extract_job_count(&ctx.pool, &doc_id).await, 3, "job enqueue");
+
+    // PUT SANS le champ type_id → AUCUNE réindexation : 'indexed' conservé,
+    // pas de job en plus.
+    set_indexed(&ctx.pool, &doc_id).await;
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Sans changement de type"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["search_status"], "indexed", "inchangé : {body}");
+    assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "indexed");
+    assert_eq!(
+        extract_job_count(&ctx.pool, &doc_id).await,
+        3,
+        "aucun job en plus"
+    );
 
     ctx.teardown().await;
 }

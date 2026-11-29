@@ -1853,6 +1853,31 @@ where
     Option::<Value>::deserialize(deserializer).map(Some)
 }
 
+/// Planifie la réindexation Meili d'un document (miroir [`reindex_document`])
+/// : `search_status='pending'` + job extract enqueue — les deux écritures
+/// dans UNE transaction sqlx (G9 : pas de fenêtre « pending sans job »,
+/// le worker ré-extrait puis enchaîne le sync Meilisearch).
+async fn enqueue_search_reindex(pool: &sqlx::PgPool, doc_id: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE documents SET search_status = 'pending', updated_at = NOW() \
+         WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(doc_id)
+    .execute(&mut *tx)
+    .await?;
+    let job_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
+    )
+    .bind(&job_id)
+    .bind(doc_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn update_document(
     State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
@@ -2066,6 +2091,21 @@ async fn update_document(
     {
         if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
             error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
+        }
+    }
+
+    // Réindexation Meili (review finale) : un changement de type —
+    // modification OU vidage (`Some(None)`) — désynchronise la recherche :
+    // le `type_code`/`domain` indexés dans Meili restent STALE (doc vidé
+    // invisible du filtre `sans_type=true` en mode recherche, déplacement
+    // rh↔medicosocial non cloisonné côté recherche). Miroir exact de
+    // [`reindex_document`] : search_status='pending' + job extract. Un PUT
+    // sans le champ type_id (type inchangé) ne déclenche RIEN. Best-effort,
+    // miroir du hook rétention ci-dessus (un doc resté stale sans job est
+    // rattrapé par le backfill au boot).
+    if new_type_id != row.type_id {
+        if let Err(err) = enqueue_search_reindex(&state.pool, &doc_id).await {
+            error!("❌ Enqueue réindexation après PUT ({doc_id}) : {err}");
         }
     }
 
