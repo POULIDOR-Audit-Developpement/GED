@@ -30,7 +30,7 @@ const TABS = [
 
 function App() {
   const config = useConfig()
-  const { isAuthenticated, user, hasMinRole } = useAuth()
+  const { isAuthenticated, hasMinRole } = useAuth()
   const isAdmin = isAuthenticated && Boolean(hasMinRole?.('admin'))
   const canWrite = isAuthenticated && Boolean(hasMinRole?.('manager'))
 
@@ -97,23 +97,6 @@ function App() {
               paddingBottom: 'var(--hub-space-2)',
             }}
           >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'baseline',
-                justifyContent: 'space-between',
-                gap: 'var(--hub-space-4)',
-                flexWrap: 'wrap',
-              }}
-            >
-              <h1 style={{ margin: 0, fontSize: 'var(--hub-font-size-2xl)' }}>
-                GED
-              </h1>
-              <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                {user?.sub}
-                {isAdmin ? ' · admin' : canWrite ? ' · manager' : ' · consultation'}
-              </span>
-            </div>
             <nav
               className="hub-segmented"
               aria-label="Navigation principale"
