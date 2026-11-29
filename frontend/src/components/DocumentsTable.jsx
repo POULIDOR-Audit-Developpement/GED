@@ -1,5 +1,5 @@
 import { Fragment } from 'react'
-import { Archive, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { Archive, Bot, Download, Eye, FileText, History, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
 
@@ -112,7 +112,21 @@ export default function DocumentsTable({
                 </td>
                 <td>
                   {/* v3 Task 6 : type nullable — badge « Sans type » quand null. */}
-                  <span className="hub-badge hub-badge--pill">{doc.type_libelle || 'Sans type'}</span>
+                  {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
+                      IA v1 : icône Bot quand le type a été posé par la
+                      classification (title explicatif ; toute modification
+                      humaine du type fait tomber aiSuggested côté API). */}
+                  <span
+                    className="hub-badge hub-badge--pill"
+                    title={doc.aiSuggested && doc.type_libelle
+                      ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                      : undefined}
+                  >
+                    {doc.type_libelle || 'Sans type'}
+                    {doc.aiSuggested && doc.type_libelle && (
+                      <Bot size={14} className="hub-icon" aria-hidden="true" />
+                    )}
+                  </span>
                 </td>
                 <td>
                   {doc.date_fin ? (
