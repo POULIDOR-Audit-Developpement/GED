@@ -454,3 +454,9 @@ async fn stats_db_error_is_500() {
     assert_eq!(status, 500, "panne DB : 500 attendu (revue I1)");
     ctx.teardown().await;
 }
+
+/// Défaut limite de dépôt : 1000 fichiers (dépôt en masse — Task 2).
+#[test]
+fn defaults_max_files_per_upload_1000() {
+    assert_eq!(GedSettings::defaults().ged_max_files_per_upload, 1000);
+}

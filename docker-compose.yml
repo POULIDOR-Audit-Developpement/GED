@@ -186,7 +186,7 @@ services:
       # Métier ged-am — limites upload GED (spec §5), lues au boot via
       # hub_client.config (Config extras GED).
       - GED_MAX_FILE_SIZE_BYTES=${GED_MAX_FILE_SIZE_BYTES:-52428800}
-      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-10}
+      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-1000}
       # Worker GED (fix no-op : ces variables du .env n'atteignaient PAS le
       # container avant). Ingestion (vague 1, dépôts initiaux massifs) :
       # le batch-claimer avale la file par tranches de BATCH_SIZE avec
@@ -306,7 +306,7 @@ services:
       - MEILI_INDEX=${MEILI_INDEX:-documents}
       - MEILI_TIMEOUT_MS=${MEILI_TIMEOUT_MS:-2000}
       - GED_MAX_FILE_SIZE_BYTES=${GED_MAX_FILE_SIZE_BYTES:-52428800}
-      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-10}
+      - GED_MAX_FILES_PER_UPLOAD=${GED_MAX_FILES_PER_UPLOAD:-1000}
       # Worker DÉDIÉ : GED_WORKER_ONLY=1 coupe le serveur HTTP, l'OCR
       # tesseract (CPU/RAM-bound) vit ICI — container limité à 2G.
       - GED_WORKER_ONLY=1

@@ -122,7 +122,7 @@ impl GedSettings {
             ged_max_files_per_upload: get_or_parse(
                 &lookup,
                 "GED_MAX_FILES_PER_UPLOAD",
-                10,
+                1000,
             ),
             ged_worker_enabled: get_or(&lookup, "GED_WORKER_ENABLED", "1") != "0",
             ged_worker_poll_ms: get_or_parse(&lookup, "GED_WORKER_POLL_MS", 2000),
