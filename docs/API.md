@@ -492,7 +492,7 @@ PUT /api/preferences
 
 ## 🗂️ GED v2 (Documents)
 
-GED documents clients et salariés (aide à domicile) — backend Rust (axum + sqlx).
+GED documents clients et salariés — backend Rust (axum + sqlx).
 Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 
 ### Concepts v2

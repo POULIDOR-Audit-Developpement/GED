@@ -1,6 +1,6 @@
-# GED Aide à Domicile
+# GED
 
-GED documents clients et salariés (aide à domicile)
+GED documents clients et salariés.
 
 App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend **Rust** (axum + sqlx + hub-client embarqué).
 
