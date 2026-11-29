@@ -165,6 +165,66 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 > déploiement qui les change dans `.env` est effectif après
 > `docker compose up -d` (avant le fix, seul le défaut code s'appliquait).
 
+## Classification IA (v1)
+
+Optionnelle et **100 % locale** : un conteneur **Ollama** dédié (service
+compose `ai`, réseau interne, **aucun port public**) propose automatiquement
+le type des documents déposés **sans type**. Sans activation, le
+comportement est strictement identique à avant (aucun conteneur `ai`,
+aucun appel IA).
+
+### Activation (3 temps)
+
+```bash
+# 1) Dans le .env — instancier le conteneur ai (profil compose opt-in) :
+COMPOSE_PROFILES=ai
+# 2) Dans le .env — activer la classification :
+GED_AI_ENABLED=1
+# 3) Télécharger le modèle dans le conteneur (~2 Go, une seule fois) :
+make ai-pull
+```
+
+Puis `docker compose up -d`. Le modèle par défaut est `qwen2.5:3b-instruct`
+(surcharge `GED_AI_MODEL` dans le `.env` ou `make ai-pull GED_AI_MODEL_TAG=<modèle>`) ;
+les autres réglages gardent des défauts sûrs (`GED_AI_URL=http://ai:11434`,
+`GED_AI_TIMEOUT_MS=10000`, `GED_AI_MAX_TEXT_BYTES=4000`, cf. `.env.example`).
+
+### Comportement
+
+- À la **première ingestion** d'un dépôt **sans type** (après extraction du
+  texte), l'IA propose un type **parmi le catalogue** (types `rh` /
+  `medicosocial` inclus, filtrés selon le domaine du document) — le type est
+  posé automatiquement.
+- Le document affiche alors un badge **« suggéré »** avec une icône dans la
+  liste : **modifier le type à la main = validation** (le badge disparaît) —
+  l'IA ne fait jamais autorité.
+- Les documents **déjà typés ne sont jamais re-classés** (ni à la réindex
+  admin, ni à un dépôt ultérieur) : un type choisi par un humain est définitif.
+- Si le type est posé par l'IA, la rétention RGPD est recalculée exactement
+  comme pour un typage manuel.
+
+### Panne
+
+Conteneur `ai` arrêté, modèle absent ou timeout → les documents restent
+**sans type** et tout fonctionne **nominalement** (ingestion, extraction/OCR,
+recherche, purge RGPD) : l'IA est **best-effort**, elle ne fait **jamais**
+échouer l'ingestion (miroir du repli SQL dégradé de Meilisearch). Les
+documents déposés pendant la panne restent à typer à la main — l'IA ne
+rattrape pas a posteriori (garde « première extraction »).
+
+### Confidentialité
+
+- Modèle exécuté **100 % en local** : l'inférence tourne sur le **GPU de
+  l'hôte** (réservation NVIDIA, opt-in), dans un conteneur sans aucun port
+  publié.
+- **Aucune donnée vers une API externe** : seul le texte extrait du document
+  (tronqué à `GED_AI_MAX_TEXT_BYTES`, 4 000 octets par défaut) transite vers
+  le conteneur Ollama local ; le traitement RGPD est identique au typage
+  manuel.
+
+Design détaillé :
+[`docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md`](docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md).
+
 ## Démarrage
 
 ```bash
