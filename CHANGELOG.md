@@ -1,3 +1,27 @@
+## [0.13.0] - 29 novembre 2026
+
+### 📥 Dépôt en masse — doublons ignorés, 1000 fichiers
+
+- **Les doublons de contenu ne bloquent plus** : un fichier au contenu
+  identique à un document existant (SHA-256, périmètre GLOBAL, vivants
+  uniquement) est **ignoré** — le reste du dépôt part normalement. Intra-lot :
+  le premier est gardé, les suivants ignorés. L'ancien 409 bloquant disparaît.
+- **Réponse 201 en enveloppe** `{"items": [...], "skipped": [...]}` : chaque
+  fichier ignoré est rapporté (filename, reason `duplicate_existing` /
+  `duplicate_in_batch`, id + titre du doublon **uniquement si visible dans
+  les habilitations du déposant** — revue cloisonnement).
+- **Limite par défaut 10 → 1000 fichiers** par dépôt
+  (`GED_MAX_FILES_PER_UPLOAD`, env explicite toujours respectée) ; le
+  traitement reste une file asynchrone (worker).
+- **Front** : découpage automatique en sous-lots ≤ 100 fichiers / ≤ 500 Mo,
+  envoi séquentiel avec progression (« Lot 2/10 »), avertissement listant
+  chaque doublon avec bouton **« Visualiser »** (ouvre le document existant
+  dans le viewer embarqué pour comparaison).
+- Mode VERSION (avenant avec `parent_document_id`) : exempt de dédoublonnage
+  (un contenu identique au parent est un acte archivistique volontaire).
+- Aucune migration. Suite 203/203 DB réelle, revue finale indépendante
+  (C1 front + I1 cloisonnement corrigés avant merge).
+
 ## [0.12.0] - 29 novembre 2026
 
 ### ✨ Shell socle complet — Header version/dark mode/déconnexion
