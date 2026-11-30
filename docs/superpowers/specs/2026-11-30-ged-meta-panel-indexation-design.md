@@ -99,12 +99,16 @@ Deux manques constatés en usage, sur des features IA déjà en place (designs
    - `ALTER TABLE documents ADD COLUMN ai_meta_keys JSONB NOT NULL DEFAULT '[]' ;`
    - Backfill des documents existants : là où `ai_meta_suggested = true`,
      le flag garantit qu'aucune main humaine n'a touché titre/dates/
-     metadata depuis l'IA (seul autre écrivain possible) → on marque
-     **toutes** les valeurs présentes : `"titre"`, `"date_debut"` /
-     `"date_fin"` si non NULL, et toutes les clés de `metadata`.
-     *Approximation assumée* (on ne sait plus quel sous-ensemble l'IA
-     avait réellement écrit) — acceptable : c'est la sémantique exacte du
-     flag coarse. Partout ailleurs : `'[]'`.
+     metadata depuis l'IA (seul autre écrivain possible). Marquage
+     (revue builder) :
+     - `"titre"` **uniquement si `titre <> filename`** — la garde même de
+       l'IA (`AND titre = filename`) prouve qu'elle n'a jamais écrit un
+       titre égal au filename (défaut d'upload) : le marquer serait un
+       badge faux visible sur tout le corpus ;
+     - `"date_debut"` / `"date_fin"` si non NULL ;
+     - toutes les clés de `metadata` (sous le flag, le JSON n'a pu être
+       écrit que par l'IA).
+     Partout ailleurs : `'[]'`.
 2. **`ai.rs` — `extract_meta`** : chaque écriture gardée qui réussit
    ajoute la/les clés **dans le même UPDATE** (donc atomique avec la
    garde) :
@@ -137,20 +141,43 @@ Deux manques constatés en usage, sur des features IA déjà en place (designs
    Le PATCH settings au boot propage la mise à jour (Meili réindexe en
    tâche interne). Le pin d'intégration `pushed_doc_exposes_all_…` est
    étendu : `metadata` dans le doc poussé ↔ settings (contrat C1).
-7. **Rétro-indexation du corpus existant** : les nouveaux dépôts et les
-   réindex unitaires (POST `/api/documents/{id}/reindex`, manager)
-   re-poussent le doc enrichi ; pour le stock existant, l'action reindex
-   par document suffit (pas de route de masse nouvelle dans cette vague —
-   reportée si l'usage la demande).
-8. **Sécurité** : `metadata` devient cherchable **et** renvoyé dans les
-   hits de `/api/documents/search` — même niveau d'exposition que
-   `text_content` (déjà indexé et retourné) ; le cloisonnement domaine
-   reste serveur (`search_documents`, inchangé). Aucune donnée nouvelle
-   n'échappe à un utilisateur habilité.
+7. **Sync sur édition humaine** (trou remonté par la revue builder) :
+   aujourd'hui `update_document` n'enfile un reindex que sur changement
+   de type/identité — une édition humaine des métadonnées laisserait
+   Meili sur des valeurs périmées (« ACME saisi » introuvable, sans rien
+   qui l'indique). `update_document` enfile donc un job **`sync`** (pas
+   une réextraction — `enqueue_search_reindex` serait surdimensionné)
+   quand `titre`, `date_debut`, `date_fin` ou `metadata` changent
+   réellement (les dirty-checks existants du flag servent de condition).
+   Au passage, cela corrige la désynchronisation préexistante de
+   titre/dates. Miroir exact de ce que fait `ai.rs` après écriture.
+8. **Hits : cherchable, PAS renvoyé** (revue builder — la v1 du doc se
+   fondait sur une lecture fausse de l'existant) : `text_content` est
+   déjà exclu de `SEARCH_ATTRIBUTES_TO_RETRIEVE` (garde G2, snippet seul
+   dans les hits). `metadata` suit le même contrat : ajouté aux settings
+   de recherche, **pas** aux `attributesToRetrieve` (évite +8 Ko × 20
+   hits pour un panneau qui lit le détail via GET). Le pin existant sur
+   les attributs récupérés reste inchangé.
+9. **Rétro-indexation du corpus existant** : les nouveaux dépôts, les
+   syncs (IA et humains, cf. 7) et les réindex unitaires (POST
+   `/api/documents/{id}/reindex`, manager) re-poussent le doc enrichi ;
+   pour le stock existant, l'action reindex par document suffit (pas de
+   route de masse nouvelle dans cette vague — reportée si l'usage la
+   demande).
+10. **Repli SQL dégradé inchangé** (revue builder) : quand Meili est
+    indisponible, `q` continue de ne chercher que titre/filename/identité
+    — `metadata` n'y est pas ajouté (miroir de `text_content`, déjà
+    absent du repli). Limitation documentée en CHANGELOG ; le chip
+    « Recherche dégradée » reste l'indicateur visible.
+11. **Sécurité** : `metadata` devient cherchable pour tout utilisateur
+    habilité — même niveau d'exposition que `text_content` (déjà
+    intégralement indexé) ; le cloisonnement domaine reste serveur
+    (`search_documents`, inchangé). Aucune donnée nouvelle n'échappe à un
+    utilisateur habilité.
 
 ### Frontend — panneau sous la prévisualisation (feature A)
 
-9. **`PdfViewer.jsx`** : sous `.ged-viewer-page`, nouveau panneau
+12. **`PdfViewer.jsx`** : sous `.ged-viewer-page`, nouveau panneau
    `.ged-meta-panel` (classe locale dans `styles/index.css`, tokens
    `--hub-*`, layout only, dark auto) :
    - **En-tête** : titre « Métadonnées » + bouton `Modifier` (secondary,
@@ -177,16 +204,21 @@ Deux manques constatés en usage, sur des features IA déjà en place (designs
    - Layout : le panneau vit DANS la colonne viewer (split desktop comme
      empilé mobile) ; `max-height` borné + scroll interne pour ne jamais
      déposer la prévisualisation. Aucune animation.
-10. **Docs non-viewables** (Office, …) : chemin actuel inchangé (clic →
+13. **Docs non-viewables** (Office, …) : chemin actuel inchangé (clic →
     dialogue d'édition qui montre déjà les paires metadata).
 
 ## Ce qui reste au builder
 
 - Formulation SQL exacte du backfill (formulé en doc : union des clés
-  présentes quand `ai_meta_suggested`).
+  présentes quand `ai_meta_suggested`, titre sous condition
+  `titre <> filename`).
 - Placement précis du bouton Modifier (toolbar du panneau vs en-tête) —
   en-tête proposé, ajustable en review UI.
 - Texte exact des états vides.
+- Bouton Modifier gated `canWrite` (même règle que le menu contextuel
+  existant) ; refresh du panneau après édition via invalidation de la
+  query détail (TanStack) ; prop `types` à faire descendre jusqu'au
+  viewer pour les libellés du schéma.
 - Découpage commits (suggestion : `feat(ged): ai_meta_keys` →
   `feat(ged): panneau viewer` → `feat(ged): indexation meili metadata` →
   release bump minor 0.16.0 + CHANGELOG, gate `release-on-main` au merge
@@ -196,9 +228,12 @@ Deux manques constatés en usage, sur des features IA déjà en place (designs
 
 - **Rust** : tests d'intégration (pattern wiremock existant) —
   extract_meta marque les clés écrites ; PUT retire exactement les clés
-  modifiées humainement (et pas les autres) ; `meili_doc_json` contient
-  `metadata` ; settings PIN searchable inclut `metadata` ; backfill
-  migration vérifié sur fixtures (`ai_meta_suggested` true/false).
+  modifiées humainement (et pas les autres) ; PUT metadata/titre/dates
+  enfile un job `sync` ; `meili_doc_json` contient `metadata` ; settings
+  PIN searchable inclut `metadata` ; PIN `SEARCH_ATTRIBUTES_TO_RETRIEVE`
+  inchangé (metadata non renvoyée dans les hits) ; backfill migration
+  vérifié sur fixtures (`ai_meta_suggested` true/false, cas
+  `titre = filename` non marqué).
 - **App** : `verify-feature` (Makefile app) après chaque tranche UI ;
   parcours manuel : upload facture scan → classification + meta →
   panneau visible sous la preview avec chips IA → édition d'une valeur
