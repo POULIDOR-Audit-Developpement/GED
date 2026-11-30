@@ -13,3 +13,5 @@ depends_on:
     note: "Partage externe de documents (POST /api/dispatch/m2m/flux/{flux_id}/push en multipart, header X-App-Slug: ged-am) + listing des flux (GET /api/dispatch/m2m/flux) ; trace locale ft_shares"
   - slug: proxy-metier
     note: "Rattachement des documents aux identités externes Philia (GET /api/persons/lookup — recherche q/kind/limit et résolution id/kind, headers X-Slug: proxy-metier + X-App-Slug: ged-am) ; cache local person_cache"
+  - slug: doc-ia
+    note: "Intelligence documentaire (v0.4, design 2026-11-30-docia-branchement-ged) : classification du type + extraction de métadonnées (titre, dates, champs du meta_schema) via POST/GET /api/v1/analyses (2 analyses par document, best-effort — la GED fonctionne sans doc-ia, les documents restent sans suggestions)"

@@ -2,13 +2,15 @@
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 //! Endpoints admin IA (design 2026-11-29-ged-ia-dashboard) — statut du
-//! conteneur Ollama (sonde best-effort, JAMAIS 500 : injoignable → 200 +
-//! `up:false`) et stats de classification (vrais taux via `ai_events`).
+//! service IA **doc-ia** (sonde best-effort, JAMAIS 500 : injoignable →
+//! 200 + `up:false`) et stats de classification (vrais taux via
+//! `ai_events`).
 //!
 //! Garde `RoleLevel::ADMIN` (miroir `documents_admin_router`) : la
 //! supervision IA ne fuit pas sur les endpoints publics (`health/deps`
-//! inchangé). Seul le worker PARLE à Ollama pour classer — ici l'api ne
-//! fait que SONDER (`/api/ps`, `/api/tags`) sous timeout 2 s (miroir
+//! inchangé). Seul le worker PARLE à doc-ia pour analyser — ici l'api ne
+//! fait que SONDER (`GET /api/v1/models` du service, shape
+//! `{active, installed, ollama_ok}`) sous timeout 2 s (miroir
 //! `PROBE_TIMEOUT_MS` de health.rs).
 
 use std::sync::Arc;
@@ -20,12 +22,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
-use tracing::warn;
 
 use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
+use crate::docia;
 use crate::settings::GedSettings;
 
 /// Timeout de chaque sonde Ollama (miroir `health.rs::PROBE_TIMEOUT_MS`).
@@ -40,137 +42,87 @@ pub fn ai_admin_router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// `GET /api/admin/ai/status` — santé du conteneur + modèles (chargés /
-/// disponibles) + `url` sondée (affichée par le panneau admin, garde
-/// ADMIN uniquement). `enabled=false` → réponse immédiate SANS sonde ;
-/// sonde injoignable → 200 + `up:false` (jamais 500, miroir health/deps).
+/// `GET /api/admin/ai/status` — santé du service doc-ia (modèle actif /
+/// installés / Ollama joignable) + `url` découverte (affichée par le
+/// panneau admin, garde ADMIN uniquement). `enabled=false` → réponse
+/// immédiate SANS sonde ; sonde injoignable → 200 + `up:false` (jamais
+/// 500, miroir health/deps). Shape conservé côté frontend :
+/// `{enabled, model, url, container, loaded, available}`.
 async fn ai_status(
-    State(_state): State<Arc<AppState>>,
+    State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
     _guard: RoleGuard,
 ) -> Json<Value> {
-    let base = ged.ged_ai_url.trim_end_matches('/');
     if !ged.ged_ai_enabled {
         return Json(json!({
             "enabled": false,
-            "model": ged.ged_ai_model,
-            "url": base,
+            "model": Value::Null,
+            "url": Value::Null,
             "container": {"up": false, "latency_ms": Value::Null},
             "loaded": [],
             "available": [],
         }));
     }
-
-    let http = match reqwest::Client::builder()
-        .timeout(Duration::from_millis(PROBE_TIMEOUT_MS))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            warn!("🤖 status : client HTTP : {err}");
-            return Json(down_status(&ged.ged_ai_model, base));
-        }
+    // Résolution du service doc-ia : découverte M2M LOCALE (cache — aucun
+    // réseau lent). Absent de la découverte → down homogène avec url null.
+    let Ok(target) = docia::resolve_docia(&state).await else {
+        return Json(down_status(None));
     };
+    let base = target.base_url.clone();
     let started = Instant::now();
-    let ps = http.get(format!("{base}/api/ps")).send().await;
+    let models = match docia::get_models_with_timeout(
+        &state,
+        Duration::from_millis(PROBE_TIMEOUT_MS),
+    )
+    .await
+    {
+        Some(v) => v,
+        None => return Json(down_status(Some(&base))),
+    };
     let latency_ms = started.elapsed().as_millis() as u64;
 
-    let Ok(resp) = ps else {
-        return Json(down_status(&ged.ged_ai_model, base));
-    };
-    if !resp.status().is_success() {
-        return Json(down_status(&ged.ged_ai_model, base));
-    }
-    let body: Value = match resp.json().await {
-        Ok(v) => v,
-        Err(err) => {
-            warn!("🤖 status : /api/ps non JSON : {err}");
-            return Json(down_status(&ged.ged_ai_model, base));
-        }
-    };
-    let loaded: Vec<Value> = body["models"]
+    let ollama_ok = models["ollama_ok"].as_bool().unwrap_or(false);
+    let active = models["active"].as_str().unwrap_or("").to_string();
+    let available: Vec<Value> = models["installed"]
         .as_array()
-        .map(|models| {
-            models
+        .map(|items| {
+            items
                 .iter()
                 .map(|m| {
                     json!({
-                        "name": m["name"].as_str().unwrap_or(""),
-                        "size_vram_bytes": m["size_vram"].as_i64().unwrap_or(0),
-                        "expires_in_seconds": expires_in_seconds(m["expires_at"].as_str()),
+                        "name": m.as_str().unwrap_or(""),
                     })
                 })
                 .collect()
         })
         .unwrap_or_default();
-
-    let available: Vec<Value> = match http.get(format!("{base}/api/tags")).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
-            Ok(tags) => tags["models"]
-                .as_array()
-                .map(|models| {
-                    models
-                        .iter()
-                        .map(|m| {
-                            json!({
-                                "name": m["name"].as_str().unwrap_or(""),
-                                "size_bytes": m["size"].as_i64().unwrap_or(0),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Err(err) => {
-                warn!("🤖 status : /api/tags non JSON : {err}");
-                Vec::new()
-            }
-        },
-        Ok(resp) => {
-            warn!("🤖 status : /api/tags statut {}", resp.status());
-            Vec::new()
-        }
-        Err(err) => {
-            warn!("🤖 status : /api/tags : {err}");
-            Vec::new()
-        }
+    let loaded: Vec<Value> = if ollama_ok && !active.is_empty() {
+        vec![json!({"name": active})]
+    } else {
+        Vec::new()
     };
 
     Json(json!({
         "enabled": true,
-        "model": ged.ged_ai_model,
+        "model": models["active"],
         "url": base,
-        "container": {"up": true, "latency_ms": latency_ms},
+        "container": {"up": ollama_ok, "latency_ms": latency_ms},
         "loaded": loaded,
         "available": available,
     }))
 }
 
-/// Réponse « conteneur down » homogène (jamais 500).
-fn down_status(model: &str, url: &str) -> Value {
+/// Réponse « service down » homogène (jamais 500). `url` : api_url
+/// découverte du service si connue, sinon null.
+fn down_status(url: Option<&str>) -> Value {
     json!({
         "enabled": true,
-        "model": model,
-        "url": url,
+        "model": Value::Null,
+        "url": url.map(|u| json!(u)).unwrap_or(Value::Null),
         "container": {"up": false, "latency_ms": Value::Null},
         "loaded": [],
         "available": [],
     })
-}
-
-/// `expires_at` ISO → secondes restantes (null si absent/passé/illisible).
-fn expires_in_seconds(raw: Option<&str>) -> Value {
-    let Some(raw) = raw else { return Value::Null };
-    match chrono::DateTime::parse_from_rfc3339(raw) {
-        Ok(t) => {
-            let secs = (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
-            if secs > 0 {
-                json!(secs)
-            } else {
-                Value::Null
-            }
-        }
-        Err(_) => Value::Null,
-    }
 }
 
 /// `GET /api/admin/ai/stats` — agrégats classification, documents VIVANTS

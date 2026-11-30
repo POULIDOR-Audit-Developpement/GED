@@ -13,11 +13,12 @@ use std::sync::Arc;
 
 use common::{
     app_router_with_ged, apply_app_migrations, fresh_pool, generate_key, grant_domains,
-    mount_meili, request, serve, setup_test_db, state_with_jwks, teardown_db, test_config,
+    mount_hub_m2m_service, mount_meili, request, serve, setup_test_db, state_with_jwks,
+    teardown_db, test_config,
 };
 use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
-use serde_json::{json, Value};
+use serde_json::json;
 use sqlx::PgPool;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -35,7 +36,16 @@ struct Ctx {
     admin: String,
     user: String,
     ai_server: MockServer,
+    uploads: tempfile::TempDir,
     db_name: String,
+}
+
+impl Ctx {
+    /// Chemin du dossier uploads du test (flux v0.4 : le fichier est
+    /// envoyé tel quel à doc-ia).
+    fn uploads_dir(&self) -> String {
+        self.uploads.path().to_string_lossy().to_string()
+    }
 }
 
 async fn mount(enabled: bool) -> Option<Ctx> {
@@ -46,13 +56,19 @@ async fn mount(enabled: bool) -> Option<Ctx> {
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let ai_server = MockServer::start().await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
     let mut cfg = test_config(&server);
     cfg.insert("MEILI_URL".to_string(), server.uri());
-    cfg.insert("GED_AI_URL".to_string(), ai_server.uri());
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
     if enabled {
         cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
     }
     let ged = Arc::new(GedSettings::from_map(&cfg));
+    // Discovery : doc-ia pointe sur le serveur IA DÉDIÉ (bascule v0.4).
+    mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
     grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
@@ -64,6 +80,7 @@ async fn mount(enabled: bool) -> Option<Ctx> {
         ged,
         router,
         ai_server,
+        uploads,
         state,
         db_name: db.name,
     })
@@ -76,8 +93,7 @@ impl Ctx {
     }
 }
 
-/// INSERT direct d'un document (type/flag IA/soft-delete paramétrables) —
-/// texte posé : `classify_document` exige un `text_content` non vide.
+/// INSERT direct d'un document (type/flag IA/soft-delete paramétrables).
 async fn insert_doc(
     pool: &PgPool,
     type_id: Option<&str>,
@@ -167,15 +183,34 @@ const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 async fn classify_traces_suggested_event() {
     let Some(ctx) = mount(true).await else { return };
     let doc = insert_doc(&ctx.state.pool, None, false, false).await;
+    // Stubs doc-ia (bascule v0.4) : POST 202 + GET done (facture).
     Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"role": "assistant", "content": r#"{"type_code":"facture"}"#}}]
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": "evt1", "status": "pending"
         })))
         .mount(&ctx.ai_server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/evt1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "evt1", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "FICTIF", "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {}, "warnings": []
+            },
+            "error": null, "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+    // Le flux v0.4 envoie le FICHIER (stored_path = doc.pdf) — écriture.
+    std::fs::write(ctx.uploads.path().join("doc.pdf"), b"%PDF-1.4 factice")
+        .expect("écriture upload");
 
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &doc, None).await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, &ctx.uploads_dir(), &doc,
+    )
+    .await;
     assert!(applied, "classification réussie attendue");
 
     let events: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -197,29 +232,22 @@ async fn classify_traces_suggested_event() {
 // Task 3 — events PUT + endpoints admin (status / stats)
 // ---------------------------------------------------------------------------
 
-/// Montre les endpoints Ollama pour la sonde (ps + tags).
+/// Montre la sonde doc-ia (`GET /api/v1/models` — shape
+/// `{active, installed, ollama_ok}`).
 async fn mount_probe(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/api/ps"))
+        .and(path("/api/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [{"name": "qwen2.5:3b-instruct", "model": "qwen2.5:3b-instruct",
-                        "size": 1929912432i64, "size_vram": 2946822144i64,
-                        "expires_at": "2026-11-29T23:59:59Z"}]
-        })))
-        .mount(server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/tags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [{"name": "qwen2.5:3b-instruct", "size": 1929912432i64},
-                       {"name": "qwen2.5vl:7b", "size": 6442450944i64}]
+            "active": "docia-llm",
+            "installed": ["docia-llm:latest"],
+            "ollama_ok": true
         })))
         .mount(server)
         .await;
 }
 
 #[tokio::test]
-async fn status_ollama_up() {
+async fn status_docia_up() {
     let Some(ctx) = mount(true).await else { return };
     mount_probe(&ctx.ai_server).await;
     let (status, body) = serve(
@@ -229,20 +257,22 @@ async fn status_ollama_up() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(true));
-    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["url"], json!(ctx.ai_server.uri()), "url doc-ia découverte");
+    assert_eq!(body["model"], json!("docia-llm"));
     assert_eq!(body["container"]["up"], json!(true));
     assert_eq!(body["loaded"].as_array().map(Vec::len), Some(1));
-    assert_eq!(body["loaded"][0]["name"], json!("qwen2.5:3b-instruct"));
-    assert_eq!(body["loaded"][0]["size_vram_bytes"], json!(2946822144i64));
-    assert_eq!(body["available"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["loaded"][0]["name"], json!("docia-llm"));
+    assert_eq!(body["available"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["available"][0]["name"], json!("docia-llm:latest"));
     ctx.teardown().await;
 }
 
 #[tokio::test]
-async fn status_ollama_down_still_200() {
+async fn status_docia_down_still_200() {
     let Some(ctx) = mount(true).await else { return };
-    // AUCUN mock → sonde 404 : 200 quand même, up=false, listes vides
-    // (Review Focus 1 — jamais 500).
+    // AUCUN mock models → sonde 404 : 200 quand même, up=false, model null,
+    // listes vides (Review Focus 1 — jamais 500). L'url découverte reste
+    // affichée (le service est connu du Hub, juste son modèle est down).
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
@@ -251,6 +281,7 @@ async fn status_ollama_down_still_200() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["container"]["up"], json!(false));
     assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["model"], json!(null));
     assert_eq!(body["loaded"], json!([]));
     assert_eq!(body["available"], json!([]));
     ctx.teardown().await;
@@ -266,7 +297,7 @@ async fn status_disabled_no_probe() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(false));
-    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["url"], json!(null), "disabled : rien à sonder, url null");
     assert_eq!(body["loaded"], json!([]));
     let requests = ctx.ai_server.received_requests().await;
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);

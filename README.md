@@ -165,80 +165,56 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 > déploiement qui les change dans `.env` est effectif après
 > `docker compose up -d` (avant le fix, seul le défaut code s'appliquait).
 
-## Classification IA (v2 — vision + métadonnées)
+## Intelligence documentaire (doc-ia — service partagé du parc)
 
-Optionnelle et **100 % locale** : un conteneur **Ollama** dédié (service
-compose `ai`, réseau interne, **aucun port public**) propose automatiquement
-le type des documents déposés **sans type**, puis leur **titre / dates /
-métadonnées suggérées** (job `meta`). Sans activation, le comportement est
-strictement identique à avant (aucun conteneur `ai`, aucun appel IA).
+Optionnelle (`GED_AI_ENABLED=1`) et **100 % locale au parc** : chaque nouveau
+document déposé **sans type** est envoyé au service **doc-ia** du parc (M2M,
+via le Hub) qui renvoie en asynchrone une **classification du type** parmi
+votre catalogue, puis un **titre / dates / métadonnées suggérés** (job
+`meta`, champs du `meta_schema` du type). Sans activation, le comportement
+est strictement identique à avant (aucun appel, aucun conteneur IA local).
 
-### Activation (3 temps)
+### Prérequis et activation
 
-```bash
-# 1) Dans le .env — instancier le conteneur ai (profil compose opt-in) :
-COMPOSE_PROFILES=ai
-# 2) Dans le .env — activer la classification :
-GED_AI_ENABLED=1
-# 3) Télécharger le modèle dans le conteneur (~6 Go, une seule fois) :
-make ai-pull
-```
+- **doc-ia 0.4.0+ déployé et enregistré au Hub** (`IS_SHARED`) — c'est lui
+  qui héberge le modèle (Ollama vision, GPU côté service).
+- Dans le `.env` : `GED_AI_ENABLED=1` puis `docker compose up -d`
+  (`GED_AI_TIMEOUT_MS=60000` : patience totale de polling par analyse).
+- La dépendance est déclarée au Hub (`depends.yaml` → dashboard dépendances).
 
-Puis `docker compose up -d`. Le modèle par défaut est `qwen2.5vl:7b`
-(**vision** — l'image de la 1ʳᵉ page accompagne le texte OCR ; un rejet
-d'image 4xx retente en texte seul, timeout = arrêt) : surcharge
-`GED_AI_MODEL` dans le `.env` ou `make ai-pull GED_AI_MODEL_TAG=<modèle>`
-(le 3B texte seul reste possible) ; les autres réglages gardent des défauts
-sûrs (`GED_AI_URL=http://ai:11434`, `GED_AI_TIMEOUT_MS=10000`,
-`GED_AI_MAX_TEXT_BYTES=8000`, cf. `.env.example`).
+### Comportement (inchangé côté utilisateur)
 
-### Comportement
+- **Première ingestion** d'un dépôt **sans type** → type proposé **parmi le
+  catalogue** (filtré selon le domaine du document), posé automatiquement.
+- **Première extraction** d'un document **typé** → titre (jamais écrasé si
+  ≠ nom de fichier), dates (si vides) et clés du `meta_schema` (si absentes)
+  posés avec le flag `aiMetaSuggested`. Les réindexations ne déclenchent
+  JAMAIS de méta : aucun enrichissement rétroactif.
+- Badge **« suggéré »** : **modifier type/champ à la main = validation**
+  (badge retiré). Les documents déjà typés ne sont **jamais re-classés**.
+- Rétention RGPD recalculée exactement comme pour un typage manuel ; la
+  réponse doc-ia est stockée **sans le texte extrait** (table
+  `ai_suggestions`, purge avec le document).
 
-- À la **première ingestion** d'un dépôt **sans type** (après extraction du
-  texte), l'IA propose un type **parmi le catalogue** (types `rh` /
-  `medicosocial` inclus, filtrés selon le domaine du document) — le type est
-  posé automatiquement.
-- Toujours à la **première extraction** d'un document **typé** (typage
-  classification réussie OU typage humain à l'upload), le job `meta` propose
-  un **titre** (jamais écrasé si le titre n'est plus le nom du fichier), des
-  **dates** (seulement si vides) et les **clés du `meta_schema` du type**
-  (seulement si absentes) — posés avec le flag `aiMetaSuggested`. Les
-  réindexations PUT/admin ne déclenchent JAMAIS `meta` : aucun
-  enrichissement rétroactif du corpus.
-- **Vision sans OCR (v2.1)** : un document **sans texte extractible**
-  (scan sans couche texte — extraction vide) est classé **et** enrichi
-  d'après son **image seule** : la garde « texte vide » ne bloque plus
-  quand l'image 1ʳᵉ page est disponible. Sans texte **ni** image
-  (rasterisation impossible), l'IA s'abstient — best-effort inchangé.
-- Le document affiche alors un badge **« suggéré »** avec une icône dans la
-  liste : **modifier le type / le champ à la main = validation** (le badge
-  disparaît) — l'IA ne fait jamais autorité.
-- Les documents **déjà typés ne sont jamais re-classés** (ni à la réindex
-  admin, ni à un dépôt ultérieur) : un type choisi par un humain est définitif.
-- Si le type ou des dates sont posés par l'IA, la rétention RGPD est
-  recalculée exactement comme pour un typage manuel.
+### Panne (best-effort absolu)
 
-### Panne
-
-Conteneur `ai` arrêté, modèle absent ou timeout → les documents restent
-**sans type** et tout fonctionne **nominalement** (ingestion, extraction/OCR,
-recherche, purge RGPD) : l'IA est **best-effort**, elle ne fait **jamais**
-échouer l'ingestion (miroir du repli SQL dégradé de Meilisearch). Les
-documents déposés pendant la panne restent à typer à la main — l'IA ne
-rattrape pas a posteriori (garde « première extraction »).
+doc-ia arrêté, timeout de polling ou analyse en erreur → les documents
+restent **sans type ni suggestions** et tout fonctionne **nominalement**
+(ingestion, OCR, recherche, purge RGPD). Pas de rattrapage a posteriori
+(garde « première extraction »).
 
 ### Confidentialité
 
-- Modèle exécuté **100 % en local** : l'inférence tourne sur le **GPU de
-  l'hôte** (réservation NVIDIA, opt-in), dans un conteneur sans aucun port
-  publié.
-- **Aucune donnée vers une API externe** : seuls le texte extrait du document
-  (tronqué à `GED_AI_MAX_TEXT_BYTES`, 8 000 octets par défaut) et l'image de
-  sa 1ʳᵉ page transitent vers le conteneur Ollama local ; le traitement RGPD
-  est identique au typage manuel.
+- L'inférence tourne **100 % dans l'infrastructure du parc** (service
+  doc-ia, GPU auto-hébergé, aucun service cloud).
+- Le **fichier** du document transite vers doc-ia sur le réseau interne
+  (extraction de son côté) ; il y est **purgé après analyse** ; seuls le
+  texte extrait tronqué + le résultat JSON subsistent côté doc-ia
+  (rétention 90 j). Le traitement RGPD ged-am est identique au typage
+  manuel.
 
 Design détaillé :
-[`docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md`](docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md).
+[`docs/superpowers/specs/2026-11-30-docia-branchement-ged-design.md`](docs/superpowers/specs/2026-11-30-docia-branchement-ged-design.md).
 
 ## Démarrage
 

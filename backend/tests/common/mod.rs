@@ -313,21 +313,7 @@ pub async fn state_with_jwks_isolated(
 /// faux service. Clé `services` acceptée par le discover hub-client
 /// (parité : shared_services | services | apps).
 pub async fn mount_hub_m2m(server: &MockServer, ft_uri: Option<&str>, pm: Option<&str>) {
-    Mock::given(method("POST"))
-        .and(path("/api/apps/register"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "is_new": true,
-            "credentials": {"client_id": "cid-test", "client_secret": "secret-test"},
-        })))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/api/auth/token"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": "m2m-test-token",
-        })))
-        .mount(server)
-        .await;
+    mount_hub_core(server).await;
     let mut services: Vec<Value> = Vec::new();
     if let Some(ft_uri) = ft_uri {
         services.push(json!({
@@ -347,6 +333,49 @@ pub async fn mount_hub_m2m(server: &MockServer, ft_uri: Option<&str>, pm: Option
             "is_healthy": true,
         }));
     }
+    mount_discovery(server, services).await;
+}
+
+/// Montre register + token + discovery pour UN service partagé quelconque
+/// (v0.4 bascule doc-ia : `mount_hub_m2m_service(&hub, "doc-ia", "Doc IA",
+/// &uri)`). Auto-suffisant : registre + token + discovery du seul service.
+pub async fn mount_hub_m2m_service(server: &MockServer, slug: &str, name: &str, service_uri: &str) {
+    mount_hub_core(server).await;
+    mount_discovery(
+        server,
+        vec![json!({
+            "slug": slug,
+            "name": name,
+            "api_url": service_uri,
+            "is_shared": true,
+            "is_healthy": true,
+        })],
+    )
+    .await;
+}
+
+/// Core du stub Hub : register (credentials factices) + token M2M.
+async fn mount_hub_core(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/apps/register"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "is_new": true,
+            "credentials": {"client_id": "cid-test", "client_secret": "secret-test"},
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/auth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "m2m-test-token",
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Discovery avec la liste de services donnée (chaque Value doit porter
+/// slug/name/api_url/is_shared/is_healthy).
+async fn mount_discovery(server: &MockServer, services: Vec<Value>) {
     Mock::given(method("GET"))
         .and(path("/api/apps/discover"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
