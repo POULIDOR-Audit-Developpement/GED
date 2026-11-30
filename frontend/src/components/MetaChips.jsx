@@ -103,7 +103,7 @@ function Chip({ label, value }) {
   )
 }
 
-export default function MetaChips({ doc, types = [] }) {
+export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE }) {
   const { metadata, labels, orderedKeys } = orderedEntries(doc, types)
   // Valeurs null/' ' = information absente (contrat job IA « mets null,
   // n'invente rien ») : pas d'étiquette vide.
@@ -112,7 +112,7 @@ export default function MetaChips({ doc, types = [] }) {
     .filter((entry) => entry.value !== null && entry.value !== undefined && entry.value !== '')
   if (entries.length === 0) return null
 
-  const visible = entries.slice(0, MAX_VISIBLE)
+  const visible = entries.slice(0, maxVisible)
   const hiddenCount = entries.length - visible.length
 
   return (

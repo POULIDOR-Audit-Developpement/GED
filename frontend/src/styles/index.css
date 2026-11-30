@@ -221,6 +221,12 @@
   flex: none;
 }
 
+/* Colonne Document : absorbe l'espace restant ; min-width: 0 permet au
+   table-layout fixed du mode compact (viewer) de la faire rétrécir. */
+.ged-col-document {
+  min-width: 0;
+}
+
 /* Actions : jamais à la ligne, même en split view étroit (le viewer PDF
    réduit la liste) — la largeur minimale (width: 1%) garde la colonne au
    juste nécessaire et laisse Document absorber la compression. */
@@ -383,6 +389,68 @@
   .ged-viewer-split .ged-col-retention,
   .ged-viewer-split .ged-col-indexation {
     display: none;
+  }
+}
+
+/* Mode COMPACT du tableau en visualisation (retour utilisateur 30/11 :
+   « zone du tableau coupée, pas de scrolling latéral ») — actif seulement
+   en split large via prop `compact` + scoping CSS. table-layout: fixed +
+   widths explicites garantissent zéro débordement : Document absorbe le
+   reste, titre/sous-titre/snippet tronqués à une ligne, badge statut
+   ellipsis. Hors viewer : rendu wrap inchangé. */
+@media (min-width: 821px) {
+  .ged-viewer-split .hub-table {
+    table-layout: fixed;
+  }
+
+  .ged-viewer-split .ged-col-type {
+    width: 12%;
+  }
+
+  .ged-viewer-split .ged-col-meta {
+    width: 15%;
+  }
+
+  .ged-viewer-split .ged-col-echeance {
+    width: 13%;
+  }
+
+  .ged-viewer-split .ged-col-statut {
+    width: 8%;
+  }
+
+  .ged-viewer-split .ged-col-actions {
+    width: 19%;
+  }
+
+  .ged-viewer-split .ged-doc-title,
+  .ged-viewer-split .ged-doc-sub,
+  .ged-viewer-split .ged-snippet {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ged-viewer-split .ged-type-line,
+  .ged-viewer-split .ged-meta-chips {
+    max-width: 100%;
+  }
+
+  .ged-viewer-split .ged-type-line .hub-badge,
+  .ged-viewer-split .ged-col-statut .hub-badge {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ged-viewer-split .ged-meta-chip-label {
+    max-width: 90px;
+  }
+
+  .ged-viewer-split .hub-table th,
+  .ged-viewer-split .hub-table td {
+    padding-left: 8px;
+    padding-right: 8px;
   }
 }
 

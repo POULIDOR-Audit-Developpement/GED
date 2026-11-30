@@ -312,6 +312,7 @@ export default function DocumentsTable({
   processing = new Map(),
   types = [],
   onEditMetadata = null,
+  compact = false,
 }) {
   const items = Array.isArray(documents) ? documents : []
   // Menu contextuel clic droit (Task 10) : {x, y, doc} | null.
@@ -340,12 +341,11 @@ export default function DocumentsTable({
       <table className="hub-table hub-table--compact">
         <thead>
           <tr>
-            <th>Document</th>
-            <th>Type</th>
+            <th className="ged-col-document">Document</th>
+            <th className="ged-col-type">Type</th>
             <th>Métadonnées</th>
-            <th>Échéance</th>
-            <th className="ged-col-retention">Rétention</th>
-            <th>Statut</th>
+            <th className="ged-col-echeance">Échéance</th>            <th className="ged-col-retention">Rétention</th>
+            <th className="ged-col-statut">Statut</th>
             <th className="ged-col-indexation">Indexation</th>
             <th className="ged-col-actions">Actions</th>
           </tr>
@@ -394,9 +394,9 @@ export default function DocumentsTable({
                 }}
                 style={{ cursor: onView || onOpen ? 'pointer' : undefined }}
               >
-                <td>
-                  <div style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
-                  <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
+                <td className="ged-col-document">
+                  <div className="ged-doc-title" style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
+                  <div className="ged-doc-sub" style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
                     {[
                       personLabel || 'Document général',
                       doc.filename,
@@ -463,10 +463,10 @@ export default function DocumentsTable({
                     )}
                   </div>
                 </td>
-                <td>
-                  <MetaChips doc={doc} types={types} />
+                <td className="ged-col-meta">
+                  <MetaChips doc={doc} types={types} maxVisible={compact ? 1 : undefined} />
                 </td>
-                <td>
+                <td className="ged-col-echeance">
                   {doc.date_fin ? (
                     <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
                       {formatDate(doc.date_fin)}
@@ -498,7 +498,7 @@ export default function DocumentsTable({
                     '—'
                   )}
                 </td>
-                <td>
+                <td className="ged-col-statut">
                   {doc.status === 'actif' ? (
                     <span className="hub-badge hub-badge-success">Actif</span>
                   ) : doc.status === 'en_attente_signature' ? (

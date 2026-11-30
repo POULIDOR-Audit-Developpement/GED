@@ -318,6 +318,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               documents={visibleDocuments}
               canWrite={canWrite}
               emptyLabel="Aucun document"
+              /* Design 2026-11-30-refonte-vues-ged : mode compact du tableau
+                 quand le viewer est ouvert (split) — plus de scroll latéral. */
+              compact={Boolean(viewerDoc)}
               onView={setViewerDoc}
               onDownload={actions.download}
               onEdit={actions.openEdit}
