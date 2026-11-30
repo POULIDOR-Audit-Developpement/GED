@@ -604,6 +604,46 @@ impl ResolvedIdentity {
     const EXT_SOURCE: &'static str = "philia";
 }
 
+/// Résolution d'une identité externe partagée upload + PUT (Task 2, design
+/// 2026-11-29-ged-corrections-ia-liste) — fail-closed, extrait du bloc
+/// d'upload Task 6 : 1) proxy-metier `resolve_by_id` → snapshot frais ;
+/// 2) proxy KO → repli `person_cache::get` ; 3) id inconnu → 422 « Identité
+/// inconnue » ; 4) ni l'un ni l'autre → 422 « Identité non vérifiable ».
+/// Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
+async fn resolve_identity_or_422(
+    state: &AppState,
+    ext_kind: &str,
+    ext_id: &str,
+) -> Result<ResolvedIdentity, Response> {
+    match resolve_by_id(state, ext_kind, ext_id).await {
+        Ok(Some(person)) => Ok(ResolvedIdentity {
+            ext_kind: ext_kind.to_string(),
+            ext_id: ext_id.to_string(),
+            ext_nom: person.nom,
+            ext_prenom: person.prenom,
+        }),
+        Ok(None) => Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Identité inconnue côté proxy-metier".to_string(),
+        )),
+        Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
+            Ok(Some(rec)) => Ok(ResolvedIdentity {
+                ext_kind: ext_kind.to_string(),
+                ext_id: ext_id.to_string(),
+                ext_nom: rec.nom,
+                ext_prenom: rec.prenom,
+            }),
+            Ok(None) => Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Identité non vérifiable : proxy-metier injoignable et identité \
+                 absente du cache local"
+                    .to_string(),
+            )),
+            Err(err) => Err(db_error("Lecture cache identité", err)),
+        },
+    }
+}
+
 /// Segment de chemin de stockage d'un document SANS type (design
 /// 2026-11-29-ged-generalisation) — arbo
 /// `{kind}/{identité}/non-classe/{YYYY}/{MM}/` (format `is_safe_component`
@@ -981,37 +1021,12 @@ async fn upload_documents(
         fields.get("ext_id").filter(|i| !i.is_empty()),
     ) {
         (Some(ext_kind), Some(ext_id)) => {
-            match resolve_by_id(&state, ext_kind, ext_id).await {
-                Ok(Some(person)) => Some(ResolvedIdentity {
-                    ext_kind: ext_kind.clone(),
-                    ext_id: ext_id.clone(),
-                    ext_nom: person.nom,
-                    ext_prenom: person.prenom,
-                }),
-                Ok(None) => {
-                    return detail_response(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "Identité inconnue côté proxy-metier".to_string(),
-                    );
-                }
-                Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
-                    Ok(Some(rec)) => Some(ResolvedIdentity {
-                        ext_kind: ext_kind.clone(),
-                        ext_id: ext_id.clone(),
-                        ext_nom: rec.nom,
-                        ext_prenom: rec.prenom,
-                    }),
-                    Ok(None) => {
-                        return detail_response(
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            "Identité non vérifiable : proxy-metier injoignable et identité \
-                             absente du cache local"
-                                .to_string(),
-                        );
-                    }
-                    Err(err) => return db_error("Upload lecture cache identité", err),
-                },
-            }
+            // Résolveur partagé (Task 2 : extrait du bloc inline Task 6 —
+            // même sémantique fail-closed, 422 byte-exacts conservés).
+            Some(match resolve_identity_or_422(&state, ext_kind, ext_id).await {
+                Ok(identity) => identity,
+                Err(response) => return response,
+            })
         }
         (Some(_), None) | (None, Some(_)) => {
             return detail_response(
@@ -1915,6 +1930,17 @@ struct DocumentUpdate {
     notes: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     type_id: Option<Option<String>>,
+    /// Rattachement identité (Task 2, design 2026-11-29-ged-corrections-ia-
+    /// liste) : `dual_option` PAIRE — absents = inchangés, les deux `null` =
+    /// détachement (document général, CHECK 003 tout-ou-rien), les deux
+    /// fournis = rattachement/changement (résolution SERVEUR fail-closed,
+    /// snapshot rafraîchi ; le client ne transmet jamais ext_nom/ext_prenom).
+    /// Un seul des deux → 422 « ensemble ». La cohérence type/kind est
+    /// re-validée sur le kind EFFECTIF après changement.
+    #[serde(default, deserialize_with = "dual_option")]
+    ext_kind: Option<Option<String>>,
+    #[serde(default, deserialize_with = "dual_option")]
+    ext_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
     status: Option<Option<String>>,
     #[serde(default, deserialize_with = "dual_option")]
@@ -2089,6 +2115,38 @@ async fn update_document(
         }
     }
 
+    // ---- IDENTITÉ (Task 2, design 2026-11-29) : PAIRE EFFECTIVE ext_* —
+    //         dual_option PAIRE : absents = inchangés, les deux `null` =
+    //         détachement (document général), les deux fournis = rattachement
+    //         / changement (résolution SERVEUR fail-closed, snapshot frais
+    //         via `resolve_identity_or_422`, miroir upload). Un seul des
+    //         deux fournis → 422 « ensemble ». Le CHECK 003 tout-ou-rien est
+    //         respecté par l'écriture groupée des 5 colonnes ext_*.
+    let new_ext: Option<Option<ResolvedIdentity>> = match (&input.ext_kind, &input.ext_id) {
+        (None, None) => None,
+        (Some(None), Some(None)) => Some(None),
+        (Some(Some(ext_kind)), Some(Some(ext_id))) => {
+            Some(Some(match resolve_identity_or_422(&state, ext_kind, ext_id).await {
+                Ok(identity) => identity,
+                Err(response) => return response,
+            }))
+        }
+        _ => {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ext_kind et ext_id doivent être fournis ensemble".to_string(),
+            );
+        }
+    };
+    // Kind EFFECTIF après changement d'identité (cohérence type/kind, miroir
+    // check upload : général → types « both » uniquement) — consommé par la
+    // validation de type ci-dessous ET par la cohérence résiduelle.
+    let effective_kind: Option<String> = match &new_ext {
+        Some(Some(identity)) => Some(identity.ext_kind.clone()),
+        Some(None) => None,
+        None => row.ext_kind.clone(),
+    };
+
     // ---- PAIRE EFFECTIVE (type) : design 2026-11-29 — `type_id` nullable :
     //         `Some(Some(id))` = change (re-validé ci-dessous),
     //         `Some(None)` = EFFACE le type (document sans type, visible par
@@ -2124,7 +2182,8 @@ async fn update_document(
                 }
                 Err(err) => return db_error("Édition lecture type", err),
             };
-        let effective_kind = row.ext_kind.clone();
+        // Task 2 : le kind de la cohérence est celui EFFECTIF après
+        // changement d'identité (plus `row.ext_kind`).
         if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref())
         {
             return response;
@@ -2137,6 +2196,39 @@ async fn update_document(
         if !type_allowed(domains.as_ref(), &new_type_domain) {
             return detail_response(StatusCode::FORBIDDEN, "Domaine non habilité".to_string());
         }
+    }
+
+    // ---- COHÉRENCE RÉSIDUELLE (Task 2) : identité changée SANS type fourni
+    //      → le type EXISTANT doit rester cohérent avec le NOUVEAU kind.
+    //      422 explicite (pas de mutation silencieuse de l'un par l'autre) :
+    //      le flux nominal du design envoie identité + type DANS LE MÊME PUT
+    //      (le select de l'éditeur se refiltre en direct sur le nouveau kind).
+    if new_ext.is_some() && input.type_id.is_none() {
+        if let Some(type_id) = &new_type_id {
+            match sqlx::query_as::<_, (String, String)>(
+                "SELECT applies_to, code FROM document_types WHERE id = $1",
+            )
+            .bind(type_id)
+            .fetch_optional(&state.pool)
+            .await
+            {
+                Ok(Some((applies_to, code))) => {
+                    if check_coherence(&applies_to, &code, effective_kind.as_deref()).is_err() {
+                        return detail_response(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Type incohérent avec la nouvelle identité — changez aussi le type"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string())
+                }
+                Err(err) => return db_error("Édition lecture type", err),
+            }
+        }
+        // Type NULL + identité fournie : rien à revalider (sans type, pas de
+        // contrainte applies_to — un doc rattaché peut rester « sans type »).
     }
 
     // ---- UPDATE ciblé (seuls les champs fournis changent).
@@ -2154,10 +2246,31 @@ async fn update_document(
     // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
     // absent = inchangé (miroir `dual_option` du type lui-même).
     let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
+    // ext_* (Task 2) : les 5 colonnes écrites ENSEMBLE (CHECK 003 tout-ou-
+    // rien) — détachement = 5×NULL ; absent = valeurs du document inchangées.
+    let (new_ext_source, new_ext_kind_col, new_ext_id_col, new_ext_nom_col, new_ext_prenom_col) =
+        match &new_ext {
+            Some(Some(identity)) => (
+                Some(ResolvedIdentity::EXT_SOURCE.to_string()),
+                Some(identity.ext_kind.clone()),
+                Some(identity.ext_id.clone()),
+                Some(identity.ext_nom.clone()),
+                identity.ext_prenom.clone(),
+            ),
+            Some(None) => (None, None, None, None, None),
+            None => (
+                row.ext_source.clone(),
+                row.ext_kind.clone(),
+                row.ext_id.clone(),
+                row.ext_nom.clone(),
+                row.ext_prenom.clone(),
+            ),
+        };
     let updated = sqlx::query(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
-         ai_suggested = $10, updated_at = NOW() \
+         ai_suggested = $10, ext_source = $11, ext_kind = $12, ext_id = $13, \
+         ext_nom = $14, ext_prenom = $15, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -2170,6 +2283,11 @@ async fn update_document(
     .bind(retention_until)
     .bind(&metadata)
     .bind(ai_suggested)
+    .bind(&new_ext_source)
+    .bind(&new_ext_kind_col)
+    .bind(&new_ext_id_col)
+    .bind(&new_ext_nom_col)
+    .bind(&new_ext_prenom_col)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {
@@ -2208,16 +2326,18 @@ async fn update_document(
         }
     }
 
-    // Réindexation Meili (review finale) : un changement de type —
+    // Réindexation Meili (review finale + Task 2) : un changement de type —
     // modification OU vidage (`Some(None)`) — désynchronise la recherche :
     // le `type_code`/`domain` indexés dans Meili restent STALE (doc vidé
     // invisible du filtre `sans_type=true` en mode recherche, déplacement
-    // rh↔medicosocial non cloisonné côté recherche). Miroir exact de
-    // [`reindex_document`] : search_status='pending' + job extract. Un PUT
-    // sans le champ type_id (type inchangé) ne déclenche RIEN. Best-effort,
-    // miroir du hook rétention ci-dessus (un doc resté stale sans job est
-    // rattrapé par le backfill au boot).
-    if new_type_id != row.type_id {
+    // rh↔medicosocial non cloisonné côté recherche). IDEM pour un changement
+    // d'identité (`ext_id`/`ext_kind` sont indexés dans Meili — sans réindex,
+    // le filtre par personne et les hits de recherche restent STALE). Miroir
+    // exact de [`reindex_document`] : search_status='pending' + job extract.
+    // Un PUT sans type ni identité ne déclenche RIEN. Best-effort, miroir du
+    // hook rétention ci-dessus (un doc resté stale sans job est rattrapé par
+    // le backfill au boot).
+    if new_type_id != row.type_id || new_ext.is_some() {
         if let Err(err) = enqueue_search_reindex(&state.pool, &doc_id).await {
             error!("❌ Enqueue réindexation après PUT ({doc_id}) : {err}");
         }
