@@ -18,10 +18,11 @@ Hypothèse d'intention (à corriger si faux) : mutualiser l'IA documentaire au n
 
 ## 2. Décisions cadrées (validées le 30/11/2026)
 
-1. **Upgrader doc-ia d'abord** : baker `qwen2.5vl:7b` (vision, ~6 Go Q4_K_M) dans son image + overlay GPU, étendre le processeur pour le fallback image 1ʳᵉ page (comportement ged-am actuel). Le contrat API doc-ia est **inchangé**.
+1. **Upgrader doc-ia d'abord** : baker `qwen2.5vl:7b` (vision, ~6 Go Q4_K_M) dans son image + overlay GPU, étendre le processeur pour la **vision systématique** — image 1ʳᵉ page jointe à chaque analyse de PDF/image, comportement ged-am actuel depuis v2.1 (détail §4.2). Le contrat API doc-ia est **inchangé**.
 2. **Bascule nette** : ged-am supprime son moteur local (conteneur `ai`, client Ollama de `ai.rs`, settings associés) dans la même release que le branchement M2M. Pas de feature flag `GED_AI_PROVIDER`.
 3. **Comportement ged-am préservé** : les deux jobs worker (`classify`, `meta`) restent, avec leurs gardes exactes (1ʳᵉ extraction, `type_id IS NULL`, best-effort absolu, human-in-the-loop, RGPD `recompute_for_document`). Seul le **client** change : Ollama direct → M2M doc-ia asynchrone (202 + polling).
 4. **Le filet de sécurité de la bascule nette** : le dashboard IA existant (`ai_events`, taux d'acceptation/correction) mesure la qualité avant/après ; le rollback est un revert git + redeploy.
+5. **Arbitrages du 30/11 (issues du builder check)** : vision **systématique** (parité exacte avec ged-am v2.1) ; quotas **reportés** au jalon v1.0 ; `ai_suggestions` stocke la réponse **sans le texte**, avec cascade RGPD sur le document.
 
 ## 3. Approches envisagées
 
@@ -40,15 +41,16 @@ Hypothèse d'intention (à corriger si faux) : mutualiser l'IA documentaire au n
 - `DOCIA_MODEL` reste swappable par config sans changement de code ; nouveau défaut `qwen2.5vl:7b`.
 - Overlay GPU `docker-compose.gpu.yml` (nvidia, pattern ia-admin). En CPU pur le modèle tourne mais lentement — le GPU est le mode cible.
 
-### 4.2 Processeur : fallback image 1ʳᵉ page
+### 4.2 Processeur : vision systématique (parité ged-am)
 
-- Reprendre l'heuristique ged-am (`ai.rs` v2) : texte extrait jugé insuffisant → rasterisation de la 1ʳᵉ page → requête multimodale (`image_url` data:base64) ; refus client (4xx) → retry texte seul (miroir `ai.rs:152`).
+- **Arbitrage du 30/11** : l'image 1ʳᵉ page est jointe **à chaque analyse** de PDF/image — miroir exact de ged-am v2.1 (`worker.rs` `process_extract`, `extract_meta`), qui joint toujours texte + image ; le design 2026-11-29 fonde le 7B vision sur l'apport du layout, même sur PDF natifs riches en texte. Une politique « image seulement si texte insuffisant » serait moins chère mais changerait l'entrée du modèle en même temps que le moteur : la comparaison `ai_events` avant/après de la bascule serait biaisée.
+- Refus client (4xx) sur l'appel multimodal → retry texte seul (miroir `ai.rs:152`).
 - La garde « texte insuffisant → propositions vides + warning » reste le dernier filet (jamais d'invention sur un document illisible).
 
 ### 4.3 Exploitation
 
 - Cold start GPU : premier appel = chargement du modèle (timeout LLM 180 s déjà généreux, `OLLAMA_KEEP_ALIVE` à caler).
-- **Quota** : ged-am envoie **2 analyses par document** (classify + meta) — caler le rate limit par app en conséquence (ex. 120 analyses/h) ou documenter le comptage.
+- **Quota reporté** (arbitrage du 30/11) : doc-ia 0.3.3 n'a aucun rate limiter (la spec d'origine le place au jalon v1.0) — il ne fait **pas** partie du jalon 1. Au jalon 1, ged-am est le seul producteur (2 analyses/document) et maîtrise son propre rythme d'envoi ; le limiter par app sera cadré avant l'arrivée du 2ᵉ consommateur.
 - Rétention 90 j et purge fichier après analyse : inchangées (posture RGPD ged-am préservée).
 
 ## 5. Chantier ged-am (bascule)
@@ -65,7 +67,7 @@ Les deux jobs worker restent enchaînés comme aujourd'hui (classify → meta si
 1. **`classify_document`** : lit `stored_path` + `ext_kind` → `POST /api/v1/analyses` (multipart file + profile : `categories` depuis `document_types` filtrées par cohérence `ext_kind`, `locale: "fra"`) → poll `GET /api/v1/analyses/{id}` (intervalle 2 s, patience totale = `GED_AI_TIMEOUT_MS`) → statut `done` : `classification[0].code` cherché dans le catalogue chargé (garde anti-hallucination existante côté ged-am conservée en **défense en profondeur**, doc-ia rejette déjà les codes hors liste) → `UPDATE … WHERE type_id IS NULL` + `ai_suggested` + `recompute_for_document` (RGPD).
 2. **`extract_meta`** : même mécanique avec `profile.fields` = `{titre, date_debut, date_fin} + meta_schema` du type retenu → `fields` validés (dates ISO) → écritures gardées existantes + `ai_meta_keys`.
 3. **Statuts** : `done` → traitement ci-dessus ; `skipped` (format non analysable) → comportement « aucun enrichissement » + `warn!` (miroir actuel) ; `error` → `warn!` + `false`, jamais bloquant. doc-ia gère ses propres retries internes (3×) — ged-am ne retry pas (un seul appel, best-effort).
-4. **Résultat brut** : stocker la réponse doc-ia complète (JSONB, incl. `confidence` auto-déclarée) dans `ai_suggestions` — utile au debug et à un futur affichage de confiance, sans changement d'UX aujourd'hui.
+4. **Résultat sans le texte** (arbitrage du 30/11) : **nouvelle** migration additive `012_ai_suggestions.sql` (la table n'existe pas à ce jour) — `document_id` FK **CASCADE** sur `documents` (miroir `ai_events` : disparaît au hard-delete RGPD du sweep), `result` JSONB = réponse doc-ia **amputée du champ `text`** (classification, fields, warnings, `confidence` auto-déclarée). Usage : debug + futur affichage de confiance ; jamais de contenu dérivé du document hors durée de vie RGPD.
 
 ### 5.3 Settings
 
@@ -101,7 +103,7 @@ Les deux jobs worker restent enchaînés comme aujourd'hui (classify → meta si
 |---|---|
 | Prompts doc-ia ≠ prompts ged-am → dérive de qualité | Mesure via `ai_events` (acceptation/correction) avant/après ; les prompts doc-ia sont ajustables sans toucher ged-am |
 | Baking VL (2 blobs gguf + mmproj) échoue ou modèle non chargé en GPU | Vigilance build dédiée + e2e compose (analyse vision réelle) avant release |
-| Quota doc-ia atteint (2 analyses/doc) | Caler le rate limit ; ged-am traite `429` comme `error` best-effort (doc sans suggestion, ingestion nominale) |
+| Absence de rate limit au jalon 1 | Assumée (arbitrage du 30/11) : ged-am seul producteur, rythme sous son contrôle ; limiter par app au jalon v1.0, à cadrer avant le 2ᵉ consommateur |
 | Credentials M2M doc-ia (fix 0.3.2 récent) | Vérifier le volume `storage_data` et le self-healing au déploiement GPU |
 | doc-ia indisponible | ged-am : `warn!` + documents sans suggestions — upload/consultation/recherche 100 % fonctionnels (fail-safe déjà testé) |
 
@@ -109,13 +111,14 @@ Les deux jobs worker restent enchaînés comme aujourd'hui (classify → meta si
 
 | Jalon | Contenu |
 |---|---|
-| **1. doc-ia 0.4.0** | Bake qwen2.5vl + GPU + vision fallback + tests + docs (merge `release-on-main` repo doc-ia) |
+| **1. doc-ia 0.4.0** | Bake qwen2.5vl + GPU + vision systématique + tests + docs (merge `release-on-main` repo doc-ia) |
 | **2. ged-am bascule** | `depends.yaml` + client M2M + nettoyage moteur local + tests (merge `release-on-main` repo ged-am) |
 | **3. Vérification GPU réel** | Déploiement ordonné (§5.6), analyse réelle d'un PDF natif + d'un scan, dashboard IA, panne doc-ia simulée |
 
 ## 9. Laissé au builder
 
-- Seuils exacts de l'heuristique « texte faible → vision » (reprendre ceux de ged-am `ai.rs`/worker actuels comme référence).
+- Détails d'implémentation de la vision systématique : DPI de rasterisation (reprendre la valeur du scan `text-v1`/ged-am), composition du chat texte+image, gestion des 2 blobs (gguf + mmproj) au build et du warmup GPU.
+- Schéma exact de la migration `012_ai_suggestions.sql` dans les conventions additives ged-am (colonnes au-delà de `document_id`/`result`, index).
 - Détail du prompt de structuration doc-ia avec image multimodale (liste fermée de catégories + champs, consigne d'abstention — inchangés sémantiquement).
 - Choix d'implémentation du polling côté ged-am (boucle tokio sleep vs helper hub-client) — pattern existant à suivre.
 - Copie de cette spec dans le repo doc-ia à l'implémentation du jalon 1 (convention du 23/11).
