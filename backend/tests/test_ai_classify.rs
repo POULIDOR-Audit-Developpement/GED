@@ -29,18 +29,14 @@ const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
-/// Task 1 — défauts `GED_AI_*` : OFF par défaut (seul `"1"` active), URL/
-/// modèle/timeout/extrait conformes au design ; `GED_AI_ENABLED=1` active.
-/// IA v2 (design 2026-11-29-ged-corrections-ia-liste, Task 1) : modèle
-/// 7B vision `qwen2.5vl:7b` par défaut + fenêtre texte 8000.
+/// v0.4 bascule doc-ia : OFF par défaut (seul `"1"` active), patience
+/// de polling 60 s (valeur prod) — les réglages moteur vivent côté
+/// doc-ia (DOCIA_*, modèle baked).
 #[test]
-fn settings_defaults_ai_off() {
+fn settings_defaults_docia() {
     let d = GedSettings::defaults();
     assert!(!d.ged_ai_enabled);
-    assert_eq!(d.ged_ai_url, "http://ai:11434");
-    assert_eq!(d.ged_ai_model, "qwen2.5vl:7b");
-    assert_eq!(d.ged_ai_timeout_ms, 10_000);
-    assert_eq!(d.ged_ai_max_text_bytes, 8_000);
+    assert_eq!(d.ged_ai_timeout_ms, 60_000);
     let on = GedSettings::from_map(&common::map(&[("GED_AI_ENABLED", "1")]));
     assert!(on.ged_ai_enabled);
 }

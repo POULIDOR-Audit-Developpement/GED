@@ -24,7 +24,7 @@ endif
         restart restart-api restart-frontend logs logs-api logs-db \
         ensure-api-fresh test test-seq test-cov test-docker test-docker-cov \
         health health-detailed version \
-        db-shell clean clean-all init ai-index ai-pull bump-patch bump-minor bump-major \
+        db-shell clean clean-all init ai-index bump-patch bump-minor bump-major \
         update-ds sync-hub-tooling sync-hub-tooling-check
 
 COMPOSE      = docker compose -f docker-compose.yml
@@ -283,9 +283,3 @@ sync-hub-tooling-check: ## Vérifier que la copie hub_mcp + plugin est synchro a
 
 # === CLASSIFICATION IA (v1 — service compose « ai », OPT-IN) ===
 
-GED_AI_MODEL_TAG ?= $(shell grep -E '^GED_AI_MODEL=' .env 2>/dev/null | cut -d= -f2-)
-ifeq ($(strip $(GED_AI_MODEL_TAG)),)
-GED_AI_MODEL_TAG = qwen2.5:3b-instruct
-endif
-ai-pull: ## Télécharger le modèle IA dans le conteneur ai (profil "ai" actif requis)
-	docker compose exec ai ollama pull $(GED_AI_MODEL_TAG)
