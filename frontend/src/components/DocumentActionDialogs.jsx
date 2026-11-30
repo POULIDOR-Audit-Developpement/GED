@@ -14,6 +14,9 @@ export default function DocumentActionDialogs({ actions, types = [] }) {
           doc={actions.editDoc}
           types={types}
           onClose={actions.closeEdit}
+          /* Menu contextuel (Task 10) : le doc porte la section d'ancrage
+             quand il vient de « Modifier les métadonnées » (clic droit). */
+          initialSection={actions.editDoc._initialSection ?? null}
         />
       )}
       {actions.shareDoc && (

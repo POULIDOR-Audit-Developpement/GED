@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { Archive, Bot, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Trash2 } from 'lucide-react'
+import { Archive, Bot, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
+import { useApiMutation } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
 
@@ -111,21 +112,180 @@ function ActionsMenu({ entries, label = 'Autres actions' }) {
       {open && (
         <div className="ged-actions-menu-popover" role="menu">
           {entries.map((entry) => (
-            <button
+            <MenuItem
               key={entry.label}
-              type="button"
-              role="menuitem"
-              className={`hub-button hub-button--sm ged-actions-menu-item${entry.danger ? ' ged-actions-menu-item--danger' : ''}`}
+              Icon={entry.Icon}
+              label={entry.label}
+              danger={entry.danger}
               onClick={() => {
                 setOpen(false)
                 entry.onClick()
               }}
-            >
-              <entry.Icon size={14} className="hub-icon" aria-hidden="true" />
-              {entry.label}
-            </button>
+            />
           ))}
         </div>
+      )}
+    </div>
+  )
+}
+
+/// Item de menu (menu « … » ET menu contextuel clic droit — même style).
+function MenuItem({ Icon, label, danger = false, onClick }) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      className={`hub-button hub-button--sm ged-actions-menu-item${danger ? ' ged-actions-menu-item--danger' : ''}`}
+      onClick={onClick}
+    >
+      {Icon && <Icon size={14} className="hub-icon" aria-hidden="true" />}
+      {label}
+    </button>
+  )
+}
+
+/// Menu contextuel CLIC DROIT (Task 10, design 2026-11-29-ged-corrections-
+/// ia-liste) — mêmes entrées que le menu « … » (menuEntries) + deux
+/// raccourcis en tête : « Modifier le type » (RETYPE rapide : PUT type_id
+/// immédiat, types permis pour le kind effectif — la règle types↔identités
+/// reste intacte) et « Modifier les métadonnées » (dialogue d'édition ancré
+/// via `onEditMetadata`). Position FIXE au curseur (clamp viewport),
+/// fermeture mousedown-extérieur / Échap ; le menu natif n'est empêché QUE
+/// sur les lignes (ailleurs, clic droit navigateur).
+function ContextMenu({ x, y, doc, types, entries, onEditMetadata, onClose }) {
+  const [mode, setMode] = useState('root')
+  const anchorRef = useRef(null)
+  const retype = useApiMutation({
+    endpoint: ({ id }) => `/api/documents/${id}`,
+    method: 'PUT',
+    invalidateKeys: [['documents'], ['document'], ['document-versions']],
+  })
+
+  useEffect(() => {
+    const onPointer = (event) => {
+      if (!anchorRef.current?.contains(event.target)) onClose()
+    }
+    const onKey = (event) => {
+      if (event.key === 'Escape') onClose()
+    }
+    document.addEventListener('mousedown', onPointer)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('mousedown', onPointer)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [onClose])
+
+  // Kind EFFECTIF porté par le document (cohérence types↔identités —
+  // général → types « tous » uniquement, miroir upload/édition).
+  const kind = doc.extKind ?? doc.ext_kind ?? null
+  const allowedTypes = types.filter(
+    (type) =>
+      type.actif && (!kind || type.applies_to === 'both' || type.applies_to === kind),
+  )
+  const top = Math.min(y, Math.max(8, window.innerHeight - 80 - entries.length * 36))
+  const left = Math.min(x, Math.max(8, window.innerWidth - 280))
+
+  const retypeTo = (typeId) => {
+    retype.mutate(
+      { id: doc.id, body: { type_id: typeId } },
+      { onSettled: () => onClose() },
+    )
+  }
+
+  return (
+    <div
+      ref={anchorRef}
+      className="ged-actions-menu-popover"
+      role="menu"
+      style={{ left, top, position: 'fixed' }}
+    >
+      {mode === 'root' ? (
+        <>
+          {types.length > 0 && (
+            <MenuItem Icon={Pencil} label="Modifier le type" onClick={() => setMode('type')} />
+          )}
+          {onEditMetadata && (
+            <MenuItem
+              Icon={Tag}
+              label="Modifier les métadonnées"
+              onClick={() => {
+                onClose()
+                onEditMetadata(doc)
+              }}
+            />
+          )}
+          {entries.length > 0 && (
+            <div
+              style={{
+                height: 1,
+                background: 'var(--hub-color-border)',
+                margin: 'var(--hub-space-1) var(--hub-space-2)',
+              }}
+              aria-hidden="true"
+            />
+          )}
+          {entries.map((entry) => (
+            <MenuItem
+              key={entry.label}
+              Icon={entry.Icon}
+              label={entry.label}
+              danger={entry.danger}
+              onClick={() => {
+                onClose()
+                entry.onClick()
+              }}
+            />
+          ))}
+        </>
+      ) : (
+        <>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 'var(--hub-space-2)',
+              padding: 'var(--hub-space-1) var(--hub-space-2)',
+              color: 'var(--hub-color-muted)',
+              fontSize: 'var(--hub-font-size-xs)',
+              fontWeight: 'var(--hub-font-weight-semibold)',
+              textTransform: 'uppercase',
+            }}
+          >
+            Type du document
+            <button
+              type="button"
+              className="hub-button hub-button-secondary hub-button--sm"
+              aria-label="Retour"
+              onClick={() => setMode('root')}
+            >
+              ←
+            </button>
+          </div>
+          {retype.error && (
+            <div
+              className="hub-alert hub-alert-danger"
+              role="alert"
+              style={{ margin: 'var(--hub-space-1)', fontSize: 'var(--hub-font-size-xs)' }}
+            >
+              {retype.error.message}
+            </div>
+          )}
+          <MenuItem
+            label="Sans type"
+            onClick={() => retypeTo(null)}
+            danger={false}
+          />
+          {allowedTypes.map((type) => (
+            <MenuItem
+              key={type.id}
+              Icon={type.id === (doc.type_id ?? undefined) ? Check : undefined}
+              label={`${type.libelle} (${type.applies_to === 'both' ? 'tous' : kind === 'client' && type.applies_to === 'client' ? 'clients' : type.applies_to === 'salarie' ? 'salariés' : 'tous'})`}
+              onClick={() => retypeTo(type.id)}
+            />
+          ))}
+        </>
       )}
     </div>
   )
@@ -145,8 +305,12 @@ export default function DocumentsTable({
   onShare,
   onReindex,
   reindexPending = false,
+  types = [],
+  onEditMetadata = null,
 }) {
   const items = Array.isArray(documents) ? documents : []
+  // Menu contextuel clic droit (Task 10) : {x, y, doc} | null.
+  const [contextMenu, setContextMenu] = useState(null)
   if (items.length === 0) {
     return (
       <div className="hub-empty-state">
@@ -209,6 +373,15 @@ export default function DocumentsTable({
                     event.preventDefault()
                     openDoc()
                   }
+                }}
+                onContextMenu={(event) => {
+                  // Menu contextuel (Task 10) : manager+ uniquement, menu
+                  // natif empêché UNIQUEMENT ici (le clic droit ailleurs
+                  // reste celui du navigateur — Review Focus 5).
+                  if (!canWrite) return
+                  if (event.target.closest('button, a, input, select, textarea')) return
+                  event.preventDefault()
+                  setContextMenu({ x: event.clientX, y: event.clientY, doc })
                 }}
                 style={{ cursor: onView || onOpen ? 'pointer' : undefined }}
               >
@@ -350,6 +523,23 @@ export default function DocumentsTable({
           })}
         </tbody>
       </table>
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          doc={contextMenu.doc}
+          types={types}
+          entries={menuEntries(contextMenu.doc, {
+            canWrite,
+            onVersions,
+            onToggleStatus,
+            onShare,
+            onDelete,
+          })}
+          onEditMetadata={onEditMetadata}
+          onClose={() => setContextMenu(null)}
+        />
+      )}
     </div>
   )
 }

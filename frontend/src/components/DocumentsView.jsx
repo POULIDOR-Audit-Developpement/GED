@@ -268,6 +268,10 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               onShare={actions.share}
               onReindex={actions.reindex}
               reindexPending={actions.reindexPending}
+              /* Menu contextuel clic droit (Task 10) : types pour le retype
+                 rapide, ancrage métadonnées pour le dialogue d'édition. */
+              types={types}
+              onEditMetadata={(doc) => actions.openEdit({ ...doc, _initialSection: 'metadata' })}
             />
             {searchMode ? (
               <Pagination page={page} pageSize={20} total={total} onPage={setPage} />
