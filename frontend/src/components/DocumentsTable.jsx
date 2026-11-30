@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { Archive, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
+import { Archive, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Sparkles, Tag, Trash2 } from 'lucide-react'
 import { useApiMutation } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
@@ -53,7 +53,7 @@ function renderSnippet(snippet) {
 /// (désactivés = « bientôt disponible » historique conservé pour les deux
 /// boutons primaires uniquement).
 export function menuEntries(doc, handlers) {
-  const { canWrite, onVersions, onToggleStatus, onShare, onDelete, onDownload, onEdit } = handlers
+  const { canWrite, onVersions, onToggleStatus, onShare, onDelete, onDownload, onEdit, onAnalyze } = handlers
   const entries = []
   // Mode compact (viewer) : Télécharger et Modifier rejoignent le menu en
   // tête — plus de boutons inline dans la ligne (retour utilisateur 30/11).
@@ -62,6 +62,17 @@ export function menuEntries(doc, handlers) {
   }
   if (canWrite && onEdit) {
     entries.push({ Icon: Pencil, label: 'Modifier', onClick: () => onEdit(doc) })
+  }
+  if (canWrite && onAnalyze) {
+    entries.push({
+      Icon: Sparkles,
+      // Détection IA manuelle : libellé par ÉTAT du document — sans type,
+      // classification doc-ia (métadonnées en cascade côté worker) ; déjà
+      // typé, relance des métadonnées SEULEMENT (le type humain/IA n'est
+      // jamais remplacé — garde v1). L'endpoint planifie le bon job.
+      label: doc.type_id ? 'Relancer les métadonnées IA' : 'Détecter par l\'IA',
+      onClick: () => onAnalyze(doc),
+    })
   }
   if (canWrite && onVersions) {
     entries.push({ Icon: History, label: 'Versions / avenants', onClick: () => onVersions(doc) })
@@ -316,6 +327,7 @@ export default function DocumentsTable({
   onDelete,
   onShare,
   onReindex,
+  onAnalyze,
   reindexPending = false,
   processing = new Map(),
   types = [],
@@ -374,6 +386,7 @@ export default function DocumentsTable({
             const entries = compact
               ? menuEntries(doc, {
                   canWrite,
+                  onAnalyze,
                   onVersions,
                   onToggleStatus,
                   onShare,
@@ -381,7 +394,7 @@ export default function DocumentsTable({
                   onDownload: onDownload ? () => onDownload(doc) : undefined,
                   onEdit: onEdit ? () => onEdit(doc) : undefined,
                 })
-              : menuEntries(doc, { canWrite, onVersions, onToggleStatus, onShare, onDelete })
+              : menuEntries(doc, { canWrite, onAnalyze, onVersions, onToggleStatus, onShare, onDelete })
             return (
               <tr
                 key={doc.id}

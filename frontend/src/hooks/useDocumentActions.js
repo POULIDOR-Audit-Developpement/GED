@@ -39,6 +39,17 @@ export function useDocumentActions({ onInfo } = {}) {
     method: 'POST',
     invalidateKeys: INVALIDATE_KEYS,
   })
+  // Détection IA manuelle (POST /analyze, manager+) : le backend planifie le
+  // bon job selon l'état du document — `classify` sans type, `meta` sinon
+  // (jamais de re-classification). Fire-and-forget : le résultat (type posé,
+  // champs enrichis) arrive via l'invalidation ['documents'] + le suivi
+  // « IA en direct » (watched côté vue, armé AU SUCCÈS seulement — un 409
+  // IA off/down doit rester un message d'action, pas un badge mensonger).
+  const analyzeMutation = useApiMutation({
+    endpoint: ({ id }) => `/api/documents/${id}/analyze`,
+    method: 'POST',
+    invalidateKeys: INVALIDATE_KEYS,
+  })
 
   const download = async (doc) => {
     setActionError(null)
@@ -73,6 +84,15 @@ export function useDocumentActions({ onInfo } = {}) {
     reindexMutation.mutate({ id: doc.id })
   }
 
+  // Détection IA manuelle (design bouton « Détecter par l'IA » des actions).
+  // `onSuccess` = hook du suivi « IA en direct » : la vue y inscrit le
+  // document dans `watched` (badge d'étape + polling 2 s) UNE FOIS la
+  // planification confirmée — jamais en cas d'échec (erreur affichée).
+  const analyze = (doc, { onSuccess } = {}) => {
+    setActionError(null)
+    analyzeMutation.mutate({ id: doc.id }, { onSuccess })
+  }
+
   // Task 12 branchera ShareFtDialog sur shareDoc ; en attendant on peut
   // fournir onInfo pour afficher un message « bientôt disponible ».
   const share = (doc) => {
@@ -95,9 +115,16 @@ export function useDocumentActions({ onInfo } = {}) {
     remove,
     reindex,
     reindexPending: reindexMutation.isPending,
+    analyze,
+    analyzePending: analyzeMutation.isPending,
     share,
     pending: statusMutation.isPending || deleteMutation.isPending,
-    error: actionError || statusMutation.error || deleteMutation.error || reindexMutation.error,
+    error:
+      actionError ||
+      statusMutation.error ||
+      deleteMutation.error ||
+      reindexMutation.error ||
+      analyzeMutation.error,
     clearError: () => setActionError(null),
   }
 }

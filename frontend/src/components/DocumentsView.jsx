@@ -61,6 +61,14 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const [watched, setWatched] = useState(() => new Map())
   const handleUploaded = (createdDocs) =>
     setWatched((prev) => registerUploaded(createdDocs, Date.now(), prev))
+  // Détection IA manuelle : au SUCCÈS de la planification (200), le document
+  // rejoint le suivi « IA en direct » (miroir registerUploaded — badge
+  // d'étape extract/meta + polling 2 s armés) ; en échec (409 IA off/down,
+  // 403…), rien à surveiller : l'erreur s'affiche via actions.error.
+  const handleAnalyze = (doc) =>
+    actions.analyze(doc, {
+      onSuccess: () => setWatched((prev) => registerUploaded([doc], Date.now(), prev)),
+    })
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -328,6 +336,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               onDelete={actions.askDelete}
               onShare={actions.share}
               onReindex={actions.reindex}
+              onAnalyze={handleAnalyze}
               reindexPending={actions.reindexPending}
               processing={processingMap}
               /* Menu contextuel clic droit (Task 10) : types pour le retype

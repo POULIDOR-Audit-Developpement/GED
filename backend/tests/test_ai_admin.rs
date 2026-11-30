@@ -203,8 +203,9 @@ async fn classify_traces_suggested_event() {
         })))
         .mount(&ctx.ai_server)
         .await;
-    // Le flux v0.4 envoie le FICHIER (stored_path = doc.pdf) — écriture.
-    std::fs::write(ctx.uploads.path().join("doc.pdf"), b"%PDF-1.4 factice")
+    // Le flux v0.4 envoie le FICHIER (stored_path = {id}.pdf — la lecture
+    // doc-ia de classify_document suit stored_path, JAMAIS un nom fixe).
+    std::fs::write(ctx.uploads.path().join(format!("{doc}.pdf")), b"%PDF-1.4 factice")
         .expect("écriture upload");
 
     let applied = ged_am::ai::classify_document(

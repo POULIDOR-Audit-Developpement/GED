@@ -532,6 +532,7 @@ async fn process_job(
     match job_type {
         "extract" => process_extract(state, ged, job_id, document_id, attempts).await,
         "sync" => process_sync(state, ged, job_id, document_id, attempts).await,
+        "classify" => process_classify(state, ged, job_id, document_id).await,
         "meta" => {
             // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
             // : best-effort — le résultat booléen est ignoré, l'IA ne fait
@@ -702,6 +703,55 @@ async fn process_extract(
         }
         Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err, true).await,
     }
+}
+
+/// Job `classify` (détection IA manuelle — endpoint POST /analyze) :
+/// classification doc-ia déclenchée À LA DEMANDE sur un document SANS type.
+/// Miroir du pipeline d'ingestion : type posé → jobs `meta` (enrichissement
+/// en cascade) + `sync` (le type_code vient de changer, meili.rs l'indexe).
+/// Best-effort TOTAL : doc-ia down, document déjà typé entre-temps (course
+/// avec un PUT humain — classify_document relit type_id et refuse) → job
+/// terminé SANS erreur, aucun enrichissement partiel ni retry (une nouvelle
+/// relance manuelle reste toujours possible).
+async fn process_classify(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    job_id: &str,
+    document_id: &str,
+) {
+    let classified =
+        ai::classify_document(&state.pool, ged, &state, &state.cfg.uploads_dir, document_id).await;
+    if classified {
+        // Méta en cascade (miroir process_extract : le type vient d'être
+        // posé par l'IA, l'enrichissement suit immédiatement) — best-effort
+        // (INSERT loggé, jamais bloquant).
+        let meta_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')",
+        )
+        .bind(&meta_job_id)
+        .bind(document_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue job meta ({document_id}) : {err}");
+        }
+        // Sync Meili : sans lui, la recherche ne verrait le type appliqué
+        // qu'au prochain push du document (miroir ruling 1 de l'ingestion).
+        let sync_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+        )
+        .bind(&sync_job_id)
+        .bind(document_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue job sync ({document_id}) : {err}");
+        }
+        info!("🤖 Classification manuelle réussie pour {document_id} — méta + sync planifiés");
+    }
+    let _ = complete_job(&state.pool, job_id).await;
 }
 
 /// Job `sync` (Task 7) : push du document vers Meilisearch — UNE ligne SQL

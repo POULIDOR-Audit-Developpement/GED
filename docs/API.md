@@ -970,6 +970,34 @@ l'extraction (utile après un `failed`).
 
 **Erreurs possibles** : `404` · `403`.
 
+### Détection IA manuelle
+
+```http
+POST /api/documents/{id}/analyze
+```
+
+**Rôle minimum** : `manager` — planifie le job IA adapté à l'état du document
+(bouton « Détecter par l'IA » des actions) :
+
+- document **sans type** → job `classify` : classification doc-ia, puis
+  métadonnées + réindexation en cascade côté worker ;
+- document **déjà typé** → job `meta` SEULEMENT : relance des métadonnées
+  (titre/dates/champs du schéma, remplissage additif — les valeurs humaines
+  ne sont jamais écrasées), le type n'est jamais remplacé.
+
+**Garde service IA** : IA désactivée (`GED_AI_ENABLED`) ou doc-ia absent de la
+découverte M2M → `409` immédiat, aucun job planifié (résolution locale en
+cache, jamais 500).
+
+**Réponse** `200 OK`
+```json
+{ "message": "Détection IA planifiée", "mode": "classify" }
+```
+(`mode`: `"classify"` | `"meta"`, message `"Analyse des métadonnées IA
+planifiée"` en mode `meta`.)
+
+**Erreurs possibles** : `404` · `403` · `409`.
+
 ### Échéances de contrats
 
 ```http
