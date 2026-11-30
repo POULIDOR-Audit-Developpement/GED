@@ -1,3 +1,38 @@
+## [0.14.0] - 30 novembre 2026
+
+### ⚡ Correction des documents, IA v2 (vision + métadonnées), liste compacte
+
+- **Rattachement identité modifiable** (PUT `/api/documents/{id}` :
+  `ext_kind`/`ext_id` en dual_option pair — détachement/changement avec
+  résolution serveur fail-closed miroir upload, cohérence type/kind
+  re-validée sur le kind effectif, réindexation Meili sur tout changement
+  d'identité) : un bulletin mal classé se corrige désormais en deux clics
+  sans re-déposer.
+- **IA v2** : classification **vision** (`qwen2.5vl:7b` par défaut — image
+  de la 1ʳᵉ page via pdftoppm borné 30 s ; fallback texte seul uniquement
+  sur rejet 4xx ; timeout sans retry) + nouveau job **`meta`** (titre /
+  dates / clés `meta_schema` suggérés à la PREMIÈRE extraction uniquement,
+  jamais sur réindexation ; écritures gardées : titre humain jamais
+  écrasé, dates si vides, clés absentes ; flag `ai_meta_suggested` +
+  recompute RGPD + sync Meili). Migration 009 additive
+  (`documents.ai_meta_suggested`, `document_types.meta_schema`, CHECK
+  `jobs.job_type` +`'meta'`) ; défauts `GED_AI_MODEL=qwen2.5vl:7b`,
+  `GED_AI_MAX_TEXT_BYTES=8000` (settings + compose alignés).
+- **Titre optionnel au dépôt** mono-fichier (backend déjà accepté, champ
+  UI ajouté).
+- **Liste compacte** : clic sur la ligne = visualiser (clavier Enter/
+  Espace, garde anti-clic-action), actions réduites à Télécharger +
+  Modifier + menu « … » (popover sans lib, Échap/clic-extérieur), colonnes
+  9 → 7 (taille + déposé fusionnés dans le sous-titre) — plus d'ascenseur
+  horizontal.
+- **Menu contextuel clic droit** : « Modifier le type » (retype rapide
+  PUT immédiat, erreurs affichées dans le menu) et « Modifier les
+  métadonnées » (dialogue ancré sur la section) + champs suggérés par type
+  (`meta_schema` éditable dans l'Admin, préremplissage de l'éditeur).
+- Tests : +24 backend (rattachement dual_option/fail-closed/cohérence,
+  vision payload + fallbacks, job meta et ses gardes, meta_schema,
+  flag IA meta) ; pins shapes étendus proprement.
+
 ## [0.13.1] - 29 novembre 2026
 
 ### 🩹 Retrait du titre et de l'identité user du header de page
