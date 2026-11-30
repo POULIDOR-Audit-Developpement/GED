@@ -153,6 +153,113 @@
   color: var(--hub-color-primary);
 }
 
+/* IA en direct (design 2026-11-30-ia-en-direct) : badge d'étape du worker
+   (extraction → métadonnées) dans la colonne Type + étiquettes de
+   métadonnées sous le type (nom du champ visible, valeur en infobulle
+   portée au body — MetaChips). Animations limitées à opacity/transform
+   (charte perf parc) ; tokens uniquement, dark auto. */
+.ged-ai-work {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border-radius: var(--radius-hub-full);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+}
+
+.ged-ai-work i {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-hub-full);
+  background: currentColor;
+  animation: ged-blink 1.1s infinite;
+}
+
+.ged-ai-work i:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.ged-ai-work i:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes ged-blink {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+  40% {
+    opacity: 1;
+  }
+}
+
+.ged-type-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.ged-meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ged-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--radius-hub-full);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  cursor: default;
+}
+
+.ged-meta-chip-label {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ged-meta-chip--more {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.ged-chip-in {
+  animation: ged-chip-in 0.25s ease-out;
+}
+
+@keyframes ged-chip-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.ged-meta-chip-tip {
+  position: fixed;
+  background: var(--hub-color-text);
+  color: var(--hub-color-surface);
+  padding: 4px 9px;
+  border-radius: var(--radius-hub);
+  font-size: var(--hub-font-size-xs);
+  max-width: 260px;
+  overflow-wrap: anywhere;
+  box-shadow: var(--shadow-hub-raised);
+  z-index: var(--hub-z-sticky);
+  pointer-events: none;
+}
+
 .ged-meta-row {
   display: flex;
   align-items: baseline;
