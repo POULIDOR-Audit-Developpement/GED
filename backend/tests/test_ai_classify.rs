@@ -828,5 +828,83 @@ async fn meta_vision_only_applies_without_text() {
     assert_eq!(titre, "Scan facture EDF", "titre suggéré sans texte");
     assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap()));
     assert!(ai_meta);
+    // Task 2 (design 2026-11-30) : les clés ÉCRITES sont marquées dans
+    // ai_meta_keys — titre + date_fin ici, metadata null (aucune clé).
+    let (keys,): (Value,) = sqlx::query_as("SELECT ai_meta_keys FROM documents WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("ai_meta_keys");
+    let keys: std::collections::BTreeSet<String> = keys
+        .as_array()
+        .expect("tableau ai_meta_keys")
+        .iter()
+        .map(|k| k.as_str().expect("clé string").to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        ["titre", "date_fin"].into_iter().map(String::from).collect(),
+        "clés écrites par l'IA marquées (meta null : aucune clé metadata)"
+    );
+    ctx.teardown().await;
+}
+
+/// Task 2 (design 2026-11-30) : seules les clés metadata ÉCRITES (dans le
+/// schéma du type, non nulles/non vides) sont marquées — une clé mockée
+/// hors schéma est ignorée (le modèle ne fait jamais autorité) et ne
+/// laisse AUCUNE trace dans ai_meta_keys.
+#[tokio::test]
+async fn meta_marks_only_written_metadata_keys() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(
+        &ctx.state.pool,
+        Some(SEED_FACTURE),
+        None,
+        Some("Facture ACME — montant 1250 EUR"),
+    )
+    .await;
+    // Schéma du type : UNE seule clé autorisée (« fournisseur »).
+    sqlx::query("UPDATE document_types SET meta_schema = $1::jsonb WHERE id = $2")
+        .bind(r#"[{"key": "fournisseur", "label": "Fournisseur"}]"#)
+        .bind(SEED_FACTURE)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("meta_schema fixture");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": null, "date_debut": null, "date_fin": null, "meta": {"fournisseur": "ACME", "hors_schema": "x"}}"#}}]
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    // stored_path pointe vers un fichier absent (insert_doc) :
+    // first_page_image → None, l'appel part en TEXTE SEUL (fallback Task 4)
+    // — le comportement marquage reste identique.
+    let applied =
+        ged_am::ai::extract_meta(&ctx.state.pool, &ctx.ged, "/nonexistent", &id).await;
+    assert!(applied, "meta texte seul appliquée");
+
+    let (meta, keys): (Option<Value>, Value) = sqlx::query_as(
+        "SELECT metadata, ai_meta_keys FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
+    let meta = meta.expect("metadata écrite");
+    assert_eq!(meta.get("fournisseur").and_then(Value::as_str), Some("ACME"));
+    assert!(meta.get("hors_schema").is_none(), "clé hors schéma ignorée");
+    let keys: std::collections::BTreeSet<String> = keys
+        .as_array()
+        .expect("tableau ai_meta_keys")
+        .iter()
+        .map(|k| k.as_str().expect("clé string").to_string())
+        .collect();
+    assert_eq!(
+        keys,
+        ["fournisseur"].into_iter().map(String::from).collect(),
+        "seule la clé écrite (dans le schéma) est marquée"
+    );
     ctx.teardown().await;
 }

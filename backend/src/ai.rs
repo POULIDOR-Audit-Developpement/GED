@@ -532,7 +532,8 @@ pub async fn extract_meta(
     if let Some(suggested) = suggested_titre {
         if suggested != filename {
             match sqlx::query(
-                "UPDATE documents SET titre = $2, ai_meta_suggested = TRUE, updated_at = NOW() \
+                "UPDATE documents SET titre = $2, ai_meta_suggested = TRUE, \
+                 ai_meta_keys = ai_meta_keys || '[\"titre\"]'::jsonb, updated_at = NOW() \
                  WHERE id = $1 AND titre = filename",
             )
             .bind(document_id)
@@ -565,7 +566,9 @@ pub async fn extract_meta(
     ] {
         let Some(date) = suggested else { continue };
         let sql = format!(
-            "UPDATE documents SET {column} = $2, ai_meta_suggested = TRUE, updated_at = NOW() \
+            "UPDATE documents SET {column} = $2, ai_meta_suggested = TRUE, \
+             ai_meta_keys = ai_meta_keys || to_jsonb(ARRAY['{column}']::text[]), \
+             updated_at = NOW() \
              WHERE id = $1 AND {column} IS NULL"
         );
         match sqlx::query(&sql).bind(document_id).bind(date).execute(pool).await {
@@ -579,13 +582,17 @@ pub async fn extract_meta(
     }
 
     // Métadonnées : clés du schéma ABSENTES uniquement (jamais une valeur
-    // humaine), revalidées (profondeur/taille — miroir PUT/upload).
+    // humaine), revalidées (profondeur/taille — miroir PUT/upload). Les
+    // clés RÉELLEMENT insérées sont collectées pour le marquage
+    // `ai_meta_keys` (design 2026-11-30) : concaténation dans le MÊME
+    // UPDATE gardé (atomicité gratuite — une garde qui rate ne marque pas).
     if let Some(values) = suggestion.meta.as_ref().and_then(|v| v.as_object()) {
         let mut merged = match &metadata {
             Some(Value::Object(map)) => map.clone(),
             _ => serde_json::Map::new(),
         };
         let mut changed = false;
+        let mut written_keys: Vec<String> = Vec::new();
         for (key, value) in values {
             if !schema_keys.iter().any(|(k, _)| k == key) {
                 continue; // hors schéma : le modèle ne fait jamais autorité
@@ -600,11 +607,16 @@ pub async fn extract_meta(
                 continue; // clé déjà posée (humaine ou IA antérieure)
             }
             merged.insert(key.clone(), value.clone());
+            written_keys.push(key.clone());
             changed = true;
         }
         if changed {
             let serialized = serde_json::to_string(&Value::Object(merged))
                 .unwrap_or_default();
+            let marked = serde_json::to_string(&Value::Array(
+                written_keys.iter().map(|k| Value::String(k.clone())).collect(),
+            ))
+            .unwrap_or_default();
             match crate::routes::documents::validate_metadata(
                 &serialized,
                 ged.ged_metadata_max_bytes,
@@ -612,11 +624,13 @@ pub async fn extract_meta(
                 Ok(valid) => {
                     match sqlx::query(
                         "UPDATE documents SET metadata = $2, ai_meta_suggested = TRUE, \
-                         updated_at = NOW() WHERE id = $1 AND metadata IS NOT DISTINCT FROM $3",
+                         ai_meta_keys = ai_meta_keys || $4::jsonb, updated_at = NOW() \
+                         WHERE id = $1 AND metadata IS NOT DISTINCT FROM $3",
                     )
                     .bind(document_id)
                     .bind(&valid)
                     .bind(&metadata)
+                    .bind(&marked)
                     .execute(pool)
                     .await
                     {
