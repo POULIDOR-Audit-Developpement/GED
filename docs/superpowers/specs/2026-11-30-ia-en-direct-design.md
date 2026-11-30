@@ -77,10 +77,15 @@ Meili si active) ; dès que le set actif est vide → polling coupé.
 
 ## Goals / Non-goals / Anti-goals
 
-- **Goals** : live visible sur la liste (et résultats de recherche), compact, split
-  view propre, dark mode automatique (tokens), zéro backend.
+- **Goals** : live visible sur la vue **liste** après dépôt, compact, split view
+  propre, dark mode automatique (tokens), zéro backend.
 - **Non-goals** : SSE, étapes fines du worker, changement du pipeline Rust, timeline
-  historique (les `ai_events` restent pour l'admin).
+  historique (les `ai_events` restent pour l'admin), **live IA en mode recherche
+  Meili** (limitation v1 actée en revue finale #2 : les hits n'embarquent ni
+  `metadata` ni `aiMetaSuggested`/`aiMetaKeys` — garde G2 du backend — donc ni
+  étiquettes ni badge ni polling en recherche ; la ligne n'y peut jamais
+  finaliser. V1.1 backend : assouplir G2 sélectivement pour servir ces champs
+  dans `SEARCH_ATTRIBUTES_TO_RETRIEVE`).
 - **Anti-goals** : ligne multiligne illimitée, shimmer plein-ligne, spinner lourd,
   hex en dur, animations non opacity/transform.
 

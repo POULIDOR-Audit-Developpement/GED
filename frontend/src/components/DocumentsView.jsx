@@ -37,6 +37,8 @@ import PdfViewer from './PdfViewer.jsx'
 // en title de la chip).
 // Actions par ligne : télécharger, modifier, archiver/désarchiver,
 // supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
+const NO_PROCESSING = new Map()
+
 export default function DocumentsView({ canWrite, searchSeed }) {
   const [filters, setFilters] = useState({}) // { q, type_id, sans_type, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
@@ -175,8 +177,13 @@ export default function DocumentsView({ canWrite, searchSeed }) {
     // 2026-11-30-ia-en-direct). Forme fonction : évaluée par TanStack avec
     // query.state.data à jour ; closure `watched` fraîche à chaque rendu
     // (l'objet d'options est recréé à chaque rendu du composant).
+    // LIMITATION v1 (revue #2) : mode recherche → JAMAIS de polling — les
+    // hits Meili n'embarquent pas metadata/aiMetaSuggested (garde G2 du
+    // backend), donc une ligne n'y peut jamais finaliser : sans ce court-
+    // circuit, badge mensonger + ~5 min de polling par document. Le live IA
+    // n'existe qu'en vue liste ; v1.1 backend : assouplir G2 sélectivement.
     refetchInterval: (query) => {
-      if (watched.size === 0) return false
+      if (searchMode || watched.size === 0) return false
       const items = Array.isArray(query.state.data?.items)
         ? query.state.data.items.map(withResolvedType)
         : []
@@ -233,7 +240,12 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // IA en direct : phase par ligne ('extract' | 'meta', badge d'étape de
   // DocumentsTable), calculée au rendu — ≤ 20 items, pas de memo. Le
   // refetchInterval (plus haut) recalcule lui-même depuis query.state.data.
-  const processingMap = computeProcessing(visibleDocuments, watched, Date.now())
+  // LIMITATION v1 (revue #2) : en mode recherche, AUCUN état AI-live (ni
+  // badge ni étiquettes — les hits n'embarquent pas metadata/aiMetaSuggested,
+  // le badge y mentirait jusqu'au deadline) → Map stable partagée.
+  const processingMap = searchMode
+    ? NO_PROCESSING
+    : computeProcessing(visibleDocuments, watched, Date.now())
 
   // Prune des ids finalisés / expirés / hors page affichée : l'effet tourne
   // à chaque rendu mais setWatched ne change l'état QUE si pruneWatched

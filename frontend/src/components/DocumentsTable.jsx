@@ -422,12 +422,20 @@ export default function DocumentsTable({
                       tout le travail IA regroupé dans la colonne Type. */}
                   <div className="ged-type-cell">
                     {phase && doc.type_libelle ? (
+                      /* Vérité d'attribution : Bot + title IA SEULEMENT si le
+                         type vient réellement de l'IA (doc.aiSuggested) — un
+                         dépôt typé manuellement ne doit pas prétendre à une
+                         provenance IA pendant la phase meta (revue #4). */
                       <span
                         className="hub-badge hub-badge--pill"
-                        title="Type proposé par l'IA — modifiez le type pour valider"
+                        title={doc.aiSuggested
+                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                          : undefined}
                       >
                         {doc.type_libelle}
-                        <Bot size={14} className="hub-icon" aria-hidden="true" />
+                        {doc.aiSuggested && (
+                          <Bot size={14} className="hub-icon" aria-hidden="true" />
+                        )}
                       </span>
                     ) : phase ? (
                       <span className="hub-badge hub-badge--pill">Sans type</span>

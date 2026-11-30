@@ -71,7 +71,7 @@ function Chip({ label, value, isAi }) {
     <>
       <span
         ref={anchorRef}
-        className="ged-meta-chip"
+        className="ged-meta-chip ged-chip-in"
         tabIndex={0}
         aria-label={`${label} : ${value}`}
         onMouseEnter={() => setOpen(true)}
