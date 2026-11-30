@@ -908,3 +908,71 @@ async fn meta_marks_only_written_metadata_keys() {
     );
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// ai_suggestions (v0.4 bascule doc-ia, design 2026-11-30 — migration 012)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ai_suggestions_stored_and_overwritten() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+
+    // Première analyse classify + écrasement (une ré-analyse écrase, spec
+    // doc-ia §10 idempotence) : une SEULE ligne par (document, kind).
+    ged_am::ai::store_suggestion(
+        &ctx.state.pool,
+        &id,
+        "classify",
+        &json!({"classification": [{"code": "facture"}], "confidence": 0.9}),
+    )
+    .await
+    .expect("premier store");
+    ged_am::ai::store_suggestion(
+        &ctx.state.pool,
+        &id,
+        "classify",
+        &json!({"classification": [{"code": "facture"}], "confidence": 0.95}),
+    )
+    .await
+    .expect("écrasement");
+    // kind distinct = ligne séparée (classify et meta coexistent).
+    ged_am::ai::store_suggestion(&ctx.state.pool, &id, "meta", &json!({"fields": {}}))
+        .await
+        .expect("store meta");
+
+    let (classifie_rows, meta_rows): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE kind='classify'), COUNT(*) FILTER (WHERE kind='meta') \
+         FROM ai_suggestions WHERE document_id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("comptage");
+    assert_eq!(classifie_rows, 1, "ré-analyse classify : écrasée, pas dupliquée");
+    assert_eq!(meta_rows, 1, "meta : ligne séparée");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn ai_suggestions_cascade_on_document_delete() {
+    // RGPD (design §5.2.4) : la table suit la durée de vie du document —
+    // le hard-delete du sweep RGPD emporte les suggestions (CASCADE).
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    ged_am::ai::store_suggestion(&ctx.state.pool, &id, "classify", &json!({"ok": true}))
+        .await
+        .expect("store");
+    sqlx::query("DELETE FROM documents WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("hard-delete document");
+    let lignes: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE document_id = $1")
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("comptage après purge");
+    assert_eq!(lignes.0, 0, "CASCADE : suggestions emportées avec le document");
+    ctx.teardown().await;
+}

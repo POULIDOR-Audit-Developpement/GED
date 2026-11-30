@@ -688,3 +688,36 @@ pub async fn record_event(pool: &sqlx::PgPool, document_id: &str, event: &str, t
         warn!("🤖 event {event} {document_id} : {err}");
     }
 }
+
+/// Stocke la réponse doc-ia d'une analyse (design 2026-11-30 — migration
+/// 012 `ai_suggestions`) : une ligne par (document, kind), une ré-analyse
+/// ÉCRASE la précédente (idempotence spec doc-ia §10). `result` est la
+/// réponse SANS le champ `text` (arbitrage du 30/11 : jamais de contenu
+/// dérivé du document hors durée de vie RGPD — la table est en CASCADE
+/// sur `documents`). Contrairement à `record_event`, l'échec remonte en
+/// `Err` : l'appelant (jobs IA) journalise en best-effort sans bloquer.
+pub async fn store_suggestion(
+    pool: &sqlx::PgPool,
+    document_id: &str,
+    kind: &str,
+    result: &serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
+        .bind(document_id)
+        .bind(kind)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO ai_suggestions (id, document_id, kind, result) \
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&id)
+    .bind(document_id)
+    .bind(kind)
+    .bind(result)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
+}
