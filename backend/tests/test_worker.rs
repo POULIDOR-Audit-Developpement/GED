@@ -1334,6 +1334,22 @@ async fn meta_job_first_extraction_applies_suggestions() {
 
     // Rétention recalculée AVANT sync (miroir v1 : le doc IA-daté doit être
     // purgé comme un doc humain-daté).
+    // Review (fix critique, passe finale) : le job meta exige un budget de
+    // tokens SUPÉRIEUR à la classification (réponse complète titre/dates/
+    // meta — `max_tokens: 50` partagé tronquait les réponses réelles en
+    // plein JSON → parse impossible → zéro écriture, feature muette).
+    // Épinglé : classification 50, meta 300.
+    let bodies: Vec<Value> = ai
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/v1/chat/completions")
+        .map(|req| serde_json::from_slice(&req.body).expect("corps chat JSON"))
+        .collect();
+    assert_eq!(bodies[0]["max_tokens"], 50, "classification : budget serré");
+    assert_eq!(bodies[1]["max_tokens"], 300, "meta : budget complet");
+
     let (retention, syncs, metas): (Option<chrono::NaiveDate>, i64, i64) = sqlx::query_as(
         "SELECT retention_until, \
          (SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'), \

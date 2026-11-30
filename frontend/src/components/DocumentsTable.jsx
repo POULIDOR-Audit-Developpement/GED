@@ -187,9 +187,12 @@ function ContextMenu({ x, y, doc, types, entries, onEditMetadata, onClose }) {
   const left = Math.min(x, Math.max(8, window.innerWidth - 280))
 
   const retypeTo = (typeId) => {
+    // Fermeture au SUCCÈS seulement (review finale, fix Important) : une
+    // 422/403 (ex. type hors domaine habilité) doit rester AFFICHÉE dans
+    // le sous-menu — `onSettled` fermait le menu avant tout rendu d'erreur.
     retype.mutate(
       { id: doc.id, body: { type_id: typeId } },
-      { onSettled: () => onClose() },
+      { onSuccess: () => onClose() },
     )
   }
 

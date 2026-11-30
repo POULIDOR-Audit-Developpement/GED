@@ -198,12 +198,24 @@ pub async fn first_page_image(storage_path: &str, mime_type: &str) -> Option<(St
     ));
     tokio::fs::create_dir_all(&dir).await.ok()?;
     let output_prefix = dir.join("page");
-    let ran = tokio::process::Command::new("pdftoppm")
+    // Borne 30 s miroir de [`run_capture`] (review finale, fix Important) :
+    // un PDF pathologique (bombe à la décompression) ne doit JAMAIS bloquer
+    // le worker — `kill_on_drop` tue le fils au timeout, pas d'orphelin.
+    let mut command = tokio::process::Command::new("pdftoppm");
+    command
         .args(["-png", "-f", "1", "-l", "1", "-r", "100"])
         .arg(storage_path)
         .arg(&output_prefix)
-        .output()
-        .await;
+        .kill_on_drop(true);
+    let ran = match tokio::time::timeout(PROCESS_TIMEOUT, command.output()).await {
+        // Timeout : cleanup du tmpdir + `None` (fallback texte seul côté
+        // appelant — le worker n'attend jamais plus de 30 s le raster).
+        Err(_elapsed) => {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return None;
+        }
+        Ok(inner) => inner,
+    };
     let png = match ran {
         Ok(out) if out.status.success() => {
             // pdftoppm nomme la sortie `page-1.png` (suffixe selon version :

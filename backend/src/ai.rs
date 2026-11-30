@@ -87,6 +87,14 @@ async fn send_chat(client: &AiClient, payload: &serde_json::Value) -> ChatReply 
     }
 }
 
+/// Budgets de tokens de réponse (review finale, fix critique) : la
+/// classification répond court (`{"type_code": …}` ≈ 10 tokens) mais le
+/// job `meta` renvoie titre/dates + clés du schéma — un budget partagé de
+/// 50 tronquait les réponses réelles en plein JSON (parse impossible,
+/// feature silencieusement morte). Distincts et épinglés par test.
+const CLASSIFY_MAX_TOKENS: u32 = 50;
+const META_MAX_TOKENS: u32 = 300;
+
 /// Payload chat — contenu utilisateur TEXTE SEUL, ou TABLEAU vision
 /// `[texte, image_url data:base64]` quand une image 1ʳᵉ page est fournie
 /// (Task 4, design 2026-11-29-ged-corrections-ia-liste).
@@ -95,6 +103,7 @@ fn chat_payload(
     system_prompt: &str,
     user_prompt: &str,
     image: Option<&(String, Vec<u8>)>,
+    max_tokens: u32,
 ) -> serde_json::Value {
     let user_content = match image {
         Some((mime, bytes)) => {
@@ -113,7 +122,7 @@ fn chat_payload(
     json!({
         "model": model,
         "temperature": 0,
-        "max_tokens": 50,
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
@@ -131,14 +140,22 @@ async fn vision_chat(
     user_prompt: &str,
     image: Option<&(String, Vec<u8>)>,
     document_id: &str,
+    max_tokens: u32,
 ) -> Option<serde_json::Value> {
-    match send_chat(client, &chat_payload(&client.model, system_prompt, user_prompt, image)).await
+    match send_chat(
+        client,
+        &chat_payload(&client.model, system_prompt, user_prompt, image, max_tokens),
+    )
+    .await
     {
         ChatReply::Ok(body) => Some(body),
         ChatReply::Rejected(status) if image.is_some() && status.is_client_error() => {
             warn!("🤖 IA {document_id} : image refusée ({status}) — retry texte seul");
-            match send_chat(client, &chat_payload(&client.model, system_prompt, user_prompt, None))
-                .await
+            match send_chat(
+                client,
+                &chat_payload(&client.model, system_prompt, user_prompt, None, max_tokens),
+            )
+            .await
             {
                 ChatReply::Ok(body) => Some(body),
                 ChatReply::Rejected(status) => {
@@ -284,7 +301,9 @@ pub async fn classify_document(
     //    sur rejet d'image 4xx ; timeout/5xx = arrêt sans retry (Review
     //    Focus 4). Logique partagée avec le job `meta` (Task 5).
     let client = AiClient::from_settings(ged);
-    let Some(body) = vision_chat(&client, SYSTEM_PROMPT, &user_prompt, image, document_id).await
+    let Some(body) =
+        vision_chat(&client, SYSTEM_PROMPT, &user_prompt, image, document_id, CLASSIFY_MAX_TOKENS)
+            .await
     else {
         return false;
     };
@@ -451,8 +470,15 @@ pub async fn extract_meta(
         }
         None => None,
     };
-    let Some(body) =
-        vision_chat(&client, META_SYSTEM_PROMPT, &prompt, image.as_ref(), document_id).await
+    let Some(body) = vision_chat(
+        &client,
+        META_SYSTEM_PROMPT,
+        &prompt,
+        image.as_ref(),
+        document_id,
+        META_MAX_TOKENS,
+    )
+    .await
     else {
         return false;
     };

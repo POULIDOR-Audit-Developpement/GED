@@ -209,7 +209,7 @@ services:
       - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
       - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5vl:7b}
       - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
-      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
+      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-8000}
     volumes:
       # Stockage externe — bind mount hôte (spec GED §3) : uid/gid 999 requis
       # (appuser image Rust)
@@ -329,7 +329,7 @@ services:
       - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
       - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5vl:7b}
       - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
-      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
+      - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-8000}
     volumes:
       # Même bind mount que l'api — sain en multi-réplicas : seul le worker
       # qui a CLAIMÉ un job (lease) lit/traite le fichier, et les chemins
