@@ -771,3 +771,90 @@ async fn put_notes_only_touches_nothing() {
 
     ctx.teardown().await;
 }
+
+/// Revue finale Important 2 : VIDER les métadonnées (dialogue →
+/// `metadata: null`) est l'édition humaine la plus radicale — elle évique
+/// TOUTES les anciennes clés. Sinon, la réaddition ultérieure d'une clé
+/// ressort avec un badge « ✦ IA » mensonger et PERSISTANT (la garde
+/// d'éviction saute quand `metadata` est NULL).
+#[tokio::test]
+async fn put_metadata_cleared_then_readded_evicts_everything() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let id = seed_ai_doc(&ctx).await;
+
+    // 1. Vidage total (le front envoie metadata: null).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let keys = ai_keys_of(&ctx, &id).await;
+    assert!(
+        !keys.contains("fournisseur") && !keys.contains("montant"),
+        "vidage : toutes les clés metadata éviquées (reste : {keys:?})"
+    );
+    assert!(
+        keys.contains("titre") && keys.contains("date_debut"),
+        "les clés non-metadata restent intactes : {keys:?}"
+    );
+
+    // 2. Réaddition HUMAINE de « fournisseur » : JAMAIS re-marquée IA.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": {"fournisseur": "X"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !ai_keys_of(&ctx, &id).await.contains("fournisseur"),
+        "fournisseur réajouté par un humain : JAMAIS de badge IA"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Revue finale Minor 4 (trou du Review Focus 3) : le dialogue réel envoie
+/// TOUJOURS metadata (DocumentEditDialog) — un PUT metadata IDENTIQUE à la
+/// stockée ne doit rien éviquer ni enfiler de sync (comparaison JSONB).
+#[tokio::test]
+async fn put_metadata_identical_touches_nothing() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let id = seed_ai_doc(&ctx).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            // Identique au seed : {"fournisseur":"ACME","montant":"100"}.
+            Some(json!({"metadata": {"fournisseur": "ACME", "montant": "100"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let keys = ai_keys_of(&ctx, &id).await;
+    assert_eq!(
+        keys,
+        ["titre", "date_debut", "fournisseur", "montant"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        "metadata identique : ai_meta_keys INTACT"
+    );
+    assert_eq!(sync_jobs_of(&ctx, &id).await, 0, "metadata identique : aucun job sync");
+
+    ctx.teardown().await;
+}

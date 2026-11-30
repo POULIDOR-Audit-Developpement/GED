@@ -1,0 +1,11 @@
+-- 011_ai_meta_keys_reset — revue finale, Important 1 (design 2026-11-30)
+-- : ANNULE le backfill de 010. Motif : sous ai_meta_suggested=true,
+-- l'UPLOAD est un troisième écrivain (titre custom, dates, metadata au
+-- dépôt — documents.rs upload, écrits AVANT que le flag existe donc
+-- jamais « tombés ») : aucune valeur du corpus pré-010 n'est PROUVÉE IA
+-- rétroactivement. Anti-goal design : ne JAMAIS marquer IA une valeur
+-- humaine — un faux positif est un mensonge, un faux négatif est
+-- invisible (l'absence de chip EST le code couleur). Les documents
+-- repartent à '[]' ; seules les écritures IA post-010 marquent
+-- (extract_meta, gardes inchangées).
+UPDATE documents SET ai_meta_keys = '[]'::jsonb WHERE ai_meta_suggested = TRUE;

@@ -2304,16 +2304,23 @@ async fn update_document(
             arr.retain(|k| k.as_str() != Some("date_fin"));
         }
         if metadata_changed {
-            if let (Some(old), Some(new)) = (
-                row.metadata.as_ref().and_then(Value::as_object),
-                metadata.as_ref().and_then(Value::as_object),
-            ) {
-                let diff: Vec<String> = old
+            // Vidage (metadata → NULL, le dialogue envoie null quand toutes
+            // les paires sont supprimées) : TOUTES les anciennes clés sont
+            // éviquées — sinon la réaddition humaine d'une clé ressortait
+            // avec un badge IA faux persistant (revue finale Important 2).
+            let old = row.metadata.as_ref().and_then(Value::as_object);
+            let new = metadata.as_ref().and_then(Value::as_object);
+            let diff: Vec<String> = match (old, new) {
+                (Some(old), Some(new)) => old
                     .keys()
                     .chain(new.keys())
                     .filter(|k| old.get(*k) != new.get(*k))
                     .cloned()
-                    .collect();
+                    .collect(),
+                (Some(old), None) => old.keys().cloned().collect(),
+                _ => Vec::new(),
+            };
+            if !diff.is_empty() {
                 arr.retain(|k| {
                     k.as_str()
                         .map(|s| !diff.contains(&s.to_string()))

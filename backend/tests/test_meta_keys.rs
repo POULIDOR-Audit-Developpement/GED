@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Tests migration `010_ai_meta_keys` (design 2026-11-30-ged-meta-panel-
-//! indexation, Task 1) — backfill du suivi d'origine IA par champ :
-//! - documents `ai_meta_suggested = true` : `"titre"` UNIQUEMENT si
-//!   `titre <> filename` (la garde IA `AND titre = filename` prouve qu'elle
-//!   n'a jamais écrit un titre égal au filename — revue builder Q3),
-//!   `"date_debut"`/`"date_fin"` si non NULL, toutes les clés de
-//!   `metadata` (sous le flag, le JSON n'a pu être écrit que par l'IA) ;
-//! - documents sans flag → `'[]'`.
+//! Tests migrations 010/011 `ai_meta_keys` (design 2026-11-30-ged-meta-
+//! panel-indexation, Task 1 + revue finale Important 1) — PAS de backfill
+//! de marquage : sous `ai_meta_suggested=true`, l'UPLOAD est un troisième
+//! écrivain (titre custom, dates, metadata au dépôt — écrits AVANT que le
+//! flag existe), donc aucune valeur n'est PROUVÉE IA rétroactivement.
+//! Anti-goal design : ne JAMAIS marquer IA une valeur humaine — un faux
+//! positif est un mensonge, un faux négatif est invisible. Les documents
+//! restent à `'[]'` (défaut) ; seules les écritures IA POST-010 marquent.
 //!
 //! Miroir `test_migration_identities.rs` (migration 004) : base au niveau
-//! 001-009 dans un tempdir, fixtures ANTÉRIEURES à la migration, puis
-//! application de 010 seule depuis le dossier réel. Skip gracieux sans
+//! 001-009 dans un tempdir, fixtures ANTÉRIEURES aux migrations, puis
+//! application de 010+011 depuis le dossier réel. Skip gracieux sans
 //! `DATABASE_URL` (parité harness common).
 
 mod common;
@@ -88,10 +88,13 @@ async fn ai_keys(pool: &PgPool, id: &str) -> std::collections::BTreeSet<String> 
 }
 
 #[tokio::test]
-async fn backfill_marks_ai_fields_with_renamed_titre() {
+async fn backfill_leaves_no_unproven_ai_marks() {
     let Some(db) = setup_test_db().await else { return };
     let pool = pool_at_009(&db).await;
-    let id = insert_doc(
+    // Cas PIÈGE (revue finale Important 1) : titre humanisé À L'UPLOAD
+    // (troisième écrivain) + flag IA posé ensuite par UNE seule clé
+    // metadata — aucun champ n'est PROUVÉ IA rétroactivement.
+    let human_upload = insert_doc(
         &pool,
         "Facture EDF juin",
         "scan-001.pdf",
@@ -100,32 +103,9 @@ async fn backfill_marks_ai_fields_with_renamed_titre() {
         Some(r#"{"fournisseur": "ACME"}"#),
     )
     .await;
-
-    // Migration 010 seule (001-009 déjà appliquées → sqlx ne pose que 010).
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
-    apply_migrations(&pool, vec![src])
-        .await
-        .expect("migration 010");
-
-    let keys = ai_keys(&pool, &id).await;
-    let expected: std::collections::BTreeSet<String> = ["titre", "date_fin", "fournisseur"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    assert_eq!(keys, expected, "backfill : titre renommé + date_fin + clés metadata");
-
-    teardown_db(&db.name).await;
-}
-
-#[tokio::test]
-async fn backfill_skips_default_titre_and_flagged_off() {
-    let Some(db) = setup_test_db().await else { return };
-    let pool = pool_at_009(&db).await;
-    // Flag IA + titre encore au DÉFAUT filename : l'IA n'a PAS écrit le
-    // titre (garde `AND titre = filename`) → pas de marque.
+    // Flag IA + titre au défaut : rien à marquer de toute façon.
     let default_titre = insert_doc(&pool, "rapport.pdf", "rapport.pdf", true, None, None).await;
-    // Flag tombé (modif humaine) : aucune clé marquée, valeurs présentes
-    // comprises.
+    // Flag tombé (modif humaine) : jamais marqué.
     let flagged_off = insert_doc(
         &pool,
         "Libellé humain",
@@ -136,19 +116,22 @@ async fn backfill_skips_default_titre_and_flagged_off() {
     )
     .await;
 
+    // Migrations 010+011 depuis le dossier réel.
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
     apply_migrations(&pool, vec![src])
         .await
-        .expect("migration 010");
+        .expect("migrations 010+011");
 
-    assert!(
-        ai_keys(&pool, &default_titre).await.is_empty(),
-        "titre = filename : jamais marqué IA"
-    );
-    assert!(
-        ai_keys(&pool, &flagged_off).await.is_empty(),
-        "flag IA tombé : backfill vide"
-    );
+    for (id, label) in [
+        (&human_upload, "titre/dates/metadata d'origine upload : non prouvés IA"),
+        (&default_titre, "titre = filename : jamais marqué IA"),
+        (&flagged_off, "flag IA tombé : backfill vide"),
+    ] {
+        assert!(
+            ai_keys(&pool, id).await.is_empty(),
+            "{label} — ai_meta_keys doit rester vide"
+        );
+    }
 
     teardown_db(&db.name).await;
 }

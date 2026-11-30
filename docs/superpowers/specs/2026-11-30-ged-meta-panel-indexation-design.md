@@ -1,6 +1,16 @@
 # Design — GED : panneau métadonnées sous la prévisualisation (badges IA par champ, code couleur) + indexation Meilisearch des métadonnées (recherche globale)
 
-Date : 2026-11-30 · Branche : `feat/meta-panel-indexation` · Statut : **proposé** (approbation utilisateur en cours)
+Date : 2026-11-30 · Branche : `feat/meta-panel-indexation` · Statut : **approuvé** (utilisateur — choix d'approches, revue builder, revue finale)
+
+> **Amendement post-revue finale (Important 1)** : le §1 du design détaillé
+> prévoyait un backfill des clés IA sous `ai_meta_suggested` (avec le
+> raffinement `titre <> filename`). La revue a prouvé la prémisse fausse :
+> l'**upload est un troisième écrivain** (titre custom/dates/metadata au
+> dépôt, écrits avant que le flag existe). Aucune valeur du corpus
+> pré-010 n'étant PROUVÉE IA, le backfill est ANNULÉ par la migration 011
+> (`ai_meta_keys = '[]'`) — l'anti-goal « jamais de badge IA sur une valeur
+> humaine » prime : un faux positif est un mensonge, un faux négatif est
+> invisible. Seules les écritures IA post-010 marquent.
 
 ## Intention et pourquoi
 
