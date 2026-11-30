@@ -10,6 +10,9 @@ description = "GED documents clients et salariés"
 
 [dependencies]
 hub-client = { path = "hub-client" }
+# Encodage data: base64 des images 1ʳᵉ page (IA vision, Task 4 design
+# 2026-11-29-ged-corrections-ia-liste) — même version que hub-client.
+base64 = "0.22"
 # multipart : upload de documents (Task 7) — sortant FT inclus (reqwest
 # multipart, même spec que hub-client : rustls, pas de native-tls).
 axum = { version = "0.8", features = ["multipart"] }

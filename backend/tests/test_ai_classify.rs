@@ -194,7 +194,7 @@ async fn classify_happy_path_applies_type_and_retention() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     ctx.ai_server.reset().await;
     assert!(applied, "classification réussie attendue");
     let (type_id, ai_suggested, retention_until) = doc_state(&ctx.state.pool, &id).await;
@@ -211,7 +211,7 @@ async fn classify_ai_down_leaves_untyped() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     // AUCUN mock sur ai_server → 404 : l'IA ne fait jamais échouer, ni typer.
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     ctx.ai_server.reset().await;
     assert!(!applied);
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
@@ -225,7 +225,7 @@ async fn classify_bad_json_no_write() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     mount_chat(&ctx.ai_server, "voici mon avis: facture").await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     ctx.ai_server.reset().await;
     assert!(!applied);
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
@@ -242,7 +242,7 @@ async fn classify_unknown_code_no_write() {
     // ne fait pas autorité, aucune écriture.
     let id = insert_doc(&ctx.state.pool, None, None, Some("Bulletin de paie janvier")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"bulletin_salaire"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     ctx.ai_server.reset().await;
     assert!(!applied);
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
@@ -256,7 +256,7 @@ async fn classify_catalogue_filtered_by_ext_kind() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     let requests = ctx.ai_server.received_requests().await;
     ctx.ai_server.reset().await;
     assert!(applied);
@@ -282,7 +282,7 @@ async fn classify_catalogue_filtered_by_ext_kind() {
 async fn classify_already_typed_no_call() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
     let requests = ctx.ai_server.received_requests().await;
     ctx.ai_server.reset().await;
     assert!(!applied, "doc déjà typé : aucun travail");
@@ -541,4 +541,195 @@ async fn upload_and_list_expose_ai_suggested_false() {
         "liste : tous aiSuggested:false : {body}"
     );
     ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 4 (design 2026-11-29-ged-corrections-ia-liste) — classification
+// VISION : image 1ʳᵉ page jointe au payload (API OpenAI-compatible) ;
+// fallback TEXTE SEUL UNIQUEMENT sur rejet d'image 4xx (modèle texte seul)
+// ; timeout/5xx = arrêt SANS retry (pas de double attente GPU, Review
+// Focus 4). `first_page_image` : PDF → pdftoppm 100 DPI page 1, image/* →
+// octets bruts, autre/échec → None (best-effort).
+// ---------------------------------------------------------------------------
+
+
+/// Corps JSON du N-ième appel chat (ordre d'arrivée).
+async fn chat_bodies(server: &MockServer) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/v1/chat/completions")
+        .map(|req| serde_json::from_slice(&req.body).expect("corps chat JSON"))
+        .collect()
+}
+
+#[tokio::test]
+async fn classify_payload_carries_image_when_provided() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    let png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &id,
+        Some(&("image/png".to_string(), png)),
+    )
+    .await;
+    assert!(applied, "classification avec image réussie");
+
+    let bodies = chat_bodies(&ctx.ai_server).await;
+    let user = &bodies[0]["messages"][1]["content"];
+    assert!(user.is_array(), "contenu vision = tableau : {user}");
+    assert_eq!(user[0]["type"], "text", "{user}");
+    assert_eq!(user[1]["type"], "image_url", "{user}");
+    let url = user[1]["image_url"]["url"].as_str().expect("url data:");
+    assert!(
+        url.starts_with("data:image/png;base64,"),
+        "url data: attendue : {url}"
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_image_4xx_retries_text_only() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    // wiremock essaie les mocks DANS L'ORDRE DE MONTAGE : le 400 (une seule
+    // fois) attrape la 1ʳᵉ requête (avec image), le 200 la 2ᵉ (texte seul).
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "no vision"})))
+        .up_to_n_times(1)
+        .mount(&ctx.ai_server)
+        .await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &id,
+        Some(&("image/png".to_string(), vec![1, 2, 3])),
+    )
+    .await;
+    assert!(applied, "retry texte seul réussi");
+    assert_eq!(chat_calls(&ctx.ai_server).await, 2, "exactement 2 appels");
+
+    let bodies = chat_bodies(&ctx.ai_server).await;
+    assert!(
+        bodies[0]["messages"][1]["content"].is_array(),
+        "1ᵉʳ appel AVEC image"
+    );
+    assert!(
+        bodies[1]["messages"][1]["content"].is_string(),
+        "2ᵉ appel texte seul : {}",
+        bodies[1]["messages"][1]["content"]
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_5xx_stops_without_retry() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": "boom"})))
+        .mount(&ctx.ai_server)
+        .await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &id,
+        Some(&("image/png".to_string(), vec![1, 2, 3])),
+    )
+    .await;
+    assert!(!applied);
+    assert_eq!(
+        chat_calls(&ctx.ai_server).await,
+        1,
+        "5xx : UN SEUL appel (pas de double attente GPU)"
+    );
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_timeout_stops_without_retry() {
+    // Timeout IA court + mock lent : reqwest timeout → arrêt immédiat,
+    // UN SEUL appel (Review Focus 4). Le timeout est surchargé sur une
+    // copie des settings (le Ctx garde le sien pour l'état).
+    let Some(ctx) = mount(true).await else { return };
+    let mut ged = (*ctx.ged).clone();
+    ged.ged_ai_timeout_ms = 50;
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"choices": [{"message": {"content": "{}"}}]}))
+                .set_delay(std::time::Duration::from_millis(800)),
+        )
+        .mount(&ctx.ai_server)
+        .await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ged,
+        &id,
+        Some(&("image/png".to_string(), vec![1, 2, 3])),
+    )
+    .await;
+    assert!(!applied, "timeout = pas de type");
+    assert_eq!(chat_calls(&ctx.ai_server).await, 1, "timeout : UN SEUL appel");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn first_page_image_reads_image_files_directly() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    let path = dir.path().join("scan.png");
+    let bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    std::fs::write(&path, &bytes).expect("écriture PNG");
+
+    let got = ged_am::extraction::first_page_image(path.to_str().expect("utf8"), "image/png")
+        .await;
+    assert_eq!(
+        got,
+        Some(("image/png".to_string(), bytes)),
+        "image/* : octets bruts"
+    );
+
+    let got = ged_am::extraction::first_page_image(path.to_str().expect("utf8"), "text/plain").await;
+    assert_eq!(got, None, "mime non-image non-PDF : None");
+}
+
+#[tokio::test]
+async fn first_page_image_rasterizes_pdf() {
+    if !has_bin("pdftoppm") {
+        eprintln!("⏭️ SKIP : pdftoppm absent");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tmpdir");
+
+    let pdf_path = dir.path().join("doc.pdf");
+    std::fs::write(&pdf_path, common::minimal_pdf("Page une")).expect("écriture PDF");
+    let got = ged_am::extraction::first_page_image(pdf_path.to_str().expect("utf8"), "application/pdf")
+        .await;
+    let (mime, bytes) = got.expect("PDF rasterisable");
+    assert_eq!(mime, "image/png");
+    assert!(
+        bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+        "sortie PNG réelle ({} octets)",
+        bytes.len()
+    );
+
+    // PDF corrompu → None (best-effort, fallback texte seul côté appelant).
+    let bad_path = dir.path().join("bad.pdf");
+    std::fs::write(&bad_path, b"pas un pdf du tout").expect("écriture bad");
+    let got = ged_am::extraction::first_page_image(bad_path.to_str().expect("utf8"), "application/pdf")
+        .await;
+    assert_eq!(got, None, "PDF corrompu : None");
 }

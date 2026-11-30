@@ -37,6 +37,67 @@ struct TypeSuggestion {
     type_code: String,
 }
 
+/// Réponse d'un appel chat normalisé (Task 4) — `Rejected` porte le statut
+/// HTTP pour distinguer le rejet d'image 4xx (fallback texte seul) du
+/// 5xx/timeout (arrêt sans retry).
+enum ChatReply {
+    Ok(serde_json::Value),
+    Rejected(reqwest::StatusCode),
+    Error(String),
+}
+
+async fn send_chat(client: &AiClient, payload: &serde_json::Value) -> ChatReply {
+    match client
+        .http
+        .post(format!("{}/v1/chat/completions", client.url))
+        .json(payload)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+            Ok(body) => ChatReply::Ok(body),
+            Err(err) => ChatReply::Error(format!("réponse non JSON : {err}")),
+        },
+        Ok(resp) => ChatReply::Rejected(resp.status()),
+        // Timeout/connexion : `Error` — jamais de retry (Review Focus 4 :
+        // pas de double attente quand le GPU est saturé).
+        Err(err) => ChatReply::Error(err.to_string()),
+    }
+}
+
+/// Payload chat — contenu utilisateur TEXTE SEUL, ou TABLEAU vision
+/// `[texte, image_url data:base64]` quand une image 1ʳᵉ page est fournie
+/// (Task 4, design 2026-11-29-ged-corrections-ia-liste).
+fn chat_payload(
+    model: &str,
+    user_prompt: &str,
+    image: Option<&(String, Vec<u8>)>,
+) -> serde_json::Value {
+    let user_content = match image {
+        Some((mime, bytes)) => {
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            json!([
+                {"type": "text", "text": user_prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{encoded}")}
+                },
+            ])
+        }
+        None => json!(user_prompt),
+    };
+    json!({
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 50,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+    })
+}
+
 /// Client IA (url, modèle) — requêtes JSON via reqwest (rustls, même spec
 /// que MeiliClient) ; timeout porté par le client (best-effort).
 pub struct AiClient {
@@ -87,11 +148,14 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 
 /// Classifie UN document (best-effort) : pose `type_id` + `ai_suggested`
 /// si le modèle renvoie un code du catalogue filtré. `true` = type posé.
-/// Ne retourne JAMAIS d'erreur : tout écart est loggé et vaut `false`.
+/// `image` = 1ʳᵉ page rasterisée (Task 4 : `None` = texte seul ; un rejet
+/// 4xx amont retente une fois en texte seul, timeout/5xx = arrêt). Ne
+/// retourne JAMAIS d'erreur : tout écart est loggé et vaut `false`.
 pub async fn classify_document(
     pool: &sqlx::PgPool,
     ged: &GedSettings,
     document_id: &str,
+    image: Option<&(String, Vec<u8>)>,
 ) -> bool {
     // 1. Ligne document : absent / déjà typé / sans texte utile → rien.
     let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
@@ -151,38 +215,38 @@ pub async fn classify_document(
         truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
     );
 
-    // 4. Appel IA (API OpenAI-compatible, déterministe).
+    // 4. Appel IA (API OpenAI-compatible, déterministe) — image 1ʳᵉ page
+    //    jointe quand disponible (Task 4) ; fallback TEXTE SEUL UNIQUEMENT
+    //    sur rejet d'image 4xx (modèle texte seul, déploiement non migré) ;
+    //    timeout/5xx = arrêt sans retry (Review Focus 4 : pas de double
+    //    attente GPU).
     let client = AiClient::from_settings(ged);
-    let payload = json!({
-        "model": client.model,
-        "temperature": 0,
-        "max_tokens": 50,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    });
-    let resp = match client
-        .http
-        .post(format!("{}/v1/chat/completions", client.url))
-        .json(&payload)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            warn!("🤖 IA {document_id} : appel : {err}");
+    let body = match send_chat(&client, &chat_payload(&client.model, &user_prompt, image)).await {
+        ChatReply::Ok(body) => body,
+        // Fallback TEXTE SEUL UNIQUEMENT sur rejet d'IMAGE 4xx (modèle
+        // texte seul) — 5xx/timeout ne retyent JAMAIS (Review Focus 4).
+        ChatReply::Rejected(status) if image.is_some() && status.is_client_error() => {
+            warn!(
+                "🤖 IA {document_id} : image refusée ({status}) — retry texte seul"
+            );
+            match send_chat(&client, &chat_payload(&client.model, &user_prompt, None)).await {
+                ChatReply::Ok(body) => body,
+                ChatReply::Rejected(status) => {
+                    warn!("🤖 IA {document_id} : statut {status} (retry) — sans type");
+                    return false;
+                }
+                ChatReply::Error(err) => {
+                    warn!("🤖 IA {document_id} : appel (retry) : {err}");
+                    return false;
+                }
+            }
+        }
+        ChatReply::Rejected(status) => {
+            warn!("🤖 IA {document_id} : statut {status}");
             return false;
         }
-    };
-    if !resp.status().is_success() {
-        warn!("🤖 IA {document_id} : statut {}", resp.status());
-        return false;
-    }
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(err) => {
-            warn!("🤖 IA {document_id} : réponse non JSON : {err}");
+        ChatReply::Error(err) => {
+            warn!("🤖 IA {document_id} : appel : {err}");
             return false;
         }
     };

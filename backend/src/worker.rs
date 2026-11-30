@@ -608,7 +608,11 @@ async fn process_extract(
             // jamais échouer l'ingestion, et le job `sync` enqueue plus bas
             // indexera le type appliqué (une seule passe Meili).
             if ged.ged_ai_enabled && text_content.is_none() && type_id.is_none() {
-                ai::classify_document(&state.pool, ged, document_id).await;
+                // Vision (Task 4) : image 1ʳᵉ page rasterisée et passée à la
+                // classification — `None` (échec rasterisation) = texte seul.
+                let image =
+                    crate::extraction::first_page_image(&full.to_string_lossy(), mime).await;
+                ai::classify_document(&state.pool, ged, document_id, image.as_ref()).await;
             }
             let _ = complete_job(&state.pool, job_id).await;
             // Enqueue du sync Meilisearch (Task 7, ruling 1 : l'INSERT est
