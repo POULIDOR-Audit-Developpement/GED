@@ -186,15 +186,22 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
     }
 }
 
-/// `GET /api/v1/models` — santé du modèle (sonde `/api/admin/ai/status`,
-/// Task 5). Shape doc-ia : `{active, installed, ollama_ok}`. `None` si
-/// service indisponible.
+/// `GET /api/v1/models` — santé du modèle (Task 5 : sonde
+/// `/api/admin/ai/status`). Shape doc-ia : `{active, installed,
+/// ollama_ok}`. `None` si service indisponible.
 pub async fn get_models(state: &AppState) -> Option<Value> {
+    get_models_with_timeout(state, CALL_TIMEOUT).await
+}
+
+/// Variante à timeout COURT : la santé admin ne doit jamais bloquer plus
+/// que `PROBE_TIMEOUT_MS` (miroir health.rs — une sonde ne patiente pas
+/// le timeout LLM).
+pub async fn get_models_with_timeout(state: &AppState, timeout: Duration) -> Option<Value> {
     let target = resolve_docia(state).await.ok()?;
     let url = format!("{}/api/v1/models", target.base_url.trim_end_matches('/'));
     let reponse = docia_client()
         .get(&url)
-        .timeout(CALL_TIMEOUT)
+        .timeout(timeout)
         .header("Authorization", format!("Bearer {}", target.token))
         .header("X-Slug", DOCIA_SLUG)
         .send()

@@ -232,29 +232,22 @@ async fn classify_traces_suggested_event() {
 // Task 3 — events PUT + endpoints admin (status / stats)
 // ---------------------------------------------------------------------------
 
-/// Montre les endpoints Ollama pour la sonde (ps + tags).
+/// Montre la sonde doc-ia (`GET /api/v1/models` — shape
+/// `{active, installed, ollama_ok}`).
 async fn mount_probe(server: &MockServer) {
     Mock::given(method("GET"))
-        .and(path("/api/ps"))
+        .and(path("/api/v1/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [{"name": "qwen2.5:3b-instruct", "model": "qwen2.5:3b-instruct",
-                        "size": 1929912432i64, "size_vram": 2946822144i64,
-                        "expires_at": "2026-11-29T23:59:59Z"}]
-        })))
-        .mount(server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api/tags"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "models": [{"name": "qwen2.5:3b-instruct", "size": 1929912432i64},
-                       {"name": "qwen2.5vl:7b", "size": 6442450944i64}]
+            "active": "docia-llm",
+            "installed": ["docia-llm:latest"],
+            "ollama_ok": true
         })))
         .mount(server)
         .await;
 }
 
 #[tokio::test]
-async fn status_ollama_up() {
+async fn status_docia_up() {
     let Some(ctx) = mount(true).await else { return };
     mount_probe(&ctx.ai_server).await;
     let (status, body) = serve(
@@ -264,20 +257,22 @@ async fn status_ollama_up() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(true));
-    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["url"], json!(ctx.ai_server.uri()), "url doc-ia découverte");
+    assert_eq!(body["model"], json!("docia-llm"));
     assert_eq!(body["container"]["up"], json!(true));
     assert_eq!(body["loaded"].as_array().map(Vec::len), Some(1));
-    assert_eq!(body["loaded"][0]["name"], json!("qwen2.5:3b-instruct"));
-    assert_eq!(body["loaded"][0]["size_vram_bytes"], json!(2946822144i64));
-    assert_eq!(body["available"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["loaded"][0]["name"], json!("docia-llm"));
+    assert_eq!(body["available"].as_array().map(Vec::len), Some(1));
+    assert_eq!(body["available"][0]["name"], json!("docia-llm:latest"));
     ctx.teardown().await;
 }
 
 #[tokio::test]
-async fn status_ollama_down_still_200() {
+async fn status_docia_down_still_200() {
     let Some(ctx) = mount(true).await else { return };
-    // AUCUN mock → sonde 404 : 200 quand même, up=false, listes vides
-    // (Review Focus 1 — jamais 500).
+    // AUCUN mock models → sonde 404 : 200 quand même, up=false, model null,
+    // listes vides (Review Focus 1 — jamais 500). L'url découverte reste
+    // affichée (le service est connu du Hub, juste son modèle est down).
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
@@ -286,6 +281,7 @@ async fn status_ollama_down_still_200() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["container"]["up"], json!(false));
     assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["model"], json!(null));
     assert_eq!(body["loaded"], json!([]));
     assert_eq!(body["available"], json!([]));
     ctx.teardown().await;
@@ -301,7 +297,7 @@ async fn status_disabled_no_probe() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(false));
-    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
+    assert_eq!(body["url"], json!(null), "disabled : rien à sonder, url null");
     assert_eq!(body["loaded"], json!([]));
     let requests = ctx.ai_server.received_requests().await;
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
