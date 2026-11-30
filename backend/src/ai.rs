@@ -24,6 +24,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{error, info, warn};
 
+use hub_client::state::AppState;
+
+use crate::docia;
 use crate::routes::documents::recompute_for_document;
 use crate::settings::GedSettings;
 
@@ -235,17 +238,31 @@ fn extract_json_object(raw: &str) -> Option<&str> {
 pub async fn classify_document(
     pool: &sqlx::PgPool,
     ged: &GedSettings,
+    state: &AppState,
+    uploads_dir: &str,
     document_id: &str,
-    image: Option<&(String, Vec<u8>)>,
 ) -> bool {
-    // 1. Ligne document : absent / déjà typé / sans texte utile → rien.
-    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
-        "SELECT type_id, ext_kind, text_content FROM documents WHERE id = $1",
+    // 1. Ligne document : absent / déjà typé → rien. stored_path +
+    //    mime_type + filename lus pour l'envoi du FICHIER à doc-ia (le
+    //    service fait SA propre extraction texte/OCR/vision v0.4 — design
+    //    2026-11-30 §5.2 ; plus aucune rasterisation locale ici).
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>, // type_id
+            Option<String>, // ext_kind
+            Option<String>, // stored_path
+            Option<String>, // mime_type
+            Option<String>, // filename
+        ),
+    >(
+        "SELECT type_id, ext_kind, stored_path, mime_type, filename \
+         FROM documents WHERE id = $1",
     )
     .bind(document_id)
     .fetch_optional(pool)
     .await;
-    let (type_id, ext_kind, text) = match row {
+    let (type_id, ext_kind, stored_path, mime_type, filename) = match row {
         Ok(Some(r)) => r,
         Ok(None) => return false,
         Err(err) => {
@@ -256,17 +273,9 @@ pub async fn classify_document(
     if type_id.is_some() {
         return false;
     }
-    // Vision sans OCR (v2.1, demande utilisateur) : texte vide/extrait nul
-    // toléré SI une image 1ʳᵉ page est fournie — le modèle classifie
-    // d'après l'image (scans sans couche texte). Ni texte ni image : rien
-    // à envoyer au modèle.
-    let has_text = !text.as_deref().map(str::trim).unwrap_or("").is_empty();
-    if !has_text && image.is_none() {
-        return false;
-    }
 
     // 2. Catalogue actif, filtré par cohérence ext_kind (miroir
-    //    `check_coherence` : général → seuls `both`).
+    //    `check_coherence` : général → seuls `both`). Inchangé.
     let catalogue: Vec<(String, String, String, String)> = match sqlx::query_as(
         "SELECT id, code, libelle, applies_to FROM document_types WHERE actif = TRUE",
     )
@@ -291,60 +300,84 @@ pub async fn classify_document(
         return false;
     }
 
-    // 3. Prompt : liste `code — libellé` + extrait de texte borné.
-    let mut list = String::new();
-    for (_, code, libelle, _) in &catalogue {
-        if allowed.contains_key(code.as_str()) {
-            list.push_str(&format!("- {code} — {libelle}\n"));
-        }
-    }
-    let mut user_prompt = format!("Types possibles :\n{}\n", list);
-    if has_text {
-        user_prompt.push_str(&format!(
-            "\nTexte du document :\n{}",
-            truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
-        ));
-    } else {
-        user_prompt.push_str(
-            "\nAucun texte extractible (document scanné) — classifie à partir de l'image.",
-        );
-    }
+    // 3. Profil doc-ia : catégories du catalogue filtré (liste FERMÉE —
+    //    doc-ia rejette déjà les codes hors liste ; la revalidation
+    //    ged-am étape 6 reste la défense en profondeur). Champs : aucun
+    //    à ce stade (le job `meta` a les siens, une fois le type posé).
+    let categories: Vec<Value> = catalogue
+        .iter()
+        .filter(|(_, code, _, _)| allowed.contains_key(code.as_str()))
+        .map(|(_, code, libelle, _)| {
+            json!({"code": code, "label": libelle, "description": null})
+        })
+        .collect();
+    let profile = json!({
+        "categories": categories,
+        "fields": [],
+        "locale": "fra"
+    });
 
-    // 4. Appel IA (API OpenAI-compatible, déterministe) — image 1ʳᵉ page
-    //    jointe quand disponible (Task 4) ; fallback TEXTE SEUL UNIQUEMENT
-    //    sur rejet d'image 4xx ; timeout/5xx = arrêt sans retry (Review
-    //    Focus 4). Logique partagée avec le job `meta` (Task 5).
-    let client = AiClient::from_settings(ged);
-    let Some(body) =
-        vision_chat(&client, SYSTEM_PROMPT, &user_prompt, image, document_id, CLASSIFY_MAX_TOKENS)
-            .await
-    else {
+    // 4. Lecture du fichier (miroir worker : UPLOADS_DIR + stored_path) et
+    //    POST analyse multipart (M2M). Best-effort : tout incident → false.
+    let Some(stored_path) = stored_path else {
         return false;
     };
-
-    // 5. Parse strict du message assistant.
-    let content = body["choices"][0]["message"]["content"].as_str().unwrap_or("");
-    let suggestion: TypeSuggestion = match extract_json_object(content)
-        .and_then(|j| serde_json::from_str(j).ok())
-    {
-        Some(s) => s,
-        None => {
-            warn!("🤖 IA {document_id} : réponse inexploitable : {content}");
+    let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+    let chemin = std::path::Path::new(uploads_dir).join(&stored_path);
+    let file_bytes = match tokio::fs::read(&chemin).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!("🤖 IA {document_id} : lecture fichier : {err}");
             return false;
         }
     };
+    let Some(analysis_id) = docia::post_analysis(
+        state,
+        file_bytes,
+        filename.as_deref().unwrap_or("document"),
+        mime,
+        profile,
+    )
+    .await
+    else {
+        warn!("🤖 IA {document_id} : doc-ia indisponible (POST) — aucun enrichissement");
+        return false;
+    };
 
-    // 6. Revalidation : le code doit être une clé du catalogue filtré.
-    let Some(&type_db_id) = allowed.get(suggestion.type_code.as_str()) else {
-        warn!(
-            "🤖 IA {document_id} : code hors catalogue : {}",
-            suggestion.type_code
-        );
+    // 5. Polling jusqu'à un état terminal — patience TOTALE =
+    //    GED_AI_TIMEOUT_MS (défaut 60 s, valeur prod). error/skipped :
+    //    aucun enrichissement (comportement miroir actuel : classification
+    //    non appliquée → pas de job `meta`).
+    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await
+    else {
+        warn!("🤖 IA {document_id} : patience doc-ia épuisée — aucun enrichissement");
+        return false;
+    };
+    let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
+    if status != "done" {
+        warn!("🤖 IA {document_id} : doc-ia status={status} — aucun enrichissement");
+        return false;
+    }
+    let result = corps.get("result").cloned().unwrap_or(Value::Null);
+
+    // 6. Revalidation : le code doit être une clé du catalogue filtré
+    //    (défense en profondeur — doc-ia rejette déjà les codes hors
+    //    liste, mais le modèle ne fait JAMAIS autorité côté ged-am).
+    let code = result
+        .get("classification")
+        .and_then(|c| c.get(0))
+        .and_then(|s| s.get("code"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let Some(&type_db_id) = allowed.get(code) else {
+        warn!("🤖 IA {document_id} : code hors catalogue : {code}");
         return false;
     };
 
     // 7. UPDATE gardé (anti-course) + rétention RGPD (identique au typage
-    //    manuel — le doc IA-typé doit être purgé comme un doc humain-typé).
+    //    manuel) + event dashboard + réponse doc-ia stockée SANS le champ
+    //    `text` (migration 012 — jamais de contenu dérivé hors durée de
+    //    vie RGPD).
     let updated = sqlx::query(
         "UPDATE documents SET type_id = $2, ai_suggested = TRUE, updated_at = NOW() \
          WHERE id = $1 AND type_id IS NULL",
@@ -358,13 +391,16 @@ pub async fn classify_document(
             if let Err(err) = recompute_for_document(pool, document_id).await {
                 error!("🤖 IA {document_id} : recalcul rétention : {err}");
             }
-            // Event `suggested` (dashboard IA) — best-effort (record_event
-            // logge lui-même, ne bloque jamais).
-            record_event(pool, document_id, "suggested", Some(&suggestion.type_code)).await;
-            info!(
-                "🤖 IA : type {} proposé pour {document_id}",
-                suggestion.type_code
-            );
+            record_event(pool, document_id, "suggested", Some(code)).await;
+            let mut sans_texte = result.clone();
+            if let Some(obj) = sans_texte.as_object_mut() {
+                obj.remove("text");
+            }
+            if let Err(err) = store_suggestion(pool, document_id, "classify", &sans_texte).await
+            {
+                warn!("🤖 IA {document_id} : stockage suggestion : {err}");
+            }
+            info!("🤖 IA : type {code} proposé pour {document_id}");
             true
         }
         // Typé entre-temps (garde `AND type_id IS NULL`) : aucun écrasement.

@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use common::{
     app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains,
-    has_bin, minimal_pdf, mount_meili, multipart_request, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config, text_part,
+    has_bin, minimal_pdf, mount_hub_m2m_service, mount_meili, multipart_request, request,
+    serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -80,10 +80,15 @@ async fn mount(enabled: bool) -> Option<Ctx> {
         uploads.path().to_string_lossy().to_string(),
     );
     cfg.insert("MEILI_URL".to_string(), server.uri());
-    cfg.insert("GED_AI_URL".to_string(), ai_server.uri());
+    // v0.4 bascule doc-ia : GED_AI_TIMEOUT_MS = patience TOTALE de polling
+    // (défaut prod 60 s ; 10 s ici pour les tests de timeout).
+    cfg.insert("GED_AI_TIMEOUT_MS".to_string(), "10000".to_string());
     if enabled {
         cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
     }
+    // Discovery : le service doc-ia pointe sur le serveur IA DÉDIÉ du test
+    // (le hub-client M2M y appelle POST/GET /api/v1/analyses).
+    mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
     // Settings AVANT le move de cfg (miroir test_worker).
     let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(&server, pool, &key, cfg).await;
@@ -166,8 +171,63 @@ async fn chat_calls(server: &MockServer) -> usize {
         .unwrap_or(0)
 }
 
+/// POST /api/v1/analyses → 202 {id, pending} — premier pas doc-ia.
+async fn mount_docia_post(server: &MockServer, id: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": id, "status": "pending"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// GET /api/v1/analyses/{id} → état `status` (done → classification `code`
+/// NICHÉE sous `result` — shape doc-ia).
+async fn mount_docia_result(server: &MockServer, id: &str, status: &str, code: Option<&str>) {
+    let mut corps = json!({
+        "id": id, "status": status, "processor": "text-v1",
+        "result": null, "error": null,
+        "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
+    });
+    if status == "done" {
+        corps["result"] = json!({
+            "text": "TEXTE EXTRAIT FICTIF (stocké amputé de ce champ)",
+            "classification": [
+                {"code": code, "confidence": 0.9, "alternates": []}
+            ],
+            "fields": {}, "warnings": []
+        });
+    }
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/analyses/{id}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(corps))
+        .mount(server)
+        .await;
+}
+
+/// Compteur d'appels doc-ia (POST /api/v1/analyses + GET analyses/{id}).
+async fn docia_calls(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .map(|r| {
+            r.iter()
+                .filter(|req| req.url.path().starts_with("/api/v1/analyses"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Écrit le fichier uploadé (insert_doc : stored_path = id.pdf) — le flux
+/// v0.4 l'envoie TEL QUEL à doc-ia (extraction/OCR/vision chez le service).
+fn write_upload(ctx: &Ctx, id: &str) {
+    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), b"%PDF-1.4 factice")
+        .expect("écriture upload");
+}
+
 /// Mock de la réponse OpenAI-compatible du serveur IA (contenu du message
-/// assistant, tel quel).
+/// assistant, tel quel) — job `meta` JUSQU'À la Task 4.
 async fn mount_chat(server: &MockServer, content: &str) {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -193,8 +253,13 @@ async fn doc_state(pool: &PgPool, id: &str) -> (Option<String>, bool, Option<chr
 async fn classify_happy_path_applies_type_and_retention() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "a1").await;
+    mount_docia_result(&ctx.ai_server, "a1", "done", Some("facture")).await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
     ctx.ai_server.reset().await;
     assert!(applied, "classification réussie attendue");
     let (type_id, ai_suggested, retention_until) = doc_state(&ctx.state.pool, &id).await;
@@ -203,16 +268,46 @@ async fn classify_happy_path_applies_type_and_retention() {
     // Review Focus 5 : rétention recalculée (facture = 10 ans depuis
     // date_debut 2026-01-15) — sinon le doc IA-typé échappe à la purge RGPD.
     assert_eq!(retention_until, Some(chrono::NaiveDate::from_ymd_opt(2036, 1, 15).unwrap()));
+    // Migration 012 : réponse doc-ia stockée SANS le champ `text`
+    // (arbitrage du 30/11 — jamais de contenu dérivé hors RGPD).
+    let (result,): (Value,) = sqlx::query_as(
+        "SELECT result FROM ai_suggestions WHERE document_id = $1 AND kind = 'classify'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("suggestion stockée");
+    assert_eq!(
+        result["classification"][0]["code"], "facture",
+        "shape doc-ia conservé (niché sous result)"
+    );
+    assert!(
+        result.get("text").is_none(),
+        "le champ text du service DOIT être amputé avant stockage"
+    );
+    // Dashboard IA : l'événement `suggested` est émis quel que soit le moteur.
+    let events: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM ai_events WHERE document_id = $1 AND event = 'suggested'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("comptage events");
+    assert_eq!(events.0, 1);
     ctx.teardown().await;
 }
 
 #[tokio::test]
-async fn classify_ai_down_leaves_untyped() {
+async fn classify_service_down_leaves_untyped() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
-    // AUCUN mock sur ai_server → 404 : l'IA ne fait jamais échouer, ni typer.
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
-    ctx.ai_server.reset().await;
+    write_upload(&ctx, &id);
+    // AUCUN mock POST sur ai_server → 404 : doc-ia indisponible → le
+    // document reste sans type, aucune écriture (Review Focus 1).
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
     assert!(!applied);
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
     assert_eq!(type_id, None);
@@ -220,19 +315,7 @@ async fn classify_ai_down_leaves_untyped() {
     ctx.teardown().await;
 }
 
-#[tokio::test]
-async fn classify_bad_json_no_write() {
-    let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
-    mount_chat(&ctx.ai_server, "voici mon avis: facture").await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
-    ctx.ai_server.reset().await;
-    assert!(!applied);
-    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
-    assert_eq!(type_id, None);
-    assert!(!ai_suggested);
-    ctx.teardown().await;
-}
+
 
 #[tokio::test]
 async fn classify_unknown_code_no_write() {
@@ -241,9 +324,15 @@ async fn classify_unknown_code_no_write() {
     // types `both` — `bulletin_salaire` (salarie) hors catalogue = le modèle
     // ne fait pas autorité, aucune écriture.
     let id = insert_doc(&ctx.state.pool, None, None, Some("Bulletin de paie janvier")).await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"bulletin_salaire"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
-    ctx.ai_server.reset().await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "a2").await;
+    // doc-ia renvoie bulletin_salaire (hors catalogue du doc général) —
+    // défense en profondeur ged-am : aucune écriture.
+    mount_docia_result(&ctx.ai_server, "a2", "done", Some("bulletin_salaire")).await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
     assert!(!applied);
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
     assert_eq!(type_id, None);
@@ -255,24 +344,29 @@ async fn classify_unknown_code_no_write() {
 async fn classify_catalogue_filtered_by_ext_kind() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "a3").await;
+    mount_docia_result(&ctx.ai_server, "a3", "done", Some("facture")).await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
     let requests = ctx.ai_server.received_requests().await;
     ctx.ai_server.reset().await;
     assert!(applied);
-    let requests = requests.expect("requête IA capturée");
-    let chat: Vec<&wiremock::Request> = requests
+    let requests = requests.expect("requêtes doc-ia capturées");
+    let posts: Vec<&wiremock::Request> = requests
         .iter()
-        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .filter(|r| r.url.path() == "/api/v1/analyses")
         .collect();
-    assert_eq!(chat.len(), 1, "exactement un appel IA");
-    let body: Value = serde_json::from_slice(&chat[0].body).expect("body JSON");
-    assert_eq!(body["model"], json!(ctx.ged.ged_ai_model));
-    assert_eq!(body["temperature"], json!(0));
-    let prompt = body["messages"][1]["content"].as_str().expect("user content");
-    assert!(prompt.contains("facture — Facture"), "libellé catalogue présent");
+    assert_eq!(posts.len(), 1, "exactement un POST analyse");
+    // Le profil multipart embarque les catégories FILTRÉES par ext_kind
+    // (Review Focus 4 : un type salarie n'apparaît JAMAIS pour un doc
+    // général) — le profil est une string JSON dans le multipart.
+    let corps = String::from_utf8_lossy(&posts[0].body).to_string();
+    assert!(corps.contains("facture"), "code catalogue présent dans le profil");
     assert!(
-        !prompt.contains("bulletin_salaire"),
+        !corps.contains("bulletin_salaire"),
         "type salarie filtré du catalogue d'un doc général (Review Focus 4)"
     );
     ctx.teardown().await;
@@ -282,12 +376,14 @@ async fn classify_catalogue_filtered_by_ext_kind() {
 async fn classify_already_typed_no_call() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
     let requests = ctx.ai_server.received_requests().await;
-    ctx.ai_server.reset().await;
     assert!(!applied, "doc déjà typé : aucun travail");
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
-    assert!(no_call, "aucun appel IA pour un doc déjà typé");
+    assert!(no_call, "aucun appel doc-ia pour un doc déjà typé");
     ctx.teardown().await;
 }
 
@@ -317,7 +413,8 @@ async fn worker_hook_first_extraction_only() {
         .execute(&ctx.state.pool)
         .await
         .expect("UPDATE stored_path");
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    mount_docia_post(&ctx.ai_server, "w1").await;
+    mount_docia_result(&ctx.ai_server, "w1", "done", Some("facture")).await;
 
     // 1) PREMIÈRE extraction : type posé par l'IA + sync planifié.
     insert_job(&ctx.state.pool, &id, "extract").await;
@@ -348,7 +445,8 @@ async fn worker_hook_first_extraction_only() {
     .execute(&ctx.state.pool)
     .await
     .expect("UPDATE vidage type");
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    mount_docia_post(&ctx.ai_server, "w2").await;
+    mount_docia_result(&ctx.ai_server, "w2", "done", Some("facture")).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
     // Draine TOUTE la file (sync hérité PUIS réindex) — le dernier tour
     // ne trouve plus rien.
@@ -366,9 +464,9 @@ async fn worker_hook_first_extraction_only() {
     .expect("SELECT job réindex");
     assert_eq!(reindex_state, "done", "la réindex a bien ÉTÉ traitée (non-vacuité)");
     assert_eq!(
-        chat_calls(&ctx.ai_server).await,
+        docia_calls(&ctx.ai_server).await,
         1,
-        "exactement l'appel du 1er passage — la réindex n'appelle PAS l'IA"
+        "exactement l'appel doc-ia du 1er passage — la réindex n'appelle PAS l'IA"
     );
     ctx.teardown().await;
 }
@@ -566,128 +664,6 @@ async fn chat_bodies(server: &MockServer) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn classify_payload_carries_image_when_provided() {
-    let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
-    let applied = ged_am::ai::classify_document(
-        &ctx.state.pool,
-        &ctx.ged,
-        &id,
-        Some(&("image/png".to_string(), png)),
-    )
-    .await;
-    assert!(applied, "classification avec image réussie");
-
-    let bodies = chat_bodies(&ctx.ai_server).await;
-    let user = &bodies[0]["messages"][1]["content"];
-    assert!(user.is_array(), "contenu vision = tableau : {user}");
-    assert_eq!(user[0]["type"], "text", "{user}");
-    assert_eq!(user[1]["type"], "image_url", "{user}");
-    let url = user[1]["image_url"]["url"].as_str().expect("url data:");
-    assert!(
-        url.starts_with("data:image/png;base64,"),
-        "url data: attendue : {url}"
-    );
-    ctx.teardown().await;
-}
-
-#[tokio::test]
-async fn classify_image_4xx_retries_text_only() {
-    let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    // wiremock essaie les mocks DANS L'ORDRE DE MONTAGE : le 400 (une seule
-    // fois) attrape la 1ʳᵉ requête (avec image), le 200 la 2ᵉ (texte seul).
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "no vision"})))
-        .up_to_n_times(1)
-        .mount(&ctx.ai_server)
-        .await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-
-    let applied = ged_am::ai::classify_document(
-        &ctx.state.pool,
-        &ctx.ged,
-        &id,
-        Some(&("image/png".to_string(), vec![1, 2, 3])),
-    )
-    .await;
-    assert!(applied, "retry texte seul réussi");
-    assert_eq!(chat_calls(&ctx.ai_server).await, 2, "exactement 2 appels");
-
-    let bodies = chat_bodies(&ctx.ai_server).await;
-    assert!(
-        bodies[0]["messages"][1]["content"].is_array(),
-        "1ᵉʳ appel AVEC image"
-    );
-    assert!(
-        bodies[1]["messages"][1]["content"].is_string(),
-        "2ᵉ appel texte seul : {}",
-        bodies[1]["messages"][1]["content"]
-    );
-    ctx.teardown().await;
-}
-
-#[tokio::test]
-async fn classify_5xx_stops_without_retry() {
-    let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"error": "boom"})))
-        .mount(&ctx.ai_server)
-        .await;
-
-    let applied = ged_am::ai::classify_document(
-        &ctx.state.pool,
-        &ctx.ged,
-        &id,
-        Some(&("image/png".to_string(), vec![1, 2, 3])),
-    )
-    .await;
-    assert!(!applied);
-    assert_eq!(
-        chat_calls(&ctx.ai_server).await,
-        1,
-        "5xx : UN SEUL appel (pas de double attente GPU)"
-    );
-    ctx.teardown().await;
-}
-
-#[tokio::test]
-async fn classify_timeout_stops_without_retry() {
-    // Timeout IA court + mock lent : reqwest timeout → arrêt immédiat,
-    // UN SEUL appel (Review Focus 4). Le timeout est surchargé sur une
-    // copie des settings (le Ctx garde le sien pour l'état).
-    let Some(ctx) = mount(true).await else { return };
-    let mut ged = (*ctx.ged).clone();
-    ged.ged_ai_timeout_ms = 50;
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"choices": [{"message": {"content": "{}"}}]}))
-                .set_delay(std::time::Duration::from_millis(800)),
-        )
-        .mount(&ctx.ai_server)
-        .await;
-
-    let applied = ged_am::ai::classify_document(
-        &ctx.state.pool,
-        &ged,
-        &id,
-        Some(&("image/png".to_string(), vec![1, 2, 3])),
-    )
-    .await;
-    assert!(!applied, "timeout = pas de type");
-    assert_eq!(chat_calls(&ctx.ai_server).await, 1, "timeout : UN SEUL appel");
-    ctx.teardown().await;
-}
-
-#[tokio::test]
 async fn first_page_image_reads_image_files_directly() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let path = dir.path().join("scan.png");
@@ -741,50 +717,6 @@ async fn first_page_image_rasterizes_pdf() {
 // garde « texte vide » ne bloque plus quand une image 1ʳᵉ page est
 // fournie. Sans texte NI image : rien à envoyer (false, aucun appel).
 // ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn classify_vision_only_without_text() {
-    let Some(ctx) = mount(true).await else { return };
-    // Doc sans AUCUN texte (text_content NULL) : scan sans couche texte.
-    let id = insert_doc(&ctx.state.pool, None, None, None).await;
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
-    let png = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
-    let applied = ged_am::ai::classify_document(
-        &ctx.state.pool,
-        &ctx.ged,
-        &id,
-        Some(&("image/png".to_string(), png)),
-    )
-    .await;
-    assert!(applied, "classification vision sans texte réussie");
-
-    let bodies = chat_bodies(&ctx.ai_server).await;
-    let user = &bodies[0]["messages"][1]["content"];
-    assert!(user.is_array(), "contenu vision = tableau : {user}");
-    let prompt_text = user[0]["text"].as_str().expect("texte du prompt");
-    assert!(
-        prompt_text.contains("Aucun texte extractible"),
-        "prompt adapté sans texte : {prompt_text}"
-    );
-    assert!(!prompt_text.contains("Texte du document"), "{prompt_text}");
-    assert_eq!(user[1]["type"], "image_url", "image présente : {user}");
-
-    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
-    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE));
-    assert!(ai_suggested);
-    ctx.teardown().await;
-}
-
-#[tokio::test]
-async fn classify_no_text_no_image_returns_false() {
-    let Some(ctx) = mount(true).await else { return };
-    let id = insert_doc(&ctx.state.pool, None, None, None).await;
-    // AUCUN mock → tout appel serait compté ; aucun ne doit partir.
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
-    assert!(!applied, "ni texte ni image : rien à envoyer");
-    assert_eq!(chat_calls(&ctx.ai_server).await, 0, "zéro appel IA");
-    ctx.teardown().await;
-}
 
 #[tokio::test]
 async fn meta_vision_only_applies_without_text() {

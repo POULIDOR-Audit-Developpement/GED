@@ -616,12 +616,17 @@ async fn process_extract(
             // indexera le type appliqué (une seule passe Meili).
             let mut classified = false;
             if ged.ged_ai_enabled && text_content.is_none() && type_id.is_none() {
-                // Vision (Task 4) : image 1ʳᵉ page rasterisée et passée à la
-                // classification — `None` (échec rasterisation) = texte seul.
-                let image =
-                    crate::extraction::first_page_image(&full.to_string_lossy(), mime).await;
-                classified =
-                    ai::classify_document(&state.pool, ged, document_id, image.as_ref()).await;
+                // v0.4 bascule doc-ia : le FICHIER est envoyé au service
+                // partagé M2M (extraction/OCR/vision chez doc-ia — plus
+                // aucune rasterisation locale). Best-effort inchangé.
+                classified = ai::classify_document(
+                    &state.pool,
+                    ged,
+                    &state,
+                    &state.cfg.uploads_dir,
+                    document_id,
+                )
+                .await;
             }
             // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
             // : PREMIÈRE extraction uniquement (les réindex PUT/admin ne
