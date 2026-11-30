@@ -536,7 +536,8 @@ async fn process_job(
             // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
             // : best-effort — le résultat booléen est ignoré, l'IA ne fait
             // JAMAIS échouer le worker (miroir classification v1).
-            ai::extract_meta(&state.pool, ged, &state.cfg.uploads_dir, document_id).await;
+            ai::extract_meta(&state.pool, ged, &state, &state.cfg.uploads_dir, document_id)
+                .await;
             let _ = complete_job(&state.pool, job_id).await;
         }
         other => {

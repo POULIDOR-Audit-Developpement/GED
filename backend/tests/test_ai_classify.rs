@@ -26,8 +26,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `facture` (both, rétention 10 ans) — migration 006.
 const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
-/// id du type seedé `bulletin_salaire` (applies_to `salarie`) — migration 006.
-const SEED_BULLETIN: &str = "20765de9-8f07-4dc3-b91e-90a311edf334";
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
@@ -642,75 +640,6 @@ async fn upload_and_list_expose_ai_suggested_false() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 4 (design 2026-11-29-ged-corrections-ia-liste) — classification
-// VISION : image 1ʳᵉ page jointe au payload (API OpenAI-compatible) ;
-// fallback TEXTE SEUL UNIQUEMENT sur rejet d'image 4xx (modèle texte seul)
-// ; timeout/5xx = arrêt SANS retry (pas de double attente GPU, Review
-// Focus 4). `first_page_image` : PDF → pdftoppm 100 DPI page 1, image/* →
-// octets bruts, autre/échec → None (best-effort).
-// ---------------------------------------------------------------------------
-
-
-/// Corps JSON du N-ième appel chat (ordre d'arrivée).
-async fn chat_bodies(server: &MockServer) -> Vec<Value> {
-    server
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|req| req.url.path() == "/v1/chat/completions")
-        .map(|req| serde_json::from_slice(&req.body).expect("corps chat JSON"))
-        .collect()
-}
-
-#[tokio::test]
-async fn first_page_image_reads_image_files_directly() {
-    let dir = tempfile::tempdir().expect("tmpdir");
-    let path = dir.path().join("scan.png");
-    let bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
-    std::fs::write(&path, &bytes).expect("écriture PNG");
-
-    let got = ged_am::extraction::first_page_image(path.to_str().expect("utf8"), "image/png")
-        .await;
-    assert_eq!(
-        got,
-        Some(("image/png".to_string(), bytes)),
-        "image/* : octets bruts"
-    );
-
-    let got = ged_am::extraction::first_page_image(path.to_str().expect("utf8"), "text/plain").await;
-    assert_eq!(got, None, "mime non-image non-PDF : None");
-}
-
-#[tokio::test]
-async fn first_page_image_rasterizes_pdf() {
-    if !has_bin("pdftoppm") {
-        eprintln!("⏭️ SKIP : pdftoppm absent");
-        return;
-    }
-    let dir = tempfile::tempdir().expect("tmpdir");
-
-    let pdf_path = dir.path().join("doc.pdf");
-    std::fs::write(&pdf_path, common::minimal_pdf("Page une")).expect("écriture PDF");
-    let got = ged_am::extraction::first_page_image(pdf_path.to_str().expect("utf8"), "application/pdf")
-        .await;
-    let (mime, bytes) = got.expect("PDF rasterisable");
-    assert_eq!(mime, "image/png");
-    assert!(
-        bytes.starts_with(&[0x89, b'P', b'N', b'G']),
-        "sortie PNG réelle ({} octets)",
-        bytes.len()
-    );
-
-    // PDF corrompu → None (best-effort, fallback texte seul côté appelant).
-    let bad_path = dir.path().join("bad.pdf");
-    std::fs::write(&bad_path, b"pas un pdf du tout").expect("écriture bad");
-    let got = ged_am::extraction::first_page_image(bad_path.to_str().expect("utf8"), "application/pdf")
-        .await;
-    assert_eq!(got, None, "PDF corrompu : None");
-}
-
-// ---------------------------------------------------------------------------
 // v2.1 — VISION SANS OCR (demande utilisateur, report de la revue 0.14.0) :
 // un document à texte vide/extrait nul (scan sans couche texte, outcome
 // `Text("")` du worker) est classé ET enrichi d'après l'IMAGE seule — la
@@ -719,26 +648,41 @@ async fn first_page_image_rasterizes_pdf() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn meta_vision_only_applies_without_text() {
+async fn meta_scan_sans_texte_via_doc_ia() {
     let Some(ctx) = mount(true).await else { return };
-    // Doc TYPÉ sans texte (scan) : le job meta travaille sur l'image seule.
+    // Doc TYPÉ sans texte (scan) : le fichier est envoyé à doc-ia, qui fait
+    // son OCR/vision — ged-am ne s'occupe plus du texte.
     let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
+    mount_docia_post(&ctx.ai_server, "m1").await;
+    // Shape doc-ia : champs NICHÉS sous result.fields {value, confidence}.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/m1"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": "Scan facture EDF", "date_fin": "2026-06-30", "meta": null}"#}}]
+            "id": "m1", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "TEXTE FICTIF (amputé au stockage)",
+                "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {
+                    "titre": {"value": "Scan facture EDF", "confidence": 0.8},
+                    "date_debut": {"value": null, "confidence": 0.1},
+                    "date_fin": {"value": "2026-06-30", "confidence": 0.8}
+                },
+                "warnings": []
+            },
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
         })))
         .mount(&ctx.ai_server)
         .await;
 
-    let png = vec![0x89, 0x50, 0x4E, 0x47, 9, 9, 9];
-    // extract_meta rasterise/lit depuis uploads_dir + stored_path : fixture
-    // fichier réel image/png (octets bruts, aucun OCR requis). Le titre est
-    // remis au DÉFAUT filename (le garde `titre = filename` doit alors
-    // accepter la suggestion — sinon il le refuse, comportement 0.14.0).
+    // Fixture : fichier image réel (octets bruts, aucun OCR requis côté
+    // ged-am — doc-ia reçoit le fichier tel quel). Le titre est remis au
+    // DÉFAUT filename : le garde `titre = filename` doit alors accepter
+    // la suggestion.
     let dir = tempfile::tempdir().expect("tmpdir");
     std::fs::create_dir_all(dir.path().join("ai")).expect("mkdir ai/");
-    std::fs::write(dir.path().join("ai/scan.png"), &png).expect("écriture PNG");
+    std::fs::write(dir.path().join("ai/scan.png"), vec![0x89, 0x50, 0x4E, 0x47, 9, 9, 9])
+        .expect("écriture PNG");
     sqlx::query(
         "UPDATE documents SET stored_path = 'ai/scan.png', mime_type = 'image/png', \
          titre = filename WHERE id = $1",
@@ -747,8 +691,11 @@ async fn meta_vision_only_applies_without_text() {
     .execute(&ctx.state.pool)
     .await
     .expect("update stored_path + titre défaut");
-    let applied = ged_am::ai::extract_meta(&ctx.state.pool, &ctx.ged, dir.path().to_str().expect("utf8"), &id).await;
-    assert!(applied, "meta vision sans texte réussie");
+    let applied = ged_am::ai::extract_meta(
+        &ctx.state.pool, &ctx.ged, &ctx.state, dir.path().to_str().expect("utf8"), &id,
+    )
+    .await;
+    assert!(applied, "meta scan (doc-ia) sans texte réussie");
 
     let (titre, date_fin, ai_meta): (String, Option<chrono::NaiveDate>, bool) = sqlx::query_as(
         "SELECT titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
@@ -802,20 +749,38 @@ async fn meta_marks_only_written_metadata_keys() {
         .execute(&ctx.state.pool)
         .await
         .expect("meta_schema fixture");
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
+    mount_docia_post(&ctx.ai_server, "m2").await;
+    // doc-ia renvoie la clé du schéma + une clé hors schéma — la garde
+    // ged-am ignore hors_schema (le modèle ne fait jamais autorité).
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/m2"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": null, "date_debut": null, "date_fin": null, "meta": {"fournisseur": "ACME", "hors_schema": "x"}}"#}}]
+            "id": "m2", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "TEXTE FICTIF (amputé au stockage)",
+                "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {
+                    "titre": {"value": null, "confidence": 0.1},
+                    "date_debut": {"value": null, "confidence": 0.1},
+                    "date_fin": {"value": null, "confidence": 0.1},
+                    "fournisseur": {"value": "ACME", "confidence": 0.9},
+                    "hors_schema": {"value": "x", "confidence": 0.9}
+                },
+                "warnings": []
+            },
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
         })))
         .mount(&ctx.ai_server)
         .await;
 
-    // stored_path pointe vers un fichier absent (insert_doc) :
-    // first_page_image → None, l'appel part en TEXTE SEUL (fallback Task 4)
-    // — le comportement marquage reste identique.
-    let applied =
-        ged_am::ai::extract_meta(&ctx.state.pool, &ctx.ged, "/nonexistent", &id).await;
-    assert!(applied, "meta texte seul appliquée");
+    // Fichier RÉEL requis (le nouveau flux envoie le fichier à doc-ia).
+    write_upload(&ctx, &id);
+    let applied = ged_am::ai::extract_meta(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
+    assert!(applied, "meta appliquée (clé du schéma écrite)");
 
     let (meta, keys): (Option<Value>, Value) = sqlx::query_as(
         "SELECT metadata, ai_meta_keys FROM documents WHERE id = $1",
