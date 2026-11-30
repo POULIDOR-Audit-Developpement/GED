@@ -7,10 +7,10 @@
 //! - Rôles (convention socle, miroir persons.rs) : GET = `require_role(USER)`
 //!   en `route_layer` ; POST/PUT/DELETE = sous-router `require_role(ADMIN)`
 //!   — messages 401/403 byte-exact hub-client, jamais réécrits ici.
-//! - GET : tableau nu trié `actif DESC, sort_order ASC` (les actifs d'abord
-//!   pour les sélecteurs d'upload ; les désactivés restent listés pour
-//!   l'admin, spec §6). Shape `{id, code, libelle, applies_to, sort_order,
-//!   actif}`.
+//! - GET : tableau nu trié `actif DESC, lower(libelle) ASC` (les actifs
+//!   d'abord pour les sélecteurs d'upload, puis ordre alphabétique de
+//!   libellé ; les désactivés restent listés pour l'admin, spec §6).
+//!   Shape `{id, code, libelle, applies_to, sort_order, actif}`.
 //! - POST/PUT : validations body → 422 shape pydantic v2 (code/libellé vides,
 //!   enum applies_to) ; unicité du `code` → 422 `{"detail":"Code déjà
 //!   utilisé"}` (violation UNIQUE mappée, race-safe).
@@ -352,9 +352,11 @@ async fn list_document_types(
         }
     }
 
-    // Actifs d'abord (sélecteurs d'upload), puis sort_order croissant ;
-    // les désactivés restent visibles en fin de liste (admin, spec §6).
-    // `code` en tiebreaker pour un ordre déterministe à sort_order égal.
+    // Actifs d'abord (sélecteurs d'upload), puis TRI ALPHABÉTIQUE
+    // insensible à la casse sur le libellé (design 2026-11-30-refonte-vues-ged)
+    // — `sort_order` reste stocké/exposé mais n'ordonne plus la liste.
+    // `lower(libelle)` pour ignorer la casse ; `code` en tiebreaker pour un
+    // ordre déterministe à libellé égal.
     // G17 : clause domaine PARENTHÉSÉE — sans parenthèses, un `AND` ajouté
     // plus tard (filtre futur) se lierait au seul bras `domain = ANY(...)`
     // (précédence AND > OR) et rouvrirait tout le domaine 'both'.
@@ -362,7 +364,7 @@ async fn list_document_types(
     if domains.is_some() {
         sql.push_str(" WHERE (domain = 'both' OR domain = ANY($1::text[]))");
     }
-    sql.push_str(" ORDER BY actif DESC, sort_order ASC, code ASC");
+    sql.push_str(" ORDER BY actif DESC, lower(libelle) ASC, code ASC");
     let mut query = sqlx::query_as::<_, DocumentType>(&sql);
     if let Some(list) = &domains {
         query = query.bind(list);
