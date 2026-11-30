@@ -78,6 +78,7 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
+use crate::docia;
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
 use crate::person_cache;
@@ -161,6 +162,7 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
             put(update_document).delete(delete_document),
         )
         .route("/api/documents/{id}/reindex", post(reindex_document))
+        .route("/api/documents/{id}/analyze", post(analyze_document))
         .route("/api/documents/{id}/status", patch(patch_status))
         .route_layer(Extension(require_role(RoleLevel::MANAGER)))
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
@@ -3092,6 +3094,87 @@ async fn reindex_document(
         return db_error("Validation réindexation", err);
     }
     Json(json!({ "message": "Réindexation planifiée" })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/documents/{id}/analyze — détection IA à la demande (manager,
+// design bouton « Détecter par l'IA » des actions). Miroir reindex :
+// cloisonnement identique, enqueue de job en base, le worker fait le travail.
+// ---------------------------------------------------------------------------
+
+async fn analyze_document(
+    State(state): State<Arc<AppState>>,
+    Extension(ged): Extension<Arc<GedSettings>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Cloisonnement (miroir reindex/PUT/PATCH) : ligne lue d'abord (404
+    // absent, 403 hors habilitations) avant toute écriture.
+    let found = sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let row = match found {
+        Ok(Some(row)) => row,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        row.type_id.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
+
+    // Garde service IA : désactivé (settings) ou doc-ia absent de la
+    // découverte M2M → 409 immédiat. Résolution LOCALE en cache (aucun
+    // réseau lent ici — miroir ai_status) : l'utilisateur sait AVANT
+    // d'attendre un job qui n'enrichirait jamais (le worker est best-effort,
+    // aucun signal d'échec IA ne remonte au front).
+    if !ged.ged_ai_enabled {
+        return ai_unavailable("Service IA désactivé — aucun document analysé");
+    }
+    if docia::resolve_docia(&state).await.is_err() {
+        return ai_unavailable("Service IA indisponible — aucun document analysé");
+    }
+
+    // Mode par ÉTAT du document (choix utilisateur 30/11) : SANS type →
+    // `classify` (classification, méta + sync en cascade côté worker) ;
+    // DÉJÀ typé → `meta` SEULEMENT — jamais de re-classification, les types
+    // posés par un humain restent inviolables (garde v1 : classify_document
+    // refuse tout document typé).
+    let mode = if row.type_id.is_none() { "classify" } else { "meta" };
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let inserted = sqlx::query(
+        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, $3)",
+    )
+    .bind(&job_id)
+    .bind(&doc_id)
+    .bind(mode)
+    .execute(&state.pool)
+    .await;
+    match inserted {
+        Ok(_) => {}
+        Err(err) => return db_error("Enqueue analyse IA", err),
+    }
+    let message = if mode == "classify" {
+        "Détection IA planifiée"
+    } else {
+        "Analyse des métadonnées IA planifiée"
+    };
+    Json(json!({ "message": message, "mode": mode })).into_response()
+}
+
+/// 409 du garde service IA — JAMAIS 500 : une IA down/désactivée n'est pas
+/// une erreur serveur (miroir ai_status qui répond `up:false` sans 5xx).
+fn ai_unavailable(message: &'static str) -> Response {
+    (StatusCode::CONFLICT, Json(json!({ "message": message }))).into_response()
 }
 
 // ---------------------------------------------------------------------------
