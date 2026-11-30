@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Search, UploadCloud } from 'lucide-react'
 import { useApiQuery, useAuth } from '@poulidor/hub-socle'
+import {
+  AI_POLL_INTERVAL_MS,
+  computeProcessing,
+  pruneWatched,
+  registerUploaded,
+} from '../lib/aiLive.js'
 import { isRetentionWarning } from '../lib/format.js'
 import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import BadgeFilter from './BadgeFilter.jsx'
@@ -45,6 +51,14 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // Task 4 (viewer PDF) : document affiché dans l'aperçu embarqué — null =
   // viewer fermé, layout split inactif (la section résultats reste seule).
   const [viewerDoc, setViewerDoc] = useState(null)
+  // IA en direct (design 2026-11-30-ia-en-direct) : ids surveillés des
+  // documents DÉPOSÉS DANS LA SESSION (via onUploaded du dialogue) →
+  // deadline de surveillance (5 min, garde-fou IA désactivée/erreur).
+  // Tant qu'un id surveillé est en cours (aiLive), la query documents se
+  // rafraîchit toutes les 2 s ; sinon polling coupé.
+  const [watched, setWatched] = useState(() => new Map())
+  const handleUploaded = (createdDocs) =>
+    setWatched((prev) => registerUploaded(createdDocs, Date.now(), prev))
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -104,6 +118,17 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   })
   const types = Array.isArray(typesQuery.data) ? typesQuery.data : []
 
+  // Les hits Meilisearch portent type_code mais PAS type_id : résolu via la
+  // liste des types pour que le dialogue d'édition pré-sélectionne le BON
+  // type (sinon le select tomberait silencieusement sur la 1re option).
+  // Défini AVANT documentsQuery : le refetchInterval du polling IA y recourt
+  // (mêmes shapes liste v1 / recherche) et peut être résolu de façon
+  // synchrone par TanStack lors du setOptions — pas de référence en TDZ.
+  const withResolvedType = (doc) =>
+    doc.type_id
+      ? doc
+      : { ...doc, type_id: types.find((type) => type.code === doc.type_code)?.id }
+
   const searchMode = Boolean(filters.q)
   // Le filtre type reste un id côté UI ; /search filtre sur le CODE.
   const selectedTypeCode = searchMode
@@ -145,6 +170,20 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           page_size: 20,
         },
     auth: true,
+    // Polling ciblé IA en direct : ne tourne QUE pendant qu'un document
+    // déposé dans la session attend son type ou ses métadonnées (design
+    // 2026-11-30-ia-en-direct). Forme fonction : évaluée par TanStack avec
+    // query.state.data à jour ; closure `watched` fraîche à chaque rendu
+    // (l'objet d'options est recréé à chaque rendu du composant).
+    refetchInterval: (query) => {
+      if (watched.size === 0) return false
+      const items = Array.isArray(query.state.data?.items)
+        ? query.state.data.items.map(withResolvedType)
+        : []
+      return computeProcessing(items, watched, Date.now()).size > 0
+        ? AI_POLL_INTERVAL_MS
+        : false
+    },
   })
 
   // Facettes servies uniquement en mode recherche (repli dégradé → {} :
@@ -175,14 +214,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   }
   const popCursor = () => setCursorStack((stack) => stack.slice(0, -1))
 
-  // Les hits Meilisearch portent type_code mais PAS type_id : résolu via la
-  // liste des types pour que le dialogue d'édition pré-sélectionne le BON
-  // type (sinon le select tomberait silencieusement sur la 1re option).
-  const documents = (documentsQuery.data?.items ?? []).map((doc) =>
-    doc.type_id
-      ? doc
-      : { ...doc, type_id: types.find((type) => type.code === doc.type_code)?.id },
-  )
+  // Les hits Meilisearch portent type_code mais PAS type_id : résolu via
+  // withResolvedType (défini plus haut, partagé avec le refetchInterval).
+  const documents = (documentsQuery.data?.items ?? []).map(withResolvedType)
   // Chip « Bientôt purgeables » (review finale I5) : filtre CLIENT appliqué
   // aux items de la page affichée uniquement — la pagination et le total
   // restent serveurs (aucun paramètre rétention côté API) ; la limite est
@@ -195,6 +229,18 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // renvoie PAS de total (vague 2, plus de COUNT) et n'affiche pas ce
   // compteur (Pagination n'est rendue qu'en recherche).
   const total = documentsQuery.data?.total ?? 0
+
+  // IA en direct : phase par ligne ('extract' | 'meta', badge d'étape de
+  // DocumentsTable), calculée au rendu — ≤ 20 items, pas de memo. Le
+  // refetchInterval (plus haut) recalcule lui-même depuis query.state.data.
+  const processingMap = computeProcessing(visibleDocuments, watched, Date.now())
+
+  // Prune des ids finalisés / expirés / hors page affichée : l'effet tourne
+  // à chaque rendu mais setWatched ne change l'état QUE si pruneWatched
+  // retourne une NOUVELLE Map (stabilité référentielle) — pas de boucle.
+  useEffect(() => {
+    setWatched((prev) => pruneWatched(prev, visibleDocuments, Date.now()))
+  }, [visibleDocuments])
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>
@@ -268,6 +314,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
               onShare={actions.share}
               onReindex={actions.reindex}
               reindexPending={actions.reindexPending}
+              processing={processingMap}
               /* Menu contextuel clic droit (Task 10) : types pour le retype
                  rapide, ancrage métadonnées pour le dialogue d'édition. */
               types={types}
@@ -316,6 +363,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           types={types}
           onClose={() => setUploadOpen(false)}
           onViewDocument={handleViewDocumentById}
+          /* IA en direct : les ids des items créés alimentent la
+             surveillance (polling ~2 s tant que l'IA y travaille). */
+          onUploaded={handleUploaded}
         />
       )}
 
