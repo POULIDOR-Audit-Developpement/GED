@@ -34,7 +34,7 @@ import PersonSearchField from './PersonSearchField.jsx'
 // v2 (Task 10) :
 // - statut de cycle de vie à 4 états (brouillon / en_attente_signature /
 //   actif / archive — ruling 8) ;
-// - `retention_until` : champ date + bouton « Prolonger d'un an » (calcule
+// - `retention_until` : champ date + pastille « +1 an » (calcule
 //   max(valeur actuelle, aujourd'hui) + 1 an dans le champ ; la PERSISTANCE
 //   reste l'« Enregistrer » — le serveur exige une date FUTURE, 422 sinon) ;
 // - éditeur metadata en paires clé/valeur STRINGS uniquement (ruling 5 — le
@@ -398,65 +398,67 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
             <div className="ged-modal-col">
               <p className="ged-sec-title">Dates &amp; cycle de vie</p>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
-            <label className="hub-field">
-              <span className="hub-label">Date de début</span>
-              <input type="date" className="hub-input" value={dateDebut} onChange={(event) => setDateDebut(event.target.value)} />
-            </label>
-            <label className="hub-field">
-              <span className="hub-label">Date de fin (échéance)</span>
-              <input type="date" className="hub-input" value={dateFin} onChange={(event) => setDateFin(event.target.value)} />
-            </label>
-          </div>
+          {/* Revue 30/11 (Important #1) : empilement simple — deux inputs
+              date côte à côte (min-content ≈ 169 px chacun) ne tiennent pas
+              dans une colonne de 334 px (modale 720). Chaque champ pleine
+              largeur ; la purge garde date + « +1 an » sur une ligne. */}
+          <label className="hub-field">
+            <span className="hub-label">Date de début</span>
+            <input type="date" className="hub-input" value={dateDebut} onChange={(event) => setDateDebut(event.target.value)} />
+          </label>
+          <label className="hub-field">
+            <span className="hub-label">Date de fin (échéance)</span>
+            <input type="date" className="hub-input" value={dateFin} onChange={(event) => setDateFin(event.target.value)} />
+          </label>
 
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
-            <label className="hub-field">
-              <span className="hub-label">Statut</span>
-              <select
-                className="hub-select"
-                value={status}
-                onChange={(event) => setStatus(event.target.value)}
-                aria-label="Statut du document"
+          <label className="hub-field">
+            <span className="hub-label">Statut</span>
+            <select
+              className="hub-select"
+              value={status}
+              onChange={(event) => setStatus(event.target.value)}
+              aria-label="Statut du document"
+            >
+              {STATUS_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="hub-field">
+            <span className="hub-label">Fin de conservation (purge RGPD)</span>
+            <div style={{ display: 'flex', gap: 'var(--hub-space-2)' }}>
+              <input
+                type="date"
+                className="hub-input"
+                style={{ minWidth: 0 }}
+                value={retentionUntil}
+                onChange={(event) => {
+                  setRetentionDirty(true)
+                  setRetentionUntil(event.target.value)
+                }}
+                aria-label="Fin de conservation"
+              />
+              <button
+                type="button"
+                className="hub-button hub-button-secondary hub-button--sm"
+                style={{ whiteSpace: 'nowrap' }}
+                onClick={() => {
+                  setRetentionDirty(true)
+                  setRetentionUntil(plusOneYearISO(retentionUntil))
+                }}
+                aria-label="Prolonger d'un an (+1 an)"
+                title="Prolonger d'un an — préremplit aujourd'hui + 1 an (à enregistrer ensuite)"
               >
-                {STATUS_OPTIONS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <div className="hub-field">
-              <span className="hub-label">Fin de conservation (purge RGPD)</span>
-              <div style={{ display: 'flex', gap: 'var(--hub-space-2)' }}>
-                <input
-                  type="date"
-                  className="hub-input"
-                  value={retentionUntil}
-                  onChange={(event) => {
-                    setRetentionDirty(true)
-                    setRetentionUntil(event.target.value)
-                  }}
-                  aria-label="Fin de conservation"
-                />
-                <button
-                  type="button"
-                  className="hub-button hub-button-secondary hub-button--sm"
-                  onClick={() => {
-                    setRetentionDirty(true)
-                    setRetentionUntil(plusOneYearISO(retentionUntil))
-                  }}
-                  aria-label="Prolonger d'un an"
-                  title="Prolonger d'un an — préremplit aujourd'hui + 1 an (à enregistrer ensuite)"
-                >
-                  +1 an
-                </button>
-              </div>
-              <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                {retentionUntil
-                  ? `Purge automatique après le ${formatDate(retentionUntil)} (doit être future).`
-                  : 'Vide : plus de date de purge (conservation indéfinie).'}
-              </p>
+                +1 an
+              </button>
             </div>
+            <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+              {retentionUntil
+                ? `Purge automatique après le ${formatDate(retentionUntil)} (doit être future).`
+                : 'Vide : plus de date de purge (conservation indéfinie).'}
+            </p>
           </div>
             </div>
 

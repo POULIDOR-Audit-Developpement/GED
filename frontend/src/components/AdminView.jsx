@@ -8,7 +8,9 @@ import Pagination from './Pagination.jsx'
 // Administration (Task 12 v1 + v2 Task 11) — visible admin uniquement (garde
 // gérée par App via useAuth.hasMinRole('admin') ; le backend re-vérifie :
 // écritures gated ADMIN, 403 byte-exact sinon). Trois onglets :
-// - « Types de documents » : CRUD v1 (code, libellé, applies_to, sort_order),
+// - « Types de documents » : CRUD v1 (code, libellé, applies_to — sort_order
+//   conservé en base mais plus exposé ni édité, design
+//   2026-11-30-refonte-vues-ged ; tri API alphabétique),
 //   DELETE = désactivation logique ;
 // - « Habilitations » (v2) : GET/POST/DELETE /api/admin/domains — tableau
 //   sub ↔ domaines, ajout {sub + checkboxes rh/medicosocial}, retrait ;
@@ -74,7 +76,10 @@ function TypeForm({ type, onClose, focusSchema = false }) {
   const schemaSectionRef = useRef(null)
   useEffect(() => {
     if (!focusSchema) return
-    schemaSectionRef.current?.querySelector('input')?.focus()
+    // Repli bouton : « 0 champ » est le raccourci d'ajout — la section peut
+    // n'avoir AUCUN input au montage (revue 30/11, Important #3) ; sans
+    // repli, le focus restait derrière l'overlay.
+    schemaSectionRef.current?.querySelector('input, button')?.focus()
   }, [focusSchema])
 
   const invalidate = [['document-types']]

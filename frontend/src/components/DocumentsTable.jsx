@@ -450,7 +450,7 @@ export default function DocumentsTable({
                         </span>
                       )}
                       {doc.aiSuggested && doc.type_libelle && (
-                        <span className="ged-ia-dot" title="Type suggéré par l'IA" />
+                        <span className="ged-ia-dot" title="Type proposé par l'IA — modifiez le type pour valider" />
                       )}
                     </span>
                     {phase && (

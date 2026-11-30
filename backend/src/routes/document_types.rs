@@ -7,10 +7,11 @@
 //! - Rôles (convention socle, miroir persons.rs) : GET = `require_role(USER)`
 //!   en `route_layer` ; POST/PUT/DELETE = sous-router `require_role(ADMIN)`
 //!   — messages 401/403 byte-exact hub-client, jamais réécrits ici.
-//! - GET : tableau nu trié `actif DESC, lower(libelle) ASC` (les actifs
-//!   d'abord pour les sélecteurs d'upload, puis ordre alphabétique de
-//!   libellé ; les désactivés restent listés pour l'admin, spec §6).
-//!   Shape `{id, code, libelle, applies_to, sort_order, actif}`.
+//! - GET : tableau nu trié `actif DESC, lower(libelle) ASC, code ASC` (les
+//!   actifs d'abord pour les sélecteurs d'upload, puis ordre alphabétique de
+//!   libellé avec `code` en tiebreaker ; les désactivés restent listés pour
+//!   l'admin, spec §6). Shape `{id, code, libelle, applies_to, sort_order,
+//!   actif}`.
 //! - POST/PUT : validations body → 422 shape pydantic v2 (code/libellé vides,
 //!   enum applies_to) ; unicité du `code` → 422 `{"detail":"Code déjà
 //!   utilisé"}` (violation UNIQUE mappée, race-safe).
