@@ -1,3 +1,33 @@
+## [0.19.0] - 30 novembre 2026
+
+### ⚡ Refonte ergonomique des 3 vues (modale d'édition, tableau documents, types)
+
+- **Modale d'édition** en `hub-modal--lg` (720 px) à 2 colonnes responsive
+  (« Document » / « Dates & cycle de vie », retour 1 colonne < 640 px) :
+  sections titrées, pastille « +1 an » compacte à côté de la date de purge.
+  Logique et dirty-tracking du PUT inchangés (rétention conditionnelle,
+  identité par paires ext_kind/ext_id, `initialSection="metadata"` conservé).
+- **Tableau documents** : les étiquettes de métadonnées (MetaChips) quittent
+  la colonne Type pour une colonne « Métadonnées » dédiée (≤ 3 + « +N »,
+  infobulle valeur conservée) ; indicateur IA réduit à un point de 7 px
+  (suppression des icônes Bot/Sparkles, provenance IA détaillée dans le
+  panneau du viewer). **Mode compact automatique en visualisation PDF**
+  (split ≥ 821 px) : `table-layout: fixed` + troncatures ellipsis, 1 étiquette
+  + « +N », colonnes Statut/Rétention/Indexation masquées, badges d'alerte
+  d'échéance retirés et **toutes les actions regroupées dans le menu « … »**
+  — zéro scroll horizontal ; colonnes et boutons complets hors viewer et en
+  empilement < 820 px (`minmax(0, 1fr)`).
+- **Types de documents** : gestion d'ordre retirée de l'UI (colonne et champ
+  formulaire), tri alphabétique par libellé partout
+  (`ORDER BY actif DESC, lower(libelle) ASC, code ASC`) ; nouvelle colonne
+  **« Champs IA »** cliquable (compteur `meta_schema`, ouvre l'édition du
+  type directement sur la section champs suggérés, y compris « 0 champ »).
+  Le PUT d'un type renvoie toujours `sort_order` tel quel (le backend fait
+  `unwrap_or(0)` : omettre le champ réécrirait 0 silencieusement).
+- Tests d'ordre réécrits (tri alpha du seed + `sort_order` inversé
+  volontairement ignoré), `docs/API.md` à jour ; spec et plan
+  `docs/superpowers/` versionnés.
+
 ## [0.18.0] - 30 novembre 2026
 
 ### ⚡ Bascule du moteur IA vers doc-ia (service partagé du parc)
