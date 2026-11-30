@@ -305,6 +305,13 @@
   overflow-wrap: anywhere;
 }
 
+/* Design 2026-11-30-refonte-vues-ged : compteur « Champs IA » du tableau
+   types — badge-bouton cliquable (ouvre l'édition du type sur la section
+   champs suggérés) ; le style badge vient de hub-badge + ged-badge-muted. */
+.ged-fields-badge {
+  cursor: pointer;
+}
+
 /* Design 2026-11-30-refonte-vues-ged : modale d'édition en 2 colonnes
    (hub-modal--lg) — gauche « Document », droite « Dates & cycle de vie » ;
    métadonnées/notes/sections conditionnelles pleine largeur. Retour 1

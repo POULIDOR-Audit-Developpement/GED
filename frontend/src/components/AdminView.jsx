@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, Check, Clock, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, formatDateTime } from '../lib/format.js'
@@ -62,14 +62,20 @@ const toSchemaRows = (metaSchema) => {
   }))
 }
 
-function TypeForm({ type, onClose }) {
+function TypeForm({ type, onClose, focusSchema = false }) {
   const [code, setCode] = useState(type?.code ?? '')
   const [libelle, setLibelle] = useState(type?.libelle ?? '')
   const [appliesTo, setAppliesTo] = useState(type?.applies_to ?? 'both')
-  const [sortOrder, setSortOrder] = useState(type?.sort_order ?? 0)
   // Champs de métadonnées suggérés (Task 8, design 2026-11-29) — éditeur
   // simple clé | libellé | genre ; vide au POST/PUT = null (pas de champs).
   const [metaRows, setMetaRows] = useState(() => toSchemaRows(type?.meta_schema))
+  // Design 2026-11-30-refonte-vues-ged : ouvert depuis le compteur « Champs
+  // IA » du tableau → focus direct sur le premier champ de la section.
+  const schemaSectionRef = useRef(null)
+  useEffect(() => {
+    if (!focusSchema) return
+    schemaSectionRef.current?.querySelector('input')?.focus()
+  }, [focusSchema])
 
   const invalidate = [['document-types']]
   const createType = useApiMutation({
@@ -104,7 +110,11 @@ function TypeForm({ type, onClose }) {
       code: code.trim(),
       libelle: libelle.trim(),
       applies_to: appliesTo,
-      sort_order: Number(sortOrder) || 0,
+      // Piège backend (design 2026-11-30-refonte-vues-ged, builder check) :
+      // update_document_type fait `input.sort_order.unwrap_or(0)` — omettre
+      // le champ au PUT réécrirait SILENCIEUSEMENT 0 en base. On renvoie
+      // toujours la valeur stockée telle quelle (jamais éditable ici).
+      sort_order: type?.sort_order ?? 0,
       meta_schema: schema.length > 0 ? schema : null,
     }
     if (type) updateType.mutate({ id: type.id, body })
@@ -133,7 +143,7 @@ function TypeForm({ type, onClose }) {
           )}
           <label className="hub-field">
             <span className="hub-label">Libellé *</span>
-            <input className="hub-input" value={libelle} onChange={(event) => setLibelle(event.target.value)} autoFocus />
+            <input className="hub-input" value={libelle} onChange={(event) => setLibelle(event.target.value)} autoFocus={!focusSchema} />
           </label>
           <label className="hub-field">
             <span className="hub-label">Code *</span>
@@ -156,17 +166,7 @@ function TypeForm({ type, onClose }) {
               <option value="salarie">Fiches salariés</option>
             </select>
           </label>
-          <label className="hub-field">
-            <span className="hub-label">Ordre d'affichage</span>
-            <input
-              type="number"
-              className="hub-input"
-              value={sortOrder}
-              onChange={(event) => setSortOrder(event.target.value)}
-            />
-          </label>
-
-          <div className="hub-field">
+          <div className="hub-field" ref={schemaSectionRef}>
             <span className="hub-label">Champs suggérés (métadonnées)</span>
             {metaRows.map((row) => (
               <div
@@ -266,8 +266,14 @@ function TypeForm({ type, onClose }) {
 
 // Onglet v1 — CRUD des types de documents (contenu initial d'AdminView,
 // extrait tel quel pour la structure à onglets v2).
+
+// Design 2026-11-30-refonte-vues-ged : nombre de champs suggérés IA du type
+// (meta_schema JSONB — tableau [{key, label, kind}] ; null/vide → 0).
+const metaSchemaCount = (type) =>
+  Array.isArray(type?.meta_schema) ? type.meta_schema.length : 0
+
 function TypesPanel() {
-  const [formState, setFormState] = useState(null) // { type } | {} pour création
+  const [formState, setFormState] = useState(null) // { type, focusSchema } | {} pour création
   const [toDisable, setToDisable] = useState(null)
 
   const typesQuery = useApiQuery({
@@ -317,7 +323,7 @@ function TypesPanel() {
                 <th>Libellé</th>
                 <th>Code</th>
                 <th>S'applique à</th>
-                <th>Ordre</th>
+                <th>Champs IA</th>
                 <th>Statut</th>
                 <th>Actions</th>
               </tr>
@@ -328,7 +334,21 @@ function TypesPanel() {
                   <td style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{type.libelle}</td>
                   <td>{type.code}</td>
                   <td>{APPLIES_LABELS[type.applies_to] ?? type.applies_to}</td>
-                  <td>{type.sort_order}</td>
+                  <td>
+                    {/* Design 2026-11-30-refonte-vues-ged : compteur cliquable
+                        des champs suggérés IA (meta_schema) — ouvre l'édition
+                        du type directement sur la section. « 0 champ » reste
+                        cliquable : c'est le raccourci d'ajout. La colonne
+                        « Ordre » (sort_order) n'est plus exposée. */}
+                    <button
+                      type="button"
+                      className="hub-badge ged-badge-muted ged-fields-badge"
+                      title="Voir/éditer les champs suggérés pour l'IA"
+                      onClick={() => setFormState({ type, focusSchema: true })}
+                    >
+                      {metaSchemaCount(type)} champ{metaSchemaCount(type) > 1 ? 's' : ''}
+                    </button>
+                  </td>
                   <td>
                     {type.actif ? (
                       <span className="hub-badge hub-badge-success">Actif</span>
@@ -375,6 +395,7 @@ function TypesPanel() {
       {formState && (
         <TypeForm
           type={formState.type ?? null}
+          focusSchema={Boolean(formState.focusSchema)}
           onClose={() => setFormState(null)}
         />
       )}
