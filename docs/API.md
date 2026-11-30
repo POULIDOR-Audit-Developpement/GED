@@ -988,8 +988,10 @@ GET /api/deadlines?days=30
 GET /api/document-types
 ```
 
-**Rôle minimum** : `user` — tableau nu trié `actif DESC, sort_order ASC, code ASC`
-(actifs d'abord pour les sélecteurs d'upload) :
+**Rôle minimum** : `user` — tableau nu trié `actif DESC, lower(libelle) ASC, code ASC`
+(actifs d'abord pour les sélecteurs d'upload, puis ordre alphabétique de libellé ;
+`sort_order` reste exposé mais n'ordonne plus la liste — design
+2026-11-30-refonte-vues-ged) :
 
 ```json
 [

@@ -154,9 +154,9 @@
 }
 
 /* IA en direct (design 2026-11-30-ia-en-direct) : badge d'étape du worker
-   (extraction → métadonnées) dans la colonne Type + étiquettes de
-   métadonnées sous le type (nom du champ visible, valeur en infobulle
-   portée au body — MetaChips). Animations limitées à opacity/transform
+   (extraction → métadonnées) dans la colonne Type — les étiquettes de
+   métadonnées ont déménagé dans leur colonne dédiée (MetaChips, design
+   2026-11-30-refonte-vues-ged). Animations limitées à opacity/transform
    (charte perf parc) ; tokens uniquement, dark auto. */
 .ged-ai-work {
   display: inline-flex;
@@ -202,6 +202,37 @@
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+}
+
+/* Design 2026-11-30-refonte-vues-ged : badge type + dot d'origine IA sur
+   une ligne — le dot remplace l'icône Bot (indicateur discret, tokens,
+   dark auto) ; survol natif title « Type suggéré par l'IA ». */
+.ged-type-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ged-ia-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-hub-full);
+  background: var(--hub-color-primary);
+  flex: none;
+}
+
+/* Colonne Document : absorbe l'espace restant ; min-width: 0 permet au
+   table-layout fixed du mode compact (viewer) de la faire rétrécir. */
+.ged-col-document {
+  min-width: 0;
+}
+
+/* Actions : jamais à la ligne, même en split view étroit (le viewer PDF
+   réduit la liste) — la largeur minimale (width: 1%) garde la colonne au
+   juste nécessaire et laisse Document absorber la compression. */
+.ged-col-actions {
+  white-space: nowrap;
+  width: 1%;
 }
 
 .ged-meta-chips {
@@ -280,6 +311,51 @@
   overflow-wrap: anywhere;
 }
 
+/* Design 2026-11-30-refonte-vues-ged : compteur « Champs IA » du tableau
+   types — badge-bouton cliquable (ouvre l'édition du type sur la section
+   champs suggérés) ; le style badge vient de hub-badge + ged-badge-muted. */
+.ged-fields-badge {
+  cursor: pointer;
+}
+
+/* Design 2026-11-30-refonte-vues-ged : modale d'édition en 2 colonnes
+   (hub-modal--lg) — gauche « Document », droite « Dates & cycle de vie » ;
+   métadonnées/notes/sections conditionnelles pleine largeur. Retour 1
+   colonne sous 640 px (modales responsive HUBCSS). */
+.ged-modal-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--hub-space-4) var(--hub-space-5);
+}
+
+.ged-modal-grid .ged-modal-col {
+  min-width: 0;
+  /* Espacement vertical entre champs consécutifs (les hub-field empilés
+     n'ont pas de marge propre — HUBCSS). */
+  display: grid;
+  gap: var(--hub-space-3);
+  align-content: start;
+}
+
+.ged-modal-grid .ged-modal-full {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .ged-modal-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ged-sec-title {
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-muted);
+  border-bottom: 1px solid var(--hub-color-border);
+  padding-bottom: var(--hub-space-1);
+  margin: 0 0 var(--hub-space-2);
+}
+
 /* Réservées Task 5 (surlignage des occurrences du terme recherché) :
    divs absolues sur le canvas — fond jaune token (--hub-color-highlight-bg,
    dark auto) et liseré primaire pour l'occurrence courante. La couche ne
@@ -305,7 +381,81 @@
 
 @media (max-width: 820px) {
   .ged-viewer-split {
-    grid-template-columns: 1fr;
+    /* minmax(0, 1fr) : la piste liste peut rétrécir sous le min-content de
+       la table (revue 30/11 — sinon débordement horizontal de la PAGE en
+       mode empilé). */
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Design 2026-11-30-refonte-vues-ged : en split view LARGE seulement,
+   les colonnes secondaires cèdent leur place — Rétention, Indexation puis
+   Statut (retour utilisateur 30/11 : plus de badges en compact) — pour
+   que les actions restent accessibles. Ces infos restent visibles dans le
+   panneau DocumentMetaPanel du viewer et hors viewer. Empilement
+   (< 820 px) : les colonnes reviennent, la liste est pleine largeur. */
+@media (min-width: 821px) {
+  .ged-viewer-split .ged-col-retention,
+  .ged-viewer-split .ged-col-indexation,
+  .ged-viewer-split .ged-col-statut {
+    display: none;
+  }
+}
+
+/* Mode COMPACT du tableau en visualisation (retour utilisateur 30/11 :
+   « zone du tableau coupée, pas de scrolling latéral ») — actif seulement
+   en split large via prop `compact` + scoping CSS. table-layout: fixed +
+   widths explicites garantissent zéro débordement : Document absorbe le
+   reste, titre/sous-titre/snippet tronqués à une ligne, badge statut
+   ellipsis. Hors viewer : rendu wrap inchangé. */
+@media (min-width: 821px) {
+  .ged-viewer-split .hub-table {
+    table-layout: fixed;
+  }
+
+  .ged-viewer-split .ged-col-type {
+    width: 14%;
+  }
+
+  .ged-viewer-split .ged-col-meta {
+    width: 18%;
+  }
+
+  .ged-viewer-split .ged-col-echeance {
+    width: 14%;
+  }
+
+  .ged-viewer-split .ged-col-actions {
+    width: 10%;
+  }
+
+  .ged-viewer-split .ged-doc-title,
+  .ged-viewer-split .ged-doc-sub,
+  .ged-viewer-split .ged-snippet {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ged-viewer-split .ged-type-line,
+  .ged-viewer-split .ged-meta-chips {
+    max-width: 100%;
+  }
+
+  .ged-viewer-split .ged-type-line .hub-badge {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ged-viewer-split .ged-meta-chip-label {
+    max-width: 90px;
+  }
+
+  .ged-viewer-split .hub-table th,
+  .ged-viewer-split .hub-table td {
+    padding-left: 8px;
+    padding-right: 8px;
   }
 }
 

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { Archive, Bot, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
+import { Archive, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
 import { useApiMutation } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
@@ -53,8 +53,16 @@ function renderSnippet(snippet) {
 /// (désactivés = « bientôt disponible » historique conservé pour les deux
 /// boutons primaires uniquement).
 export function menuEntries(doc, handlers) {
-  const { canWrite, onVersions, onToggleStatus, onShare, onDelete } = handlers
+  const { canWrite, onVersions, onToggleStatus, onShare, onDelete, onDownload, onEdit } = handlers
   const entries = []
+  // Mode compact (viewer) : Télécharger et Modifier rejoignent le menu en
+  // tête — plus de boutons inline dans la ligne (retour utilisateur 30/11).
+  if (onDownload) {
+    entries.push({ Icon: Download, label: 'Télécharger', onClick: () => onDownload(doc) })
+  }
+  if (canWrite && onEdit) {
+    entries.push({ Icon: Pencil, label: 'Modifier', onClick: () => onEdit(doc) })
+  }
   if (canWrite && onVersions) {
     entries.push({ Icon: History, label: 'Versions / avenants', onClick: () => onVersions(doc) })
   }
@@ -76,7 +84,7 @@ export function menuEntries(doc, handlers) {
 
 /// Popover du menu « … » — sans lib : état local, fermeture clic-extérieur
 /// (mousedown) et Échap, tokens HUBCSS (styles dans styles/index.css).
-function ActionsMenu({ entries, label = 'Autres actions' }) {
+function ActionsMenu({ entries, label = 'Autres actions', title = 'Autres actions' }) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef(null)
 
@@ -105,7 +113,7 @@ function ActionsMenu({ entries, label = 'Autres actions' }) {
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="Autres actions"
+        title={title}
         onClick={() => setOpen((value) => !value)}
       >
         <MoreHorizontal size={14} />
@@ -312,6 +320,7 @@ export default function DocumentsTable({
   processing = new Map(),
   types = [],
   onEditMetadata = null,
+  compact = false,
 }) {
   const items = Array.isArray(documents) ? documents : []
   // Menu contextuel clic droit (Task 10) : {x, y, doc} | null.
@@ -340,13 +349,13 @@ export default function DocumentsTable({
       <table className="hub-table hub-table--compact">
         <thead>
           <tr>
-            <th>Document</th>
-            <th>Type</th>
-            <th>Échéance</th>
-            <th>Rétention</th>
-            <th>Statut</th>
-            <th>Indexation</th>
-            <th>Actions</th>
+            <th className="ged-col-document">Document</th>
+            <th className="ged-col-type">Type</th>
+            <th>Métadonnées</th>
+            <th className="ged-col-echeance">Échéance</th>            <th className="ged-col-retention">Rétention</th>
+            <th className="ged-col-statut">Statut</th>
+            <th className="ged-col-indexation">Indexation</th>
+            <th className="ged-col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -362,7 +371,17 @@ export default function DocumentsTable({
               if (onView && isViewableDocument(doc)) onView(doc)
               else onOpen?.(doc)
             }
-            const entries = menuEntries(doc, { canWrite, onVersions, onToggleStatus, onShare, onDelete })
+            const entries = compact
+              ? menuEntries(doc, {
+                  canWrite,
+                  onVersions,
+                  onToggleStatus,
+                  onShare,
+                  onDelete,
+                  onDownload: onDownload ? () => onDownload(doc) : undefined,
+                  onEdit: onEdit ? () => onEdit(doc) : undefined,
+                })
+              : menuEntries(doc, { canWrite, onVersions, onToggleStatus, onShare, onDelete })
             return (
               <tr
                 key={doc.id}
@@ -393,9 +412,9 @@ export default function DocumentsTable({
                 }}
                 style={{ cursor: onView || onOpen ? 'pointer' : undefined }}
               >
-                <td>
-                  <div style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
-                  <div style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
+                <td className="ged-col-document">
+                  <div className="ged-doc-title" style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>{doc.titre}</div>
+                  <div className="ged-doc-sub" style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-xs)' }}>
                     {[
                       personLabel || 'Document général',
                       doc.filename,
@@ -412,46 +431,46 @@ export default function DocumentsTable({
                 </td>
                 <td>
                   {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
-                      IA v1 : icône Bot quand le type a été posé par la
-                      classification (title explicatif ; toute modification
-                      humaine du type fait tomber aiSuggested côté API).
-                      IA en direct (design 2026-11-30-ia-en-direct) : pendant
-                      le traitement d'un dépôt de la session, badge d'étape
-                      pulsant (phase extract/meta, lib/aiLive) sous le
-                      libellé, puis étiquettes de métadonnées MetaChips —
-                      tout le travail IA regroupé dans la colonne Type. */}
+                      Design 2026-11-30-refonte-vues-ged : l'indicateur IA
+                      devient un DOT discret (plus d'icône Bot — survol :
+                      « Type suggéré par l'IA » ; toute modification humaine
+                      du type fait tomber aiSuggested côté API) et les
+                      étiquettes de métadonnées (MetaChips) déménagent dans
+                      leur colonne dédiée. IA en direct (design
+                      2026-11-30-ia-en-direct) : le badge d'étape pulsant
+                      (phase extract/meta, lib/aiLive) reste ICI — état de
+                      travail transitoire, pas l'indicateur d'origine. */}
                   <div className="ged-type-cell">
-                    {phase && doc.type_libelle ? (
-                      /* Vérité d'attribution : Bot + title IA SEULEMENT si le
-                         type vient réellement de l'IA (doc.aiSuggested) — un
-                         dépôt typé manuellement ne doit pas prétendre à une
-                         provenance IA pendant la phase meta (revue #4). */
-                      <span
-                        className="hub-badge hub-badge--pill"
-                        title={doc.aiSuggested
-                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                          : undefined}
-                      >
-                        {doc.type_libelle}
-                        {doc.aiSuggested && (
-                          <Bot size={14} className="hub-icon" aria-hidden="true" />
-                        )}
-                      </span>
-                    ) : phase ? (
-                      <span className="hub-badge hub-badge--pill">Sans type</span>
-                    ) : (
-                      <span
-                        className="hub-badge hub-badge--pill"
-                        title={doc.aiSuggested && doc.type_libelle
-                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                          : undefined}
-                      >
-                        {doc.type_libelle || 'Sans type'}
-                        {doc.aiSuggested && doc.type_libelle && (
-                          <Bot size={14} className="hub-icon" aria-hidden="true" />
-                        )}
-                      </span>
-                    )}
+                    <span className="ged-type-line">
+                      {phase && doc.type_libelle ? (
+                        /* Vérité d'attribution : title IA SEULEMENT si le
+                           type vient réellement de l'IA (doc.aiSuggested) —
+                           un dépôt typé manuellement ne doit pas prétendre à
+                           une provenance IA pendant la phase meta (revue #4). */
+                        <span
+                          className="hub-badge hub-badge--pill"
+                          title={doc.aiSuggested
+                            ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                            : undefined}
+                        >
+                          {doc.type_libelle}
+                        </span>
+                      ) : phase ? (
+                        <span className="hub-badge hub-badge--pill">Sans type</span>
+                      ) : (
+                        <span
+                          className="hub-badge hub-badge--pill"
+                          title={doc.aiSuggested && doc.type_libelle
+                            ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                            : undefined}
+                        >
+                          {doc.type_libelle || 'Sans type'}
+                        </span>
+                      )}
+                      {doc.aiSuggested && doc.type_libelle && (
+                        <span className="ged-ia-dot" title="Type proposé par l'IA — modifiez le type pour valider" />
+                      )}
+                    </span>
                     {phase && (
                       <span className="ged-ai-work" role="status" aria-live="polite">
                         <i aria-hidden="true" />
@@ -460,17 +479,22 @@ export default function DocumentsTable({
                         {phase === 'extract' ? 'Extraction du texte…' : 'Métadonnées en cours…'}
                       </span>
                     )}
-                    <MetaChips doc={doc} types={types} />
                   </div>
                 </td>
-                <td>
+                <td className="ged-col-meta">
+                  <MetaChips doc={doc} types={types} maxVisible={compact ? 1 : undefined} />
+                </td>
+                <td className="ged-col-echeance">
                   {doc.date_fin ? (
                     <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
                       {formatDate(doc.date_fin)}
-                      {overdue && (
+                      {/* Mode compact (viewer) : badges d'alerte retirés — la
+                         date seule, densité maximale (retour utilisateur
+                         30/11) ; visibles en mode normal et dans le panneau. */}
+                      {!compact && overdue && (
                         <span className="hub-badge hub-badge-danger">En retard</span>
                       )}
-                      {!overdue && days !== null && days <= 30 && (
+                      {!compact && !overdue && days !== null && days <= 30 && (
                         <span className="hub-badge hub-badge-warning">J-{days}</span>
                       )}
                     </span>
@@ -478,7 +502,7 @@ export default function DocumentsTable({
                     '—'
                   )}
                 </td>
-                <td>
+                <td className="ged-col-retention">
                   {doc.retention_until ? (
                     <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
                       {formatDate(doc.retention_until)}
@@ -495,7 +519,7 @@ export default function DocumentsTable({
                     '—'
                   )}
                 </td>
-                <td>
+                <td className="ged-col-statut">
                   {doc.status === 'actif' ? (
                     <span className="hub-badge hub-badge-success">Actif</span>
                   ) : doc.status === 'en_attente_signature' ? (
@@ -506,7 +530,7 @@ export default function DocumentsTable({
                     <span className="hub-badge">Archivé</span>
                   )}
                 </td>
-                <td onClick={(event) => event.stopPropagation()}>
+                <td className="ged-col-indexation" onClick={(event) => event.stopPropagation()}>
                   {doc.search_status === 'pending' && (
                     <span className="hub-badge ged-badge-muted" title="Extraction du texte en cours">
                       Indexation…
@@ -537,17 +561,22 @@ export default function DocumentsTable({
                     </span>
                   )}
                 </td>
-                <td onClick={(event) => event.stopPropagation()}>
+                <td className="ged-col-actions" onClick={(event) => event.stopPropagation()}>
                   <div style={{ display: 'flex', gap: 'var(--hub-space-1)', alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="hub-button hub-button-secondary hub-button--sm"
-                      aria-label={`Télécharger ${doc.titre}`}
-                      {...actionProps(onDownload ? () => onDownload(doc) : undefined, 'Télécharger')}
-                    >
-                      <Download size={14} />
-                    </button>
-                    {canWrite && (
+                    {/* Mode compact (viewer) : TOUTES les actions dans le menu
+                        « … » (Télécharger et Modifier en tête) — une seule
+                        icône par ligne (retour utilisateur 30/11). */}
+                    {!compact && (
+                      <button
+                        type="button"
+                        className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Télécharger ${doc.titre}`}
+                        {...actionProps(onDownload ? () => onDownload(doc) : undefined, 'Télécharger')}
+                      >
+                        <Download size={14} />
+                      </button>
+                    )}
+                    {canWrite && !compact && (
                       <button
                         type="button"
                         className="hub-button hub-button-secondary hub-button--sm"
@@ -557,8 +586,12 @@ export default function DocumentsTable({
                         <Pencil size={14} />
                       </button>
                     )}
-                    {canWrite && (
-                      <ActionsMenu entries={entries} label={`Autres actions pour ${doc.titre}`} />
+                    {(canWrite || compact) && (
+                      <ActionsMenu
+                        entries={entries}
+                        label={compact ? `Actions pour ${doc.titre}` : `Autres actions pour ${doc.titre}`}
+                        title={compact ? 'Actions' : 'Autres actions'}
+                      />
                     )}
                   </div>
                 </td>

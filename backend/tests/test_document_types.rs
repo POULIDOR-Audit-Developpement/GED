@@ -5,8 +5,10 @@
 //! spec GED §4 (document_types paramétrable admin) et §5 (API).
 //!
 //! Pinés :
-//! - GET (user) : tableau nu trié actif=true d'abord puis sort_order
-//!   croissant, shape {id, code, libelle, applies_to, sort_order, actif} ;
+//! - GET (user) : tableau nu trié actif=true d'abord puis libellé en ordre
+//!   ALPHABÉTIQUE insensible à la casse (`sort_order` ignoré par le tri,
+//!   design 2026-11-30-refonte-vues-ged), shape {id, code, libelle,
+//!   applies_to, sort_order, actif} ;
 //! - écritures admin-only (403 manager byte-exact hub-client) ;
 //! - code dupliqué → 422 « Code déjà utilisé » ; validations body → 422
 //!   pydantic-shape (loc ["body","code"]/["body","libelle"], enum applies_to) ;
@@ -30,8 +32,27 @@ const SEED_TYPE_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 /// id du type seedé `diplome` (applies_to salarie — seul non « both »).
 const SEED_TYPE_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
+/// Catalogue seedé (migrations 001 + 006) : (code, libellé). Les tests
+/// d'ordre calculent l'attendu en triant ces libellés (insensible à la casse).
+const SEEDED_TYPES: &[(&str, &str)] = &[
+    ("contrat", "Contrat"),
+    ("avenant", "Avenant"),
+    ("justificatif", "Justificatif"),
+    ("diplome", "Diplôme"),
+    ("facture", "Facture"),
+    ("devis", "Devis"),
+    ("attestation", "Attestation"),
+    ("bulletin_salaire", "Bulletin de salaire"),
+    ("certificat", "Certificat"),
+    ("piece_identite", "Pièce d'identité"),
+    ("rib", "RIB"),
+    ("courrier", "Courrier"),
+    ("assurance", "Assurance"),
+    ("autre", "Autre"),
+];
+
 // ---------------------------------------------------------------------------
-// GET /api/document-types — tableau nu trié (actif d'abord, sort_order)
+// GET /api/document-types — tableau nu trié (actif d'abord, libellé alpha)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -62,30 +83,18 @@ async fn list_document_types_seeds_ordered() {
     // seedé passe de 4 à 14 types (10 types ajoutés, sort_order 5-14).
     assert_eq!(items.len(), 14, "14 seed types (4 v1 + 10 de la 006) : {body}");
 
-    // Ordre : actif=true d'abord (tous actifs au seed) puis sort_order 1..14.
-    let codes: Vec<&str> = items
+    // Ordre (design 2026-11-30-refonte-vues-ged) : actif=true d'abord (tous
+    // actifs au seed), puis TRI ALPHABÉTIQUE insensible à la casse sur le
+    // libellé — `sort_order` est ignoré par le tri (conservé en base).
+    let mut expected: Vec<&str> = SEEDED_TYPES.iter().map(|(_, l)| *l).collect();
+    expected.sort_by_key(|libelle| libelle.to_lowercase());
+    let libelles: Vec<&str> = items
         .iter()
-        .map(|t| t["code"].as_str().expect("code string"))
+        .map(|t| t["libelle"].as_str().expect("libelle string"))
         .collect();
     assert_eq!(
-        codes,
-        vec![
-            "contrat",
-            "avenant",
-            "justificatif",
-            "diplome",
-            "facture",
-            "devis",
-            "attestation",
-            "bulletin_salaire",
-            "certificat",
-            "piece_identite",
-            "rib",
-            "courrier",
-            "assurance",
-            "autre",
-        ],
-        "ORDER BY actif DESC, sort_order ASC : {codes:?}"
+        libelles, expected,
+        "ORDER BY actif DESC, lower(libelle) ASC : {libelles:?}"
     );
 
     // Shape exacte d'un item (aucun champ en plus, aucun en moins) — v2 I4
@@ -109,20 +118,92 @@ async fn list_document_types_seeds_ordered() {
         ],
         "shape DocumentType : {obj:?}"
     );
-    assert_eq!(items[0]["code"], "contrat");
-    assert_eq!(items[0]["libelle"], "Contrat");
+    assert_eq!(items[0]["code"], "assurance", "alpha : « Assurance » en tête");
+    assert_eq!(items[0]["libelle"], "Assurance");
     assert_eq!(items[0]["applies_to"], "both");
-    assert_eq!(items[0]["sort_order"], 1);
+    assert_eq!(items[0]["sort_order"], 13, "sort_order seedé exposé tel quel");
     assert_eq!(items[0]["actif"], true);
-    assert_eq!(items[0]["domain"], "both", "seed contrat → both (I4)");
-    assert_eq!(items[0]["retention_years"], 5, "seed contrat → 5 ans (I4)");
-    assert_eq!(items[3]["applies_to"], "salarie", "diplome → salarie");
-    assert_eq!(items[3]["sort_order"], 4);
+    assert_eq!(items[0]["domain"], "both", "seed assurance → both (I4)");
     assert_eq!(
-        items[3]["retention_years"], json!(null),
-        "diplome → NULL (jamais purgée) : {}",
-        items[3]
+        items[0]["retention_years"], json!(null),
+        "assurance → NULL (jamais purgée) : {}",
+        items[0]
     );
+    // Le tri n'est plus par sort_order : diplôme (sort_order 4) est au
+    // milieu de la liste alpha — retrouvé par code.
+    let diplome = items
+        .iter()
+        .find(|t| t["code"] == "diplome")
+        .expect("diplome seedé");
+    assert_eq!(diplome["applies_to"], "salarie", "diplome → salarie");
+    assert_eq!(diplome["sort_order"], 4);
+    assert_eq!(
+        diplome["retention_years"], json!(null),
+        "diplome → NULL (jamais purgée)"
+    );
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+// ---------------------------------------------------------------------------
+// GET — le tri ignore `sort_order` (design 2026-11-30-refonte-vues-ged)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_document_types_ignores_sort_order() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+    let user = common::token_for(&key, "alice", "user");
+
+    // `sort_order` volontairement INVERSÉ : « Zzz… » porte 1, « Aaa… » porte
+    // 99. Le tri alphabétique doit passer outre (et l'UI n'expose plus ce
+    // champ : il ne doit jamais réordonner la liste).
+    for (code, libelle, sort_order) in [
+        ("test-zzz", "Zzz tri alpha", 1),
+        ("test-aaa", "Aaa tri alpha", 99),
+    ] {
+        let payload = json!({
+            "code": code,
+            "libelle": libelle,
+            "applies_to": "both",
+            "sort_order": sort_order,
+        });
+        let (status, body) = serve(
+            router.clone(),
+            request("POST", "/api/document-types", Some(&admin), Some(payload)),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+    }
+
+    let (status, body) = serve(
+        router,
+        request("GET", "/api/document-types", Some(&user), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let items = body.as_array().expect("tableau nu");
+    let position = |libelle: &str| {
+        items
+            .iter()
+            .position(|t| t["libelle"] == libelle)
+            .unwrap_or_else(|| panic!("{libelle} absent de la liste : {items:?}"))
+    };
+    let aaa = position("Aaa tri alpha");
+    let zzz = position("Zzz tri alpha");
+    // « Aaa » (sort_order 99) AVANT « Zzz » (sort_order 1) : l'ordre alpha
+    // ignore sort_order. « Aaa » devance aussi tout le seed (« Assurance »
+    // en tête du catalogue).
+    assert!(aaa < zzz, "tri alpha : {aaa} < {zzz}, liste : {items:?}");
+    assert_eq!(aaa, 0, "« Aaa tri alpha » en tête de liste");
 
     state.pool.close().await;
     teardown_db(&db.name).await;
@@ -613,7 +694,8 @@ async fn toggle_then_list() {
     let admin = common::token_for(&key, "root", "admin");
     let user = common::token_for(&key, "alice", "user");
 
-    // Type créé avec sort_order=0 (devrait passer premier s'il était actif).
+    // Type créé avec sort_order=0 (ignoré par le tri alpha : il se classe
+    // par libellé comme les autres).
     // Migration 006 : le code « attestation » est seedé — code libre ici.
     let (_, created) = serve(
         router.clone(),
@@ -641,8 +723,9 @@ async fn toggle_then_list() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({"message": "Type désactivé"}), "{body}");
 
-    // Liste : l'inactif passe EN DERNIER malgré sort_order=0 (tri actif
-    // d'abord), et porte actif=false (visible pour l'admin qui peut le
+    // Liste : les ACTIFS en ordre ALPHABÉTIQUE de libellé (le sort_order=0
+    // du créé n'influence plus rien), l'INACTIF en dernier (tri actif
+    // d'abord), avec actif=false (visible pour l'admin qui peut le
     // réactiver — la liste reste lisible côté user).
     let (_, list) = serve(
         router,
@@ -659,27 +742,15 @@ async fn toggle_then_list() {
         .iter()
         .map(|t| t["code"].as_str().unwrap())
         .collect();
+    let mut sorted_seeds: Vec<&(&str, &str)> = SEEDED_TYPES.iter().collect();
+    sorted_seeds.sort_by_key(|(_, libelle)| libelle.to_lowercase());
+    let expected: Vec<&str> = sorted_seeds.iter().map(|(code, _)| *code).collect();
     assert_eq!(
-        codes,
-        vec![
-            "contrat",
-            "avenant",
-            "justificatif",
-            "diplome",
-            "facture",
-            "devis",
-            "attestation",
-            "bulletin_salaire",
-            "certificat",
-            "piece_identite",
-            "rib",
-            "courrier",
-            "assurance",
-            "autre",
-            "attestation-toggle",
-        ],
-        "actifs d'abord (sort_order), inactif en dernier : {codes:?}"
+        &codes[..14],
+        expected.as_slice(),
+        "actifs d'abord en ordre alpha, inactif en dernier : {codes:?}"
     );
+    assert_eq!(codes[14], "attestation-toggle", "inactif en dernier");
     assert_eq!(items[14]["actif"], false, "{list}");
 
     state.pool.close().await;

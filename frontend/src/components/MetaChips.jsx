@@ -1,9 +1,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Sparkles } from 'lucide-react'
 
 // Étiquettes de métadonnées sur la ligne document (design 2026-11-30-
-// ia-en-direct, choix Visual Companion : style bleu « IA », ≤ 3 étiquettes
+// ia-en-direct, choix Visual Companion : style bleu, ≤ 3 étiquettes
 // puis « +N ») : nom du champ visible, VALEUR en infobulle au survol ET au
 // focus. L'infobulle est portée au body via createPortal + position fixed
 // calculée : un tooltip CSS absolu serait CLIPPÉ par le wrapper
@@ -12,13 +11,17 @@ import { Sparkles } from 'lucide-react'
 // bouton) : le clic traverse le garde `closest('button, …')` de la ligne et
 // ouvre le viewer, où DocumentMetaPanel liste tous les champs.
 //
+// Design 2026-11-30-refonte-vues-ged : les étiquettes vivent dans leur
+// colonne « Métadonnées » dédiée (plus dans la colonne Type) et ne portent
+// plus d'icône d'origine IA — la provenance IA se lit sur le dot du badge
+// type et le badge « ✦ IA » du panneau viewer (DocumentMetaPanel).
+//
 // Ordre d'affichage : miroir exact de DocumentMetaPanel.jsx — clés du
 // meta_schema du type d'abord (ordre du schéma), extras (clés hors schéma
-// posées manuellement) ensuite. Étincelle sur les clés ∈ aiMetaKeys
-// (écrites par le job IA — même code couleur que le badge ✦ IA du panneau).
-// Apparition animée .ged-chip-in à l'installation du nœud DOM (opacity +
-// transform uniquement) : une clé qui apparaît après un tour de polling
-// s'anime, les re-rendus suivants non (React conserve le nœud).
+// posées manuellement) ensuite. Apparition animée .ged-chip-in à
+// l'installation du nœud DOM (opacity + transform uniquement) : une clé qui
+// apparaît après un tour de polling s'anime, les re-rendus suivants non
+// (React conserve le nœud).
 const MAX_VISIBLE = 3
 
 const isObjectMap = (value) =>
@@ -38,7 +41,7 @@ function orderedEntries(doc, types) {
   return { metadata, labels, orderedKeys }
 }
 
-function Chip({ label, value, isAi }) {
+function Chip({ label, value }) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef(null)
   const tipRef = useRef(null)
@@ -82,7 +85,6 @@ function Chip({ label, value, isAi }) {
           if (event.key === 'Escape') setOpen(false)
         }}
       >
-        {isAi && <Sparkles size={10} className="hub-icon" aria-hidden="true" />}
         <span className="ged-meta-chip-label">{label}</span>
       </span>
       {open &&
@@ -101,7 +103,7 @@ function Chip({ label, value, isAi }) {
   )
 }
 
-export default function MetaChips({ doc, types = [] }) {
+export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE }) {
   const { metadata, labels, orderedKeys } = orderedEntries(doc, types)
   // Valeurs null/' ' = information absente (contrat job IA « mets null,
   // n'invente rien ») : pas d'étiquette vide.
@@ -110,10 +112,7 @@ export default function MetaChips({ doc, types = [] }) {
     .filter((entry) => entry.value !== null && entry.value !== undefined && entry.value !== '')
   if (entries.length === 0) return null
 
-  const aiKeys = new Set(
-    (Array.isArray(doc.aiMetaKeys) ? doc.aiMetaKeys : []).filter((k) => typeof k === 'string'),
-  )
-  const visible = entries.slice(0, MAX_VISIBLE)
+  const visible = entries.slice(0, maxVisible)
   const hiddenCount = entries.length - visible.length
 
   return (
@@ -123,7 +122,6 @@ export default function MetaChips({ doc, types = [] }) {
           key={entry.key}
           label={entry.label}
           value={String(entry.value)}
-          isAi={aiKeys.has(entry.key)}
         />
       ))}
       {hiddenCount > 0 && (
