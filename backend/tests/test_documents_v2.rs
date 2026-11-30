@@ -630,3 +630,144 @@ async fn put_retention_prolongation() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 3 (design 2026-11-30) — PUT : éviction ciblée `ai_meta_keys` (une
+// édition humaine retire EXACTEMENT la/les clés modifiées) + hook sync
+// Meili sur changement réel de titre/dates/metadata (revue builder Q1 :
+// sans lui, « ACME corrigé à la main » restait introuvable).
+// ---------------------------------------------------------------------------
+
+/// Fixture : doc TYPÉ uploadé via l'API puis `ai_meta_keys`/`metadata`
+/// posés en SQL (l'API n'écrit jamais ai_meta_keys — suivi réservé à
+/// l'IA et au backfill 010).
+async fn seed_ai_doc(ctx: &Ctx) -> String {
+    let (status, body) = upload_one(&ctx, "facture-ia.pdf", b"facture", None).await;
+    assert_eq!(status, 201, "{body}");
+    let id = body["items"][0]["id"].as_str().expect("id").to_string();
+    sqlx::query(
+        "UPDATE documents SET metadata = $2::jsonb, ai_meta_keys = $3::jsonb, \
+         ai_meta_suggested = TRUE WHERE id = $1",
+    )
+    .bind(&id)
+    .bind(r#"{"fournisseur": "ACME", "montant": "100"}"#)
+    .bind(r#"["titre", "date_debut", "fournisseur", "montant"]"#)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("seed ai_meta_keys");
+    id
+}
+
+/// `ai_meta_keys` du document, en SET de strings (ordre sans contrat).
+async fn ai_keys_of(ctx: &Ctx, id: &str) -> std::collections::BTreeSet<String> {
+    let (v,): (Value,) = sqlx::query_as("SELECT ai_meta_keys FROM documents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture ai_meta_keys");
+    v.as_array()
+        .expect("tableau")
+        .iter()
+        .map(|k| k.as_str().expect("string").to_string())
+        .collect()
+}
+
+/// Nombre de jobs `sync` du document.
+async fn sync_jobs_of(ctx: &Ctx, id: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("compte jobs sync");
+    n
+}
+
+#[tokio::test]
+async fn put_metadata_edit_evicts_only_changed_keys() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let id = seed_ai_doc(&ctx).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            // fournisseur CHANGE, montant identique : seule « fournisseur »
+            // est évitée (« montant » garde son badge).
+            Some(json!({"metadata": {"fournisseur": "ACME SAS", "montant": "100"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let keys = ai_keys_of(&ctx, &id).await;
+    assert_eq!(
+        keys,
+        ["titre", "date_debut", "montant"].into_iter().map(String::from).collect(),
+        "fournisseur modifié → éviction ciblée, autres clés intactes"
+    );
+    assert_eq!(sync_jobs_of(&ctx, &id).await, 1, "UN job sync enfilé");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_title_edit_evicts_titre_only() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let id = seed_ai_doc(&ctx).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Titre humain"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let keys = ai_keys_of(&ctx, &id).await;
+    assert_eq!(
+        keys,
+        ["date_debut", "fournisseur", "montant"].into_iter().map(String::from).collect(),
+        "titre modifié → « titre » seul retiré, metadata intactes"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_notes_only_touches_nothing() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let id = seed_ai_doc(&ctx).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{id}"),
+            Some(&ctx.manager),
+            Some(json!({"notes": "lecture"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let keys = ai_keys_of(&ctx, &id).await;
+    assert_eq!(
+        keys,
+        ["titre", "date_debut", "fournisseur", "montant"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        "notes seules : ai_meta_keys INTACT (dirty-tracking)"
+    );
+    assert_eq!(sync_jobs_of(&ctx, &id).await, 0, "aucun job sync (rien changé)");
+
+    ctx.teardown().await;
+}

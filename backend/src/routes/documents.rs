@@ -2279,6 +2279,45 @@ async fn update_document(
     // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
     // absent = inchangé (miroir `dual_option` du type lui-même).
     let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
+    // Éviction ciblée `ai_meta_keys` (migration 010, design 2026-11-30) :
+    // une édition humaine retire EXACTEMENT les clés qu'elle modifie
+    // (dual_option : champ ABSENT = inchangé = aucune clé touchée ; valeur
+    // identique renvoyée = rien retiré non plus). Metadata : toute clé
+    // dont la valeur diffère ou disparaît — une clé AJOUTÉE par l'humain
+    // ne retire rien (elle n'était pas IA).
+    let titre_changed = matches!(&input.titre, Some(Some(t)) if *t != row.titre);
+    let date_debut_changed = input.date_debut.is_some() && date_debut != row.date_debut;
+    let date_fin_changed = input.date_fin.is_some() && date_fin != row.date_fin;
+    let mut ai_keys = row.ai_meta_keys.clone();
+    if let Some(arr) = ai_keys.as_array_mut() {
+        if titre_changed {
+            arr.retain(|k| k.as_str() != Some("titre"));
+        }
+        if date_debut_changed {
+            arr.retain(|k| k.as_str() != Some("date_debut"));
+        }
+        if date_fin_changed {
+            arr.retain(|k| k.as_str() != Some("date_fin"));
+        }
+        if metadata_changed {
+            if let (Some(old), Some(new)) = (
+                row.metadata.as_ref().and_then(Value::as_object),
+                metadata.as_ref().and_then(Value::as_object),
+            ) {
+                let diff: Vec<String> = old
+                    .keys()
+                    .chain(new.keys())
+                    .filter(|k| old.get(*k) != new.get(*k))
+                    .cloned()
+                    .collect();
+                arr.retain(|k| {
+                    k.as_str()
+                        .map(|s| !diff.contains(&s.to_string()))
+                        .unwrap_or(true)
+                });
+            }
+        }
+    }
     // ext_* (Task 2) : les 5 colonnes écrites ENSEMBLE (CHECK 003 tout-ou-
     // rien) — détachement = 5×NULL ; absent = valeurs du document inchangées.
     let (new_ext_source, new_ext_kind_col, new_ext_id_col, new_ext_nom_col, new_ext_prenom_col) =
@@ -2303,7 +2342,8 @@ async fn update_document(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
          ai_suggested = $10, ext_source = $11, ext_kind = $12, ext_id = $13, \
-         ext_nom = $14, ext_prenom = $15, ai_meta_suggested = $16, updated_at = NOW() \
+         ext_nom = $14, ext_prenom = $15, ai_meta_suggested = $16, \
+         ai_meta_keys = $17, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -2322,6 +2362,7 @@ async fn update_document(
     .bind(&new_ext_nom_col)
     .bind(&new_ext_prenom_col)
     .bind(ai_meta_suggested)
+    .bind(&ai_keys)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {
@@ -2374,6 +2415,25 @@ async fn update_document(
     if new_type_id != row.type_id || new_ext.is_some() {
         if let Err(err) = enqueue_search_reindex(&state.pool, &doc_id).await {
             error!("❌ Enqueue réindexation après PUT ({doc_id}) : {err}");
+        }
+    }
+
+    // Hook sync Meili (revue builder Q1, design 2026-11-30) : une édition
+    // humaine de titre/dates/metadata doit être VUE par la recherche (job
+    // `sync` seul — pas de réextraction, le texte n'a pas changé ; miroir
+    // de l'enfilement post-écriture de `ai.rs`). Sans lui, « ACME corrigé
+    // à la main » restait introuvable jusqu'au prochain reindex.
+    if titre_changed || date_debut_changed || date_fin_changed || metadata_changed {
+        let sync_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+        )
+        .bind(&sync_job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue sync après PUT ({doc_id}) : {err}");
         }
     }
 
