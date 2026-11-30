@@ -1,3 +1,37 @@
+## [0.16.0] - 30 novembre 2026
+
+### ⚡ Panneau métadonnées viewer (badges IA par champ) + métadonnées cherchables
+
+- **Panneau lecture seule** sous la prévisualisation du viewer : fiche
+  (titre/dates) + champs `metadata` dans l'ordre du `meta_schema` du
+  type (libellés du schéma, fallback clé brute hors schéma), états vides
+  distincts (typé sans schéma / sans type / aucune valeur). Bouton
+  « Modifier » (manager) rouvrant le dialogue d'édition existant ancré
+  « métadonnées ». Données via `GET /api/documents/{id}` (jamais les
+  hits Meili) ; invalidation `['document']` du dialogue → refresh
+  automatique du panneau après sauvegarde.
+- **Suivi d'origine IA par champ** : colonne `documents.ai_meta_keys`
+  (migrations 010 + 011). `extract_meta` marque chaque clé écrite DANS
+  le même UPDATE gardé (atomicité gratuite) ; un PUT humain évique
+  EXACTEMENT les clés modifiées (titre/dates par champ, metadata par
+  diff clé à clé, vidage → toutes les anciennes clés). **Pas de
+  backfill** (revue finale : l'upload est un troisième écrivain —
+  aucune valeur du corpus pré-010 n'est prouvée IA ; anti-goal
+  « jamais de badge IA sur une valeur humaine »). Badge « ✦ IA » =
+  fond primaire doux ; absence de badge = valeur humaine (code
+  couleur, design 2026-11-30 §12).
+- **Indexation Meili des métadonnées** (recherche globale) : `metadata`
+  poussé dans le doc indexé + `searchableAttributes` += « metadata »
+  (Meili aplatit les objets imbriqués — aucun couplage au schéma des
+  types) ; `metadata` JAMAIS renvoyée dans les hits (garde G2
+  inchangée). Sync Meili sur édition humaine titre/dates/metadata
+  (job `sync` seul — pas de réextraction). Repli SQL dégradé inchangé
+  (q ne cherche pas metadata — miroir text_content).
+- Tests : 238 verts (pins settings/payload/hits, éviction ciblée,
+  vidage→réaddition, metadata identique, sync PUT, migrations
+  010/011) ; validé en atelier sur clone DB réel (migrations rejouées
+  + corpus, settings Meili live, bundle frontend).
+
 ## [0.15.0] - 30 novembre 2026
 
 ### ⚡ IA vision sans OCR — classification et métadonnées sur les scans
