@@ -222,6 +222,10 @@ pub struct DocumentRow {
     /// Type posé par la classification IA v1 (migration 007) — `true`
     /// jusqu'à la première modification humaine du type (PUT).
     pub ai_suggested: bool,
+    /// Titre/dates/métadonnées posés par le job IA `meta` (migration 009,
+    /// design 2026-11-29) — `true` jusqu'à la première modification humaine
+    /// du champ concerné (PUT).
+    pub ai_meta_suggested: bool,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
@@ -235,6 +239,7 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, 
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
+     d.ai_meta_suggested, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
@@ -279,6 +284,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "type_code": row.type_code,
         "type_libelle": row.type_libelle,
         "aiSuggested": row.ai_suggested,
+        "aiMetaSuggested": row.ai_meta_suggested,
     })
 }
 
@@ -2241,7 +2247,28 @@ async fn update_document(
     let date_fin = new_date_fin.unwrap_or(row.date_fin);
     let status = input.status.clone().flatten().unwrap_or(row.status.clone());
     let retention_until = new_retention_until.unwrap_or(row.retention_until);
+    // Flag IA meta (Task 3, design 2026-11-29) : titre/dates PRÉSENTS =
+    // voulus (dual_option — le front ne renvoie que les champs réellement
+    // modifiés, dirty-tracking miroir retention_until) → flag tombé ;
+    // metadata présent ET ≠ stockée → flag tombé (le front renvoie
+    // TOUJOURS metadata : sans la comparaison JSONB, toute sauvegarde —
+    // notes seules incluses — ferait tomber le flag) ; sinon inchangé
+    // (miroir `ai_suggested`).
+    let metadata_changed = new_metadata.is_some()
+        && match &new_metadata {
+            Some(value) => *value != row.metadata,
+            None => false,
+        };
     let metadata = new_metadata.unwrap_or(row.metadata.clone());
+    let ai_meta_suggested = if input.titre.is_some()
+        || input.date_debut.is_some()
+        || input.date_fin.is_some()
+        || metadata_changed
+    {
+        false
+    } else {
+        row.ai_meta_suggested
+    };
     // Flag IA v1 : TOUTE modification humaine du type (changement ou
     // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
     // absent = inchangé (miroir `dual_option` du type lui-même).
@@ -2270,7 +2297,7 @@ async fn update_document(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
          ai_suggested = $10, ext_source = $11, ext_kind = $12, ext_id = $13, \
-         ext_nom = $14, ext_prenom = $15, updated_at = NOW() \
+         ext_nom = $14, ext_prenom = $15, ai_meta_suggested = $16, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -2288,6 +2315,7 @@ async fn update_document(
     .bind(&new_ext_id_col)
     .bind(&new_ext_nom_col)
     .bind(&new_ext_prenom_col)
+    .bind(ai_meta_suggested)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {

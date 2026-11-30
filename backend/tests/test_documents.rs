@@ -45,10 +45,11 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 25 clés exactes (colonnes documents exposées +
+/// DocumentItem : 26 clés exactes (colonnes documents exposées +
 /// search_status/retention_until/metadata v2 Task 4 + identité externe
 /// Task 5 : extKind/extId/extNom/extPrenom/personName — camelCase, miroir
-/// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007)
+/// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007
+/// + aiMetaSuggested IA v2 migration 009, design 2026-11-29 Task 3)
 /// — `stored_path` JAMAIS exposé, `person_id`/`person_*` du JOIN persons
 /// disparus (shape unique, Tasks 8/10/11/12).
 fn assert_document_item_shape(item: &Value) {
@@ -58,6 +59,7 @@ fn assert_document_item_shape(item: &Value) {
     assert_eq!(
         keys,
         vec![
+            "aiMetaSuggested",
             "aiSuggested",
             "created_at",
             "date_debut",
@@ -86,7 +88,7 @@ fn assert_document_item_shape(item: &Value) {
         ],
         "shape DocumentItem exacte : {item}"
     );
-    assert_eq!(obj.len(), 25, "set de clés épinglé (aucune extra) : {item}");
+    assert_eq!(obj.len(), 26, "set de clés épinglé (aucune extra) : {item}");
     assert!(
         obj.get("stored_path").is_none(),
         "stored_path jamais exposé : {item}"
@@ -2388,6 +2390,136 @@ async fn put_identity_unchanged_when_absent() {
     assert_eq!(body["extKind"], "client", "{body}");
     assert_eq!(body["extId"], "42", "{body}");
     assert_eq!(body["personName"], "DUPONT Eve", "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 (design 2026-11-29-ged-corrections-ia-liste) — ai_meta_suggested :
+// exposé dans DocumentItem (aiMetaSuggested) ; chute sur PUT quand le champ
+// concerné CHANGE VRAIMENT — titre/dates présents = voulus (dual_option,
+// le front ne renvoie que les champs modifiés) ; metadata présente ET
+// ≠ stockée (le front renvoie TOUJOURS metadata : sans comparaison JSONB,
+// toute sauvegarde ferait tomber le flag).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ai_meta_flag_exposed_and_drop_semantics() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    // Prérequis : état laissé par le job `meta` (Task 5) — flag TRUE +
+    // métadonnées suggérées.
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE, metadata = $2 WHERE id = $1")
+        .bind(&doc_id)
+        .bind(json!({"mois": "janvier"}))
+        .execute(&ctx.state.pool)
+        .await
+        .expect("setup flag");
+
+    // GET expose le flag.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], true, "{body}");
+
+    // PUT metadata IDENTIQUE → flag reste TRUE (aucun champ changé).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": {"mois": "janvier"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], true, "metadata identique : {body}");
+
+    // PUT metadata DIFFÉRENTE → flag FALSE.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": {"mois": "février"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "metadata changée : {body}");
+
+    // Reset flag → PUT titre PRÉSENT (même contenu) → flag FALSE
+    // (présence = intention, dual_option).
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Doc 42"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "titre présent : {body}");
+
+    // Reset flag → PUT date PRÉSENTE (null = remise à NULL) → flag FALSE.
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"date_debut": serde_json::Value::Null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "date présente : {body}");
+
+    // Reset flag → PUT notes seule → flag INCHANGÉ (TRUE).
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"notes": "rien à voir avec le titre"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiMetaSuggested"], true,
+        "notes seules : flag inchangé : {body}"
+    );
 
     ctx.teardown().await;
 }
