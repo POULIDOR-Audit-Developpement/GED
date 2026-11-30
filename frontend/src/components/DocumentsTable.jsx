@@ -53,8 +53,16 @@ function renderSnippet(snippet) {
 /// (désactivés = « bientôt disponible » historique conservé pour les deux
 /// boutons primaires uniquement).
 export function menuEntries(doc, handlers) {
-  const { canWrite, onVersions, onToggleStatus, onShare, onDelete } = handlers
+  const { canWrite, onVersions, onToggleStatus, onShare, onDelete, onDownload, onEdit } = handlers
   const entries = []
+  // Mode compact (viewer) : Télécharger et Modifier rejoignent le menu en
+  // tête — plus de boutons inline dans la ligne (retour utilisateur 30/11).
+  if (onDownload) {
+    entries.push({ Icon: Download, label: 'Télécharger', onClick: () => onDownload(doc) })
+  }
+  if (canWrite && onEdit) {
+    entries.push({ Icon: Pencil, label: 'Modifier', onClick: () => onEdit(doc) })
+  }
   if (canWrite && onVersions) {
     entries.push({ Icon: History, label: 'Versions / avenants', onClick: () => onVersions(doc) })
   }
@@ -76,7 +84,7 @@ export function menuEntries(doc, handlers) {
 
 /// Popover du menu « … » — sans lib : état local, fermeture clic-extérieur
 /// (mousedown) et Échap, tokens HUBCSS (styles dans styles/index.css).
-function ActionsMenu({ entries, label = 'Autres actions' }) {
+function ActionsMenu({ entries, label = 'Autres actions', title = 'Autres actions' }) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef(null)
 
@@ -105,7 +113,7 @@ function ActionsMenu({ entries, label = 'Autres actions' }) {
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
-        title="Autres actions"
+        title={title}
         onClick={() => setOpen((value) => !value)}
       >
         <MoreHorizontal size={14} />
@@ -363,7 +371,17 @@ export default function DocumentsTable({
               if (onView && isViewableDocument(doc)) onView(doc)
               else onOpen?.(doc)
             }
-            const entries = menuEntries(doc, { canWrite, onVersions, onToggleStatus, onShare, onDelete })
+            const entries = compact
+              ? menuEntries(doc, {
+                  canWrite,
+                  onVersions,
+                  onToggleStatus,
+                  onShare,
+                  onDelete,
+                  onDownload: onDownload ? () => onDownload(doc) : undefined,
+                  onEdit: onEdit ? () => onEdit(doc) : undefined,
+                })
+              : menuEntries(doc, { canWrite, onVersions, onToggleStatus, onShare, onDelete })
             return (
               <tr
                 key={doc.id}
@@ -470,10 +488,13 @@ export default function DocumentsTable({
                   {doc.date_fin ? (
                     <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
                       {formatDate(doc.date_fin)}
-                      {overdue && (
+                      {/* Mode compact (viewer) : badges d'alerte retirés — la
+                         date seule, densité maximale (retour utilisateur
+                         30/11) ; visibles en mode normal et dans le panneau. */}
+                      {!compact && overdue && (
                         <span className="hub-badge hub-badge-danger">En retard</span>
                       )}
-                      {!overdue && days !== null && days <= 30 && (
+                      {!compact && !overdue && days !== null && days <= 30 && (
                         <span className="hub-badge hub-badge-warning">J-{days}</span>
                       )}
                     </span>
@@ -542,15 +563,20 @@ export default function DocumentsTable({
                 </td>
                 <td className="ged-col-actions" onClick={(event) => event.stopPropagation()}>
                   <div style={{ display: 'flex', gap: 'var(--hub-space-1)', alignItems: 'center' }}>
-                    <button
-                      type="button"
-                      className="hub-button hub-button-secondary hub-button--sm"
-                      aria-label={`Télécharger ${doc.titre}`}
-                      {...actionProps(onDownload ? () => onDownload(doc) : undefined, 'Télécharger')}
-                    >
-                      <Download size={14} />
-                    </button>
-                    {canWrite && (
+                    {/* Mode compact (viewer) : TOUTES les actions dans le menu
+                        « … » (Télécharger et Modifier en tête) — une seule
+                        icône par ligne (retour utilisateur 30/11). */}
+                    {!compact && (
+                      <button
+                        type="button"
+                        className="hub-button hub-button-secondary hub-button--sm"
+                        aria-label={`Télécharger ${doc.titre}`}
+                        {...actionProps(onDownload ? () => onDownload(doc) : undefined, 'Télécharger')}
+                      >
+                        <Download size={14} />
+                      </button>
+                    )}
+                    {canWrite && !compact && (
                       <button
                         type="button"
                         className="hub-button hub-button-secondary hub-button--sm"
@@ -560,8 +586,12 @@ export default function DocumentsTable({
                         <Pencil size={14} />
                       </button>
                     )}
-                    {canWrite && (
-                      <ActionsMenu entries={entries} label={`Autres actions pour ${doc.titre}`} />
+                    {(canWrite || compact) && (
+                      <ActionsMenu
+                        entries={entries}
+                        label={compact ? `Actions pour ${doc.titre}` : `Autres actions pour ${doc.titre}`}
+                        title={compact ? 'Actions' : 'Autres actions'}
+                      />
                     )}
                   </div>
                 </td>

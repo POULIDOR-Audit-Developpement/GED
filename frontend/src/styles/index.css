@@ -389,13 +389,15 @@
 }
 
 /* Design 2026-11-30-refonte-vues-ged : en split view LARGE seulement,
-   les colonnes secondaires (Rétention, Indexation) cèdent leur place pour
-   que les actions restent sur une ligne — ces infos restent visibles dans
-   le panneau DocumentMetaPanel du viewer. Empilement (< 820 px) : les
-   colonnes reviennent, la liste est pleine largeur. */
+   les colonnes secondaires cèdent leur place — Rétention, Indexation puis
+   Statut (retour utilisateur 30/11 : plus de badges en compact) — pour
+   que les actions restent accessibles. Ces infos restent visibles dans le
+   panneau DocumentMetaPanel du viewer et hors viewer. Empilement
+   (< 820 px) : les colonnes reviennent, la liste est pleine largeur. */
 @media (min-width: 821px) {
   .ged-viewer-split .ged-col-retention,
-  .ged-viewer-split .ged-col-indexation {
+  .ged-viewer-split .ged-col-indexation,
+  .ged-viewer-split .ged-col-statut {
     display: none;
   }
 }
@@ -412,23 +414,19 @@
   }
 
   .ged-viewer-split .ged-col-type {
-    width: 12%;
+    width: 14%;
   }
 
   .ged-viewer-split .ged-col-meta {
-    width: 15%;
+    width: 18%;
   }
 
   .ged-viewer-split .ged-col-echeance {
-    width: 13%;
-  }
-
-  .ged-viewer-split .ged-col-statut {
-    width: 8%;
+    width: 14%;
   }
 
   .ged-viewer-split .ged-col-actions {
-    width: 19%;
+    width: 10%;
   }
 
   .ged-viewer-split .ged-doc-title,
@@ -444,8 +442,7 @@
     max-width: 100%;
   }
 
-  .ged-viewer-split .ged-type-line .hub-badge,
-  .ged-viewer-split .ged-col-statut .hub-badge {
+  .ged-viewer-split .ged-type-line .hub-badge {
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;
