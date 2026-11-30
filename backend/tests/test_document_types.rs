@@ -103,6 +103,7 @@ async fn list_document_types_seeds_ordered() {
             "domain",
             "id",
             "libelle",
+            "meta_schema",
             "retention_years",
             "sort_order"
         ],
@@ -1246,6 +1247,168 @@ async fn seed_catalogue_elargi() {
             "{code} : rétention NULL (jamais purgée) : {item}"
         );
     }
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+// ---------------------------------------------------------------------------
+// meta_schema (design 2026-11-29-ged-corrections-ia-liste, Task 1) — champs
+// de métadonnées suggérés par type. NULL = pas de champs suggérés ; valeur =
+// tableau [{key ≤64, label non vide, kind ∈ text|number|date}] (422 sinon,
+// clé dupliquée → 422). PUT : absent = inchangé, null = NULL (dual_option,
+// miroir retention_years).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn meta_schema_roundtrip_and_validation() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    // POST avec meta_schema valide → persisté et exposé tel quel.
+    let schema = json!([
+        {"key": "mois", "label": "Mois", "kind": "text"},
+        {"key": "net_a_payer", "label": "Net à payer", "kind": "number"},
+    ]);
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta",
+                "libelle": "Type meta",
+                "applies_to": "both",
+                "meta_schema": schema,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["meta_schema"], schema, "{body}");
+
+    // GET (admin) → meta_schema lu depuis la base.
+    let (status, body) = serve(
+        router.clone(),
+        request("GET", "/api/document-types", Some(&admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let item = body
+        .as_array()
+        .expect("tableau")
+        .iter()
+        .find(|t| t["code"] == "t-meta")
+        .expect("type t-meta présent");
+    assert_eq!(item["meta_schema"], schema, "{item}");
+
+    // POST clé vide → 422.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta-bad-key",
+                "libelle": "Type meta",
+                "applies_to": "both",
+                "meta_schema": [{"key": "", "label": "Mois", "kind": "text"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // POST kind invalide → 422.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta-bad-kind",
+                "libelle": "Type meta",
+                "applies_to": "both",
+                "meta_schema": [{"key": "mois", "label": "Mois", "kind": "money"}],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // POST clé dupliquée → 422.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta-dup",
+                "libelle": "Type meta",
+                "applies_to": "both",
+                "meta_schema": [
+                    {"key": "mois", "label": "Mois", "kind": "text"},
+                    {"key": "mois", "label": "Mois bis", "kind": "text"},
+                ],
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // PUT sans meta_schema → inchangé (dual_option) ; PUT null → NULL.
+    let type_id: String =
+        sqlx::query_scalar("SELECT id FROM document_types WHERE code = 't-meta'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("type t-meta");
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{type_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta",
+                "libelle": "Type meta (édité)",
+                "applies_to": "both",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["meta_schema"], schema, "absent = inchangé : {body}");
+
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{type_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "t-meta",
+                "libelle": "Type meta (édité)",
+                "applies_to": "both",
+                "meta_schema": serde_json::Value::Null,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["meta_schema"].is_null(),
+        "null = NULL (pas de champs suggérés) : {body}"
+    );
 
     state.pool.close().await;
     teardown_db(&db.name).await;

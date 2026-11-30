@@ -141,9 +141,12 @@ impl GedSettings {
             meili_timeout_ms: get_or_parse(&lookup, "MEILI_TIMEOUT_MS", 2000),
             ged_ai_enabled: get_or(&lookup, "GED_AI_ENABLED", "0") != "0",
             ged_ai_url: get_or(&lookup, "GED_AI_URL", "http://ai:11434"),
-            ged_ai_model: get_or(&lookup, "GED_AI_MODEL", "qwen2.5:3b-instruct"),
+            // v2 (design 2026-11-29-ged-corrections-ia-liste) : modèle 7B
+            // vision (6 Go, qwen2.5vl:7b — déjà tiré dans le conteneur `ai`)
+            // + fenêtre texte élargie (classification + job `meta`).
+            ged_ai_model: get_or(&lookup, "GED_AI_MODEL", "qwen2.5vl:7b"),
             ged_ai_timeout_ms: get_or_parse(&lookup, "GED_AI_TIMEOUT_MS", 10_000),
-            ged_ai_max_text_bytes: get_or_parse(&lookup, "GED_AI_MAX_TEXT_BYTES", 4_000),
+            ged_ai_max_text_bytes: get_or_parse(&lookup, "GED_AI_MAX_TEXT_BYTES", 8_000),
         }
     }
 }
@@ -167,4 +170,21 @@ where
     lookup(key)
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Défauts IA v2 (design 2026-11-29-ged-corrections-ia-liste, Task 1) :
+    //! modèle 7B vision (6 Go, déjà tiré dans le conteneur `ai`) + fenêtre
+    //! texte élargie (prompt classification + job `meta`).
+
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn ai_defaults_are_v2() {
+        let ged = GedSettings::from_map(&BTreeMap::new());
+        assert_eq!(ged.ged_ai_model, "qwen2.5vl:7b");
+        assert_eq!(ged.ged_ai_max_text_bytes, 8_000);
+    }
 }
