@@ -149,6 +149,7 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
     let read = Router::new()
         .route("/api/documents", get(list_documents))
         .route("/api/documents/stats", get(documents_stats))
+        .route("/api/documents/ai-progress", get(ai_progress))
         .route("/api/documents/search", get(search_documents))
         .route("/api/documents/{id}", get(document_detail))
         .route("/api/documents/{id}/versions", get(document_versions))
@@ -1847,6 +1848,46 @@ async fn documents_stats(
     {
         Ok((total,)) => Json(json!({ "total": total })).into_response(),
         Err(err) => db_error("Statistiques documents", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/documents/ai-progress — ticker temps réel global (user)
+// ---------------------------------------------------------------------------
+
+/// Ticker « IA en direct » global (design 2026-12-01-ai-ticker) : 3
+/// scalaires minuscules que le front compare (`useAiProgress`) pour
+/// invalider ses queries — TOUTE écriture sur les documents (pipeline IA,
+/// édition humaine, autre utilisateur) fait bouger la signature, sans
+/// jamais recharger la page. Aucune donnée document dans la réponse :
+/// garde G2 (metadata jamais dans les réponses compactes) intact.
+/// Cadence adaptative côté front : 1 s tant qu'un job est en vol, 3 s au
+/// repos (pause onglet masqué — TanStack).
+async fn ai_progress(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+    let _ = guard.payload(); // auth portée par route_layer — aucun scope métier ici
+    match sqlx::query_as::<
+        _,
+        (
+            i64,
+            Option<chrono::DateTime<Utc>>,
+            Option<chrono::DateTime<Utc>>,
+        ),
+    >(
+        "SELECT \
+           (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','running')), \
+           (SELECT MAX(updated_at) FROM jobs), \
+           (SELECT MAX(updated_at) FROM documents)",
+    )
+    .fetch_one(&state.pool)
+    .await
+    {
+        Ok((in_flight, last_job_change, last_doc_change)) => Json(json!({
+            "in_flight": in_flight,
+            "last_job_change": last_job_change,
+            "last_doc_change": last_doc_change,
+        }))
+        .into_response(),
+        Err(err) => db_error("Ticker ai-progress", err),
     }
 }
 
