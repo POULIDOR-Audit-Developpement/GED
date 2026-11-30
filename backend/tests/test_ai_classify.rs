@@ -33,14 +33,16 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 
 /// Task 1 — défauts `GED_AI_*` : OFF par défaut (seul `"1"` active), URL/
 /// modèle/timeout/extrait conformes au design ; `GED_AI_ENABLED=1` active.
+/// IA v2 (design 2026-11-29-ged-corrections-ia-liste, Task 1) : modèle
+/// 7B vision `qwen2.5vl:7b` par défaut + fenêtre texte 8000.
 #[test]
 fn settings_defaults_ai_off() {
     let d = GedSettings::defaults();
     assert!(!d.ged_ai_enabled);
     assert_eq!(d.ged_ai_url, "http://ai:11434");
-    assert_eq!(d.ged_ai_model, "qwen2.5:3b-instruct");
+    assert_eq!(d.ged_ai_model, "qwen2.5vl:7b");
     assert_eq!(d.ged_ai_timeout_ms, 10_000);
-    assert_eq!(d.ged_ai_max_text_bytes, 4_000);
+    assert_eq!(d.ged_ai_max_text_bytes, 8_000);
     let on = GedSettings::from_map(&common::map(&[("GED_AI_ENABLED", "1")]));
     assert!(on.ged_ai_enabled);
 }

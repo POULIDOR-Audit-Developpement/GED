@@ -207,7 +207,7 @@ services:
       # défaut. Le conteneur ai n'existe QUE sous le profil compose "ai".
       - GED_AI_ENABLED=${GED_AI_ENABLED:-0}
       - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
-      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5:3b-instruct}
+      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5vl:7b}
       - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
       - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
     volumes:
@@ -327,7 +327,7 @@ services:
       # défaut. Le conteneur ai n'existe QUE sous le profil compose "ai".
       - GED_AI_ENABLED=${GED_AI_ENABLED:-0}
       - GED_AI_URL=${GED_AI_URL:-http://ai:11434}
-      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5:3b-instruct}
+      - GED_AI_MODEL=${GED_AI_MODEL:-qwen2.5vl:7b}
       - GED_AI_TIMEOUT_MS=${GED_AI_TIMEOUT_MS:-10000}
       - GED_AI_MAX_TEXT_BYTES=${GED_AI_MAX_TEXT_BYTES:-4000}
     volumes:
