@@ -1,19 +1,26 @@
-import { useMemo, useState } from 'react'
-import { Plus, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, Unlink, UserRound, X } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatDate, formatDateTime, todayISO } from '../lib/format.js'
+import PersonSearchField from './PersonSearchField.jsx'
 
 // Édition des métadonnées d'un document — PUT /api/documents/{id}
 // {titre?, date_debut?, date_fin?, notes?, type_id?, status?,
-//  retention_until?, metadata?} (v2 Task 10).
+//  retention_until?, metadata?, ext_kind?, ext_id?} (v2 Task 10 + Task 6
+// design 2026-11-29-ged-corrections-ia-liste).
 //
-// Identité (Task 9, plan 2026-11-22-ged-identities-ged-am) : le PUT
-// n'accepte PLUS le rattachement — l'identité externe se gère au dépôt
-// (PersonSearchField → ext_kind/ext_id) ou par versioning. Elle est
-// affichée EN LECTURE SEULE depuis l'item (personName/extKind, clés
-// camelCase v1 ; hits /search : person_name/ext_kind en snake_case) et le
-// sélecteur de type est filtré par ce kind pour prévenir l'erreur 422
-// « Type incohérent ».
+// Identité (Task 9, plan 2026-11-22-ged-identities-ged-am, EXTENDUE Task 6
+// 2026-11-29) : le rattachement est désormais MODIFIABLE ici —
+// PersonSearchField (recherche proxy-metier, résolution serveur fail-closed)
+// + carte identité + bouton « Détacher » (miroir DocumentUpload) ; le
+// sélecteur de type se refiltre en direct sur le kind EFFECTIF (général →
+// types « tous » uniquement) pour prévenir l'erreur 422 « Type incohérent ».
+// Dirty-tracking titre/dates (Task 6) : seuls les champs réellement
+// modifiés partent au PUT — le serveur fait tomber `ai_meta_suggested` sur
+// présence (dual_option) ; un renvoi systématique ferait tomber le flag
+// sans modification (metadata, elle, part toujours : le serveur compare
+// les valeurs JSONB). Prop `initialSection="metadata"` (menu contextuel,
+// Task 10) : ouvre le dialogue ancré sur la section métadonnées.
 //
 // Sémantique backend (dual_option) : champ ABSENT = inchangé, null = remis à
 // NULL. Le formulaire envoie donc null (jamais "") pour les dates vides —
@@ -79,7 +86,18 @@ const plusOneYearISO = (baseISO) => {
   return `${base.getFullYear()}-${month}-${day}`
 }
 
-export default function DocumentEditDialog({ doc, types = [], onClose }) {
+export default function DocumentEditDialog({ doc, types = [], onClose, initialSection = null }) {
+  // Dirty-tracking titre/dates (Task 6) : snapshot au montage — le PUT
+  // n'envoie un champ QUE s'il a changé (miroir retentionDirty).
+  const initialTitre = doc.titre
+  const initialDateDebut = doc.date_debut ?? ''
+  const initialDateFin = doc.date_fin ?? ''
+  // Identité initiale portée par le document (clés camelCase v1, snake_case
+  // hits /search) — référence « inchangé » pour l'envoi ext_*.
+  const initialIdentity = {
+    kind: doc.extKind ?? doc.ext_kind ?? null,
+    extId: doc.extId ?? doc.ext_id ?? null,
+  }
   const [titre, setTitre] = useState(doc.titre)
   const [dateDebut, setDateDebut] = useState(doc.date_debut ?? '')
   const [dateFin, setDateFin] = useState(doc.date_fin ?? '')
@@ -102,14 +120,35 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   // « Prolonger » — sinon omise, la valeur existante reste inchangée même
   // si déjà dépassée (sinon tout edit d'un doc préavisé serait bloqué).
   const [retentionDirty, setRetentionDirty] = useState(false)
-  const [metaRows, setMetaRows] = useState(() => toMetadataRows(doc.metadata))
+  // Champs suggérés du type (design 2026-11-29, section E) : les clés du
+  // meta_schema du type préremplissent l'éditeur (ordre du schéma,
+  // placeholder = libellé), suivies des paires existantes/personnalisées
+  // (jamais perdues). Les paires à clé vide restent ignorées à la sauvegarde.
+  const docType = types.find((type) => type.id === doc.type_id)
+  const schemaKeys = Array.isArray(docType?.meta_schema)
+    ? docType.meta_schema.filter((field) => field?.key)
+    : []
+  const [metaRows, setMetaRows] = useState(() => {
+    const existing = toMetadataRows(doc.metadata)
+    const rows = schemaKeys.map((field) => {
+      const hit = existing.find((row) => row.key === field.key)
+      return { id: `meta-${++metadataRowSeq}`, key: field.key, value: hit?.value ?? '' }
+    })
+    const rest = existing.filter((row) => !schemaKeys.some((field) => field.key === row.key))
+    return [...rows, ...rest]
+  })
 
-  // Identité externe PORTÉE PAR LE DOCUMENT (lecture seule — Task 9 : le
-  // PUT ne modifie pas le rattachement) : clés camelCase sur les items v1,
-  // snake_case sur les hits /search. Le badge kind pilote le filtre de
-  // types (cohérence, re-validée serveur).
-  const identityLabel = (doc.personName || doc.person_name || '').trim() || null
-  const identityKind = doc.extKind ?? doc.ext_kind ?? null
+  // Identité (Task 6 design 2026-11-29 : MODIFIABLE ici) — {kind, extId,
+  // nom, prenom} | null (null = document général). Initialisée depuis
+  // l'item (personName) ; `PersonSearchField` (résolution serveur
+  // fail-closed) ou « Détacher » la change en direct.
+  const [identity, setIdentity] = useState(() => {
+    const kind = doc.extKind ?? doc.ext_kind ?? null
+    const extId = doc.extId ?? doc.ext_id ?? null
+    if (!kind || !extId) return null
+    const nom = (doc.personName || doc.person_name || '').trim()
+    return { kind, extId, nom, prenom: '' }
+  })
 
   // Historique des envois FileTransfert du document (lecture seule, Task 11 —
   // l'envoi et le suivi arrivent en Task 12 via ShareFtDialog).
@@ -130,9 +169,42 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   })
   const versionItems = Array.isArray(versionsQuery.data?.items) ? versionsQuery.data.items : []
 
-  // Kind EFFECTIF de l'identité portée par le document : null = document
-  // général (types « both » uniquement — cohérence re-validée serveur).
-  const effectiveKind = identityKind
+  // Kind EFFECTIF de l'identité (NOUVELLE si changée ici, sinon portée par
+  // le document) : null = document général (types « tous » uniquement —
+  // cohérence re-validée serveur).
+  const effectiveKind = identity?.kind ?? null
+
+  // Changement d'identité (recherche ou détachement) : le type courant ne
+  // reste sélectionné que s'il reste valide pour le NOUVEAU kind — sinon
+  // retombe sur « Sans type » (sinon 422 « Type incohérent » au PUT ;
+  // miroir DocumentUpload.changeIdentity).
+  const changeIdentity = (next) => {
+    setIdentity(next)
+    const kind = next?.kind ?? null
+    setTypeId((current) => {
+      const type = types.find((item) => item.id === current)
+      const stillAllowed =
+        !current ||
+        Boolean(
+          type &&
+            type.actif &&
+            (!kind || type.applies_to === 'both' || type.applies_to === kind),
+        )
+      return stillAllowed ? current : ''
+    })
+  }
+
+  // Ancrage métadonnées (initialSection="metadata" — menu contextuel
+  // Task 10) : scroll + focus sur la première paire, une seule fois au
+  // montage (aucune animation).
+  const metadataSectionRef = useRef(null)
+  useEffect(() => {
+    if (initialSection === 'metadata') {
+      metadataSectionRef.current?.scrollIntoView({ block: 'center' })
+      metadataSectionRef.current?.querySelector('input')?.focus()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const allowedTypes = useMemo(
     () =>
@@ -174,23 +246,34 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
   const submit = (event) => {
     event.preventDefault()
     if (!titre.trim()) return
+    // Dirty-tracking (Task 6) : titre/dates partent au PUT SEULEMENT s'ils
+    // ont changé (dual_option serveur : présent = voulu → fait tomber
+    // ai_meta_suggested). metadata part toujours — le serveur compare les
+    // valeurs JSONB. Identité : ENSEMBLE ou absents ; détachement = null/null.
+    const titreChanged = titre.trim() !== initialTitre
+    const identityChanged =
+      (identity?.kind ?? null) !== initialIdentity.kind ||
+      (identity?.extId ?? null) !== initialIdentity.extId
     updateDoc.mutate({
       id: doc.id,
       body: {
-        titre: titre.trim(),
+        ...(titreChanged ? { titre: titre.trim() } : {}),
         // v3 Task 6 : type_id envoyé SEULEMENT si l'utilisateur a changé le
         // select (inchangé = omis — on ne remplace jamais le type par une
         // valeur non demandée) ; '' = « Sans type » → null explicite
         // (efface le type, contrat backend Task 3).
         ...(typeId !== initialTypeId ? { type_id: typeId || null } : {}),
-        date_debut: dateDebut || null,
-        date_fin: dateFin || null,
+        ...(dateDebut !== initialDateDebut ? { date_debut: dateDebut || null } : {}),
+        ...(dateFin !== initialDateFin ? { date_fin: dateFin || null } : {}),
         notes: notes.trim() || null,
         status,
         metadata: buildMetadata(metaRows),
         // retention_until : conditionnelle — voir commentaire sur
         // retentionDirty (backend 422 sur toute valeur fournie passée).
         ...(retentionDirty ? { retention_until: retentionUntil || null } : {}),
+        ...(identityChanged
+          ? { ext_kind: identity?.kind ?? null, ext_id: identity?.extId ?? null }
+          : {}),
       },
     })
   }
@@ -215,39 +298,70 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
           )}
 
           <label className="hub-field">
-            <span className="hub-label">Titre *</span>
+            <span
+              className="hub-label"
+              title={
+                doc.aiMetaSuggested
+                  ? "Titre et dates proposés par l'IA — modifiez pour valider"
+                  : undefined
+              }
+            >
+              Titre *
+            </span>
             <input className="hub-input" value={titre} onChange={(event) => setTitre(event.target.value)} />
           </label>
 
           <div className="hub-field">
-            <span className="hub-label">Identité liée</span>
-            {identityLabel || identityKind ? (
+            <span className="hub-label">Identité liée (optionnel)</span>
+            {identity ? (
               <div
                 style={{
                   display: 'flex',
                   alignItems: 'center',
+                  justifyContent: 'space-between',
                   gap: 'var(--hub-space-2)',
+                  padding: 'var(--hub-space-2) var(--hub-space-3)',
+                  border: '1px solid var(--hub-color-border)',
+                  borderRadius: 'var(--radius-hub)',
                   flexWrap: 'wrap',
-                  padding: 'var(--hub-space-2) 0',
                 }}
               >
-                {identityKind && (
-                  <span className="hub-badge hub-badge--pill">
-                    {identityKind === 'client' ? 'Client' : 'Salarié'}
+                <span
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 'var(--hub-space-2)',
+                    minWidth: 0,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
+                  <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
+                    {[identity.nom, identity.prenom].filter(Boolean).join(' ') || identity.extId}
                   </span>
-                )}
-                <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
-                  {identityLabel || '—'}
+                  <span className="hub-badge hub-badge--pill">
+                    {identity.kind === 'client' ? 'Client' : 'Salarié'}
+                  </span>
                 </span>
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() => changeIdentity(null)}
+                  title="Détacher l'identité — le document deviendra général"
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                    <Unlink size={14} className="hub-icon" /> Détacher
+                  </span>
+                </button>
               </div>
             ) : (
-              <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                Document général (aucune identité liée).
-              </p>
+              <>
+                <PersonSearchField onSelected={changeIdentity} />
+                <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                  Sans identité liée, seuls les types « tous » sont acceptés (document général).
+                </p>
+              </>
             )}
-            <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-              Le rattachement se définit au dépôt (recherche d'identité) — non modifiable ici.
-            </p>
           </div>
 
           <label className="hub-field">
@@ -331,7 +445,7 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
             </div>
           </div>
 
-          <div className="hub-field">
+          <div className="hub-field" ref={metadataSectionRef}>
             <span className="hub-label">Métadonnées (paires clé/valeur)</span>
             {metaRows.map((row) => (
               <div
@@ -353,7 +467,9 @@ export default function DocumentEditDialog({ doc, types = [], onClose }) {
                 <input
                   className="hub-input"
                   value={row.value}
-                  placeholder="valeur"
+                  placeholder={
+                    schemaKeys.find((field) => field.key === row.key)?.label ?? 'valeur'
+                  }
                   aria-label="Valeur de métadonnée"
                   onChange={(event) =>
                     setMetaRows((previous) =>
