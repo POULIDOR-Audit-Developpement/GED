@@ -108,6 +108,71 @@
   border-radius: var(--radius-hub-sm);
 }
 
+/* Panneau métadonnées sous la prévisualisation (design 2026-11-30) :
+   lecture seule, badge « IA » par champ (documents.ai_meta_keys, design
+   §12). Layout only — dark mode automatique via tokens. Hauteur bornée +
+   scroll interne : le panneau ne pousse jamais la prévisualisation. */
+.ged-meta-panel {
+  margin: 0 var(--hub-space-3) var(--hub-space-3);
+  padding: var(--hub-space-2) var(--hub-space-3);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-surface-muted);
+  max-height: 26vh;
+  overflow: auto;
+}
+
+.ged-meta-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hub-space-2);
+  margin-bottom: var(--hub-space-2);
+}
+
+.ged-meta-panel-title {
+  font-size: var(--hub-font-size-sm);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-text);
+  flex: 1 1 auto;
+}
+
+.ged-meta-section {
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-muted);
+  margin: var(--hub-space-2) 0 var(--hub-space-1);
+}
+
+/* Badge d'origine IA — motif .ged-badge-muted (variante locale des
+   hub-badge, tokens HUBCSS). Fond primaire doux + texte primaire ;
+   l'ABSENCE de badge = valeur saisie/modifiée par un humain : c'est le
+   code couleur retenu (design §12, pas de badge « HUMAIN » en dur). */
+.ged-ai-badge {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+}
+
+.ged-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: var(--hub-space-2);
+  padding: var(--hub-space-1) 0;
+}
+
+.ged-meta-key {
+  flex: 0 0 38%;
+  min-width: 0;
+  color: var(--hub-color-muted);
+  font-size: var(--hub-font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.ged-meta-value {
+  color: var(--hub-color-text);
+  overflow-wrap: anywhere;
+}
+
 /* Réservées Task 5 (surlignage des occurrences du terme recherché) :
    divs absolues sur le canvas — fond jaune token (--hub-color-highlight-bg,
    dark auto) et liseré primaire pour l'occurrence courante. La couche ne
