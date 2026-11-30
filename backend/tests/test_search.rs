@@ -1008,6 +1008,7 @@ fn pushed_doc_exposes_all_filterable_attributes() {
         type_libelle: Some("Contrat".to_string()),
         type_domain: Some("rh".to_string()),
         ai_suggested: false,
+        ai_meta_suggested: false,
     };
     let doc = meili_doc_json(&row, Some("texte extrait"));
     for attribute in FILTERABLE_ATTRIBUTES {
