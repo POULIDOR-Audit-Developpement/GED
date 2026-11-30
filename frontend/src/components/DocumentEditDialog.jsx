@@ -281,7 +281,7 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
   return (
     <div className="hub-modal-backdrop" onClick={updateDoc.isPending ? undefined : onClose}>
       <div
-        className="hub-modal"
+        className="hub-modal hub-modal--lg"
         role="dialog"
         aria-modal="true"
         aria-label="Modifier le document"
@@ -297,7 +297,16 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
             </div>
           )}
 
-          <label className="hub-field">
+          {/* Design 2026-11-30-refonte-vues-ged : 2 colonnes — gauche
+              « Document » (identité), droite « Dates & cycle de vie » ;
+              métadonnées/notes/sections conditionnelles pleine largeur.
+              Sous 640 px : retour 1 colonne (CSS .ged-modal-grid).
+              Logique/états/dirty-tracking inchangés. */}
+          <div className="ged-modal-grid">
+            <div className="ged-modal-col">
+              <p className="ged-sec-title">Document</p>
+
+              <label className="hub-field">
             <span
               className="hub-label"
               title={
@@ -384,6 +393,10 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
               {coherenceWarning}
             </div>
           )}
+            </div>
+
+            <div className="ged-modal-col">
+              <p className="ged-sec-title">Dates &amp; cycle de vie</p>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
             <label className="hub-field">
@@ -427,14 +440,15 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
                 />
                 <button
                   type="button"
-                  className="hub-button hub-button-secondary"
+                  className="hub-button hub-button-secondary hub-button--sm"
                   onClick={() => {
                     setRetentionDirty(true)
                     setRetentionUntil(plusOneYearISO(retentionUntil))
                   }}
-                  title="Préremplit la date de conservation à aujourd'hui + 1 an (à enregistrer ensuite)"
+                  aria-label="Prolonger d'un an"
+                  title="Prolonger d'un an — préremplit aujourd'hui + 1 an (à enregistrer ensuite)"
                 >
-                  Prolonger d'un an
+                  +1 an
                 </button>
               </div>
               <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
@@ -444,6 +458,10 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
               </p>
             </div>
           </div>
+            </div>
+
+            <div className="ged-modal-full">
+              <p className="ged-sec-title">Métadonnées</p>
 
           <div className="hub-field" ref={metadataSectionRef}>
             <span className="hub-label">Métadonnées (paires clé/valeur)</span>
@@ -503,14 +521,19 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
               Paires clé/valeur texte (clé ≤ 64 caractères). Sans paire, les métadonnées sont effacées.
             </p>
           </div>
+            </div>
+
+            <div className="ged-modal-full">
+              <p className="ged-sec-title">Notes</p>
 
           <label className="hub-field">
             <span className="hub-label">Notes</span>
             <textarea className="hub-input" rows={3} value={notes} onChange={(event) => setNotes(event.target.value)} />
           </label>
+            </div>
 
           {versionItems.length > 1 && (
-            <div style={{ marginTop: 'var(--hub-space-3)' }}>
+            <div className="ged-modal-full" style={{ marginTop: 'var(--hub-space-3)' }}>
               <p className="hub-stat-card-label">
                 Chaîne de versions ({versionItems.length} documents, du plus ancien au plus récent)
               </p>
@@ -543,7 +566,7 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
           )}
 
           {ftShares.length > 0 && (
-            <div style={{ marginTop: 'var(--hub-space-3)' }}>
+            <div className="ged-modal-full" style={{ marginTop: 'var(--hub-space-3)' }}>
               <p className="hub-stat-card-label">Partages FileTransfert</p>
               <div style={{ overflowX: 'auto' }}>
                 <table className="hub-table hub-table--compact">
@@ -571,6 +594,7 @@ export default function DocumentEditDialog({ doc, types = [], onClose, initialSe
               </div>
             </div>
           )}
+          </div>
         </div>
         <div className="hub-modal-footer">
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={updateDoc.isPending}>

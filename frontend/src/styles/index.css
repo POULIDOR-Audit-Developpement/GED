@@ -305,6 +305,39 @@
   overflow-wrap: anywhere;
 }
 
+/* Design 2026-11-30-refonte-vues-ged : modale d'édition en 2 colonnes
+   (hub-modal--lg) — gauche « Document », droite « Dates & cycle de vie » ;
+   métadonnées/notes/sections conditionnelles pleine largeur. Retour 1
+   colonne sous 640 px (modales responsive HUBCSS). */
+.ged-modal-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--hub-space-4) var(--hub-space-5);
+}
+
+.ged-modal-grid .ged-modal-col {
+  min-width: 0;
+}
+
+.ged-modal-grid .ged-modal-full {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .ged-modal-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ged-sec-title {
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-muted);
+  border-bottom: 1px solid var(--hub-color-border);
+  padding-bottom: var(--hub-space-1);
+  margin: 0 0 var(--hub-space-2);
+}
+
 /* Réservées Task 5 (surlignage des occurrences du terme recherché) :
    divs absolues sur le canvas — fond jaune token (--hub-color-highlight-bg,
    dark auto) et liseré primaire pour l'occurrence courante. La couche ne
