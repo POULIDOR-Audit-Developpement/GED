@@ -152,19 +152,6 @@ async fn insert_job(pool: &PgPool, document_id: &str, job_type: &str) {
         .expect("INSERT job IA");
 }
 
-/// Nombre d'appels reçus sur l'endpoint chat du serveur IA.
-async fn chat_calls(server: &MockServer) -> usize {
-    server
-        .received_requests()
-        .await
-        .map(|r| {
-            r.iter()
-                .filter(|req| req.url.path() == "/v1/chat/completions")
-                .count()
-        })
-        .unwrap_or(0)
-}
-
 /// POST /api/v1/analyses → 202 {id, pending} — premier pas doc-ia.
 async fn mount_docia_post(server: &MockServer, id: &str) {
     Mock::given(method("POST"))
@@ -218,18 +205,6 @@ async fn docia_calls(server: &MockServer) -> usize {
 fn write_upload(ctx: &Ctx, id: &str) {
     std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), b"%PDF-1.4 factice")
         .expect("écriture upload");
-}
-
-/// Mock de la réponse OpenAI-compatible du serveur IA (contenu du message
-/// assistant, tel quel) — job `meta` JUSQU'À la Task 4.
-async fn mount_chat(server: &MockServer, content: &str) {
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"role": "assistant", "content": content}}]
-        })))
-        .mount(server)
-        .await;
 }
 
 /// Lecture (type_id, ai_suggested, retention_until) d'une ligne document.
