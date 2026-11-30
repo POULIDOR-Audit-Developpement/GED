@@ -1,3 +1,21 @@
+## [0.15.0] - 30 novembre 2026
+
+### ⚡ IA vision sans OCR — classification et métadonnées sur les scans
+
+- Un document **sans texte extractible** (scan sans couche texte —
+  extraction vide, `Text("")`) est désormais **classifié par l'image
+  seule** et enrichi par le job `meta` (titre/dates/clés du `meta_schema`)
+  — la garde « texte vide » de `classify_document`/`extract_meta` ne
+  bloque plus quand l'image 1ʳᵉ page est disponible (prompt adapté :
+  « Aucun texte extractible — à partir de l'image »).
+- Sans texte **ni** image (rasterisation impossible), l'IA s'abstient
+  (best-effort inchangé) ; le garde `titre = filename`, la re-validation
+  catalogue et toutes les protections 0.14.0 s'appliquent à l'identique.
+- Statut de recherche inchangé (« Non texte » = pas de plein-texte Meili).
+- Tests : 3 tests directs (classify vision sans texte, abstention sans
+  texte ni image, meta vision sans texte) + 1 end-to-end poppler/
+  tesseract réels (scan → classé → titré → daté).
+
 ## [0.14.0] - 30 novembre 2026
 
 ### ⚡ Correction des documents, IA v2 (vision + métadonnées), liste compacte
