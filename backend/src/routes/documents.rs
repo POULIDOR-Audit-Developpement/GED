@@ -226,6 +226,11 @@ pub struct DocumentRow {
     /// design 2026-11-29) — `true` jusqu'à la première modification humaine
     /// du champ concerné (PUT).
     pub ai_meta_suggested: bool,
+    /// Suivi d'origine IA par champ (migration 010, design 2026-11-30) —
+    /// tableau JSONB des clés écrites par le job `meta` ("titre",
+    /// "date_debut", "date_fin", clés `metadata`) ; une édition humaine
+    /// retire exactement la clé modifiée (PUT). Badge par champ du viewer.
+    pub ai_meta_keys: Value,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
@@ -239,7 +244,7 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, 
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
-     d.ai_meta_suggested, \
+     d.ai_meta_suggested, d.ai_meta_keys, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
@@ -285,6 +290,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "type_libelle": row.type_libelle,
         "aiSuggested": row.ai_suggested,
         "aiMetaSuggested": row.ai_meta_suggested,
+        "aiMetaKeys": row.ai_meta_keys,
     })
 }
 
@@ -323,6 +329,10 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
         "status": row.status,
+        // Task 4 (design 2026-11-30) : metadata indexée ENTIÈRE (cherchable
+        // — « ACME » trouve la facture) mais JAMAIS renvoyée dans les hits
+        // (garde G2 côté /search). Peut être null (doc sans metadata).
+        "metadata": row.metadata,
         "date_debut": row.date_debut.map(|d| d.to_string()),
         "date_fin": row.date_fin.map(|d| d.to_string()),
         "retention_until": row.retention_until.map(|d| d.to_string()),
@@ -2273,6 +2283,52 @@ async fn update_document(
     // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
     // absent = inchangé (miroir `dual_option` du type lui-même).
     let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
+    // Éviction ciblée `ai_meta_keys` (migration 010, design 2026-11-30) :
+    // une édition humaine retire EXACTEMENT les clés qu'elle modifie
+    // (dual_option : champ ABSENT = inchangé = aucune clé touchée ; valeur
+    // identique renvoyée = rien retiré non plus). Metadata : toute clé
+    // dont la valeur diffère ou disparaît — une clé AJOUTÉE par l'humain
+    // ne retire rien (elle n'était pas IA).
+    let titre_changed = matches!(&input.titre, Some(Some(t)) if *t != row.titre);
+    let date_debut_changed = input.date_debut.is_some() && date_debut != row.date_debut;
+    let date_fin_changed = input.date_fin.is_some() && date_fin != row.date_fin;
+    let mut ai_keys = row.ai_meta_keys.clone();
+    if let Some(arr) = ai_keys.as_array_mut() {
+        if titre_changed {
+            arr.retain(|k| k.as_str() != Some("titre"));
+        }
+        if date_debut_changed {
+            arr.retain(|k| k.as_str() != Some("date_debut"));
+        }
+        if date_fin_changed {
+            arr.retain(|k| k.as_str() != Some("date_fin"));
+        }
+        if metadata_changed {
+            // Vidage (metadata → NULL, le dialogue envoie null quand toutes
+            // les paires sont supprimées) : TOUTES les anciennes clés sont
+            // éviquées — sinon la réaddition humaine d'une clé ressortait
+            // avec un badge IA faux persistant (revue finale Important 2).
+            let old = row.metadata.as_ref().and_then(Value::as_object);
+            let new = metadata.as_ref().and_then(Value::as_object);
+            let diff: Vec<String> = match (old, new) {
+                (Some(old), Some(new)) => old
+                    .keys()
+                    .chain(new.keys())
+                    .filter(|k| old.get(*k) != new.get(*k))
+                    .cloned()
+                    .collect(),
+                (Some(old), None) => old.keys().cloned().collect(),
+                _ => Vec::new(),
+            };
+            if !diff.is_empty() {
+                arr.retain(|k| {
+                    k.as_str()
+                        .map(|s| !diff.contains(&s.to_string()))
+                        .unwrap_or(true)
+                });
+            }
+        }
+    }
     // ext_* (Task 2) : les 5 colonnes écrites ENSEMBLE (CHECK 003 tout-ou-
     // rien) — détachement = 5×NULL ; absent = valeurs du document inchangées.
     let (new_ext_source, new_ext_kind_col, new_ext_id_col, new_ext_nom_col, new_ext_prenom_col) =
@@ -2297,7 +2353,8 @@ async fn update_document(
         "UPDATE documents SET titre = $2, date_debut = $3, date_fin = $4, notes = $5, \
          type_id = $6, status = $7, retention_until = $8, metadata = $9, \
          ai_suggested = $10, ext_source = $11, ext_kind = $12, ext_id = $13, \
-         ext_nom = $14, ext_prenom = $15, ai_meta_suggested = $16, updated_at = NOW() \
+         ext_nom = $14, ext_prenom = $15, ai_meta_suggested = $16, \
+         ai_meta_keys = $17, updated_at = NOW() \
          WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(&doc_id)
@@ -2316,6 +2373,7 @@ async fn update_document(
     .bind(&new_ext_nom_col)
     .bind(&new_ext_prenom_col)
     .bind(ai_meta_suggested)
+    .bind(&ai_keys)
     .execute(&state.pool)
     .await;
     if let Err(err) = updated {
@@ -2368,6 +2426,25 @@ async fn update_document(
     if new_type_id != row.type_id || new_ext.is_some() {
         if let Err(err) = enqueue_search_reindex(&state.pool, &doc_id).await {
             error!("❌ Enqueue réindexation après PUT ({doc_id}) : {err}");
+        }
+    }
+
+    // Hook sync Meili (revue builder Q1, design 2026-11-30) : une édition
+    // humaine de titre/dates/metadata doit être VUE par la recherche (job
+    // `sync` seul — pas de réextraction, le texte n'a pas changé ; miroir
+    // de l'enfilement post-écriture de `ai.rs`). Sans lui, « ACME corrigé
+    // à la main » restait introuvable jusqu'au prochain reindex.
+    if titre_changed || date_debut_changed || date_fin_changed || metadata_changed {
+        let sync_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+        )
+        .bind(&sync_job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            error!("❌ Enqueue sync après PUT ({doc_id}) : {err}");
         }
     }
 

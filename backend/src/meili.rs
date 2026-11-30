@@ -133,7 +133,14 @@ impl MeiliClient {
         let response = self
             .request(reqwest::Method::PATCH, &settings_path)
             .json(&json!({
-                "searchableAttributes": ["titre", "filename", "person_name", "text_content"],
+                // Task 4 (design 2026-11-30) : `metadata` cherchable — les
+                // valeurs extraites par l'IA (ou saisies) deviennent
+                // trouvables (« ACME » trouve la facture). Meili aplatit
+                // les objets imbriqués : aucun couplage au schéma des
+                // types. NOTE : metadata reste ABSENTE de
+                // `attributesToRetrieve` côté /search (routes::documents,
+                // garde G2 — le viewer lit le détail via GET).
+                "searchableAttributes": ["titre", "filename", "person_name", "text_content", "metadata"],
                 "filterableAttributes": FILTERABLE_ATTRIBUTES,
                 "sortableAttributes": ["created_at", "date_fin"],
                 "typoTolerance": {

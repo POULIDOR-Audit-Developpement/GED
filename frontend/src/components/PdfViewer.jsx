@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useAuth } from '@poulidor/hub-socle'
 import { isImageDocument } from '../lib/pdf.js'
+import DocumentMetaPanel from './DocumentMetaPanel.jsx'
 import * as pdfjsLib from 'pdfjs-dist'
 // Worker pdf.js en asset Vite haché same-origin (?url) — la CSP nginx
 // `script-src 'self'` l'autorise ; CDN et blob: sont interdits (spec §5.2).
@@ -119,7 +120,7 @@ function applyCurrentHighlight(overlay, rectIndex) {
 // couche de surlignage et navigation de page sautées (PDF uniquement).
 // Un Content-Type ni PDF ni image → erreur « Aperçu indisponible pour ce
 // format » existante.
-export default function PdfViewer({ doc, query, onClose, onDownload }) {
+export default function PdfViewer({ doc, query, onClose, onDownload, types = [], onEditMetadata = null }) {
   const { authFetch } = useAuth()
   const [status, setStatus] = useState('loading') // 'loading' | 'error' | 'ready'
   const [errorMsg, setErrorMsg] = useState(null)
@@ -782,6 +783,10 @@ export default function PdfViewer({ doc, query, onClose, onDownload }) {
           )}
         </div>
       )}
+      {/* Task 5 (design 2026-11-30) : panneau métadonnées sous la
+          prévisualisation — lecture seule, badges IA par champ. HORS du
+          bloc `ready` : visible même pendant le chargement de la page. */}
+      <DocumentMetaPanel docId={doc?.id} types={types} onEditMetadata={onEditMetadata} />
     </section>
   )
 }

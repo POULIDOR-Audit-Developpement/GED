@@ -38,7 +38,7 @@ use common::{
     mount_meili, multipart_request, received_count, received_json, request, serve, setup_test_db,
     state_with_jwks, teardown_db, test_config, text_part,
 };
-use ged_am::meili::FILTERABLE_ATTRIBUTES;
+use ged_am::meili::{MeiliClient, FILTERABLE_ATTRIBUTES};
 use ged_am::routes::documents::{meili_doc_json, DocumentRow};
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -271,6 +271,13 @@ async fn search_injects_domain_filter() {
     assert!(
         !names.contains(&"text_content"),
         "text_content JAMAIS rappatrié par /search : {names:?}"
+    );
+    // Task 4 (design 2026-11-30, revue builder Q2) : `metadata` est
+    // CHERCHABLE mais JAMAIS rappatriée dans les hits (le panneau du
+    // viewer passe par GET /documents/{id} — +8 Ko × 20 hits inutiles).
+    assert!(
+        !names.contains(&"metadata"),
+        "metadata cherchable mais JAMAIS rappatriée par /search : {names:?}"
     );
     assert_eq!(
         sent["facets"],
@@ -979,37 +986,7 @@ async fn purge_log_endpoint_paginates() {
 /// mémoire) : aucune DB/Meili requis, jamais skip.
 #[test]
 fn pushed_doc_exposes_all_filterable_attributes() {
-    let row = DocumentRow {
-        id: "d1".to_string(),
-        type_id: Some("t1".to_string()),
-        titre: "Titre".to_string(),
-        filename: "fichier.pdf".to_string(),
-        stored_path: "client/201/contrat/2026/11/d1.pdf".to_string(),
-        mime_type: Some("application/pdf".to_string()),
-        size_bytes: 12,
-        sha256: "0".repeat(64),
-        status: "actif".to_string(),
-        date_debut: NaiveDate::from_ymd_opt(2026, 1, 1),
-        date_fin: NaiveDate::from_ymd_opt(2026, 12, 31),
-        notes: None,
-        uploaded_by: "chef".to_string(),
-        deleted_at: None,
-        created_at: Utc::now(),
-        updated_at: Utc::now(),
-        search_status: "indexed".to_string(),
-        retention_until: NaiveDate::from_ymd_opt(2031, 1, 1),
-        metadata: None,
-        ext_source: Some("philia".to_string()),
-        ext_kind: Some("client".to_string()),
-        ext_id: Some("201".to_string()),
-        ext_nom: Some("DUPONT".to_string()),
-        ext_prenom: Some("Eve".to_string()),
-        type_code: Some("contrat".to_string()),
-        type_libelle: Some("Contrat".to_string()),
-        type_domain: Some("rh".to_string()),
-        ai_suggested: false,
-        ai_meta_suggested: false,
-    };
+    let row = doc_row(None);
     let doc = meili_doc_json(&row, Some("texte extrait"));
     for attribute in FILTERABLE_ATTRIBUTES {
         assert!(
@@ -1030,6 +1007,96 @@ fn pushed_doc_exposes_all_filterable_attributes() {
         doc.get("kind").is_none() && doc.get("person_id").is_none(),
         "les attributs kind/person_id n'existent plus : {doc}"
     );
+    // Task 4 (design 2026-11-30) : metadata ABSENT du doc → poussé `null`
+    // (attribut présent pour le searchable, sans valeur à indexer).
+    assert!(doc["metadata"].is_null(), "metadata null poussée : {doc}");
+}
+
+/// Row de référence du pin — helper partagé (paramètre : metadata).
+fn doc_row(metadata: Option<Value>) -> DocumentRow {
+    DocumentRow {
+        id: "d1".to_string(),
+        type_id: Some("t1".to_string()),
+        titre: "Titre".to_string(),
+        filename: "fichier.pdf".to_string(),
+        stored_path: "client/201/contrat/2026/11/d1.pdf".to_string(),
+        mime_type: Some("application/pdf".to_string()),
+        size_bytes: 12,
+        sha256: "0".repeat(64),
+        status: "actif".to_string(),
+        date_debut: NaiveDate::from_ymd_opt(2026, 1, 1),
+        date_fin: NaiveDate::from_ymd_opt(2026, 12, 31),
+        notes: None,
+        uploaded_by: "chef".to_string(),
+        deleted_at: None,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        search_status: "indexed".to_string(),
+        retention_until: NaiveDate::from_ymd_opt(2031, 1, 1),
+        metadata,
+        ext_source: Some("philia".to_string()),
+        ext_kind: Some("client".to_string()),
+        ext_id: Some("201".to_string()),
+        ext_nom: Some("DUPONT".to_string()),
+        ext_prenom: Some("Eve".to_string()),
+        type_code: Some("contrat".to_string()),
+        type_libelle: Some("Contrat".to_string()),
+        type_domain: Some("rh".to_string()),
+        ai_suggested: false,
+        ai_meta_keys: serde_json::json!([]),
+        ai_meta_suggested: false,
+    }
+}
+
+/// Task 4 (design 2026-11-30) : le doc poussé porte `metadata` ENTIÈRE —
+/// c'est elle qui rend les valeurs extraites (fournisseur, référence,
+/// montant…) cherchables (« ACME » trouve la facture). L'objet est indexé
+/// tel quel : Meili aplatit les clés imbriquées, aucun couplage au schéma
+/// des types.
+#[test]
+fn pushed_doc_carries_metadata_for_search() {
+    let doc = meili_doc_json(
+        &doc_row(Some(json!({"fournisseur": "ACME", "montant": 1250}))),
+        Some("texte extrait"),
+    );
+    assert_eq!(doc["metadata"]["fournisseur"], "ACME", "{doc}");
+    assert_eq!(doc["metadata"]["montant"], 1250, "{doc}");
+}
+
+/// Task 4 (design 2026-11-30, revue builder Q1/Q2) : pin du PATCH settings
+/// de `ensure_settings` — `searchableAttributes` inclut `metadata` (la
+/// recherche traverse les métadonnées), `filterableAttributes`/`sortable`
+/// INCHANGÉS (choix utilisateur : recherche globale, pas de facettes).
+#[tokio::test]
+async fn index_settings_pin_metadata_searchable() {
+    let Some(ctx) = mount().await else { return };
+    let client = MeiliClient::from_settings(&ctx.ged);
+    client
+        .ensure_settings()
+        .await
+        .expect("ensure_settings (mock Meili)");
+
+    let body = received_json(&ctx.server, "PATCH", "/indexes/documents/settings")
+        .await
+        .pop()
+        .expect("PATCH settings capturé");
+    assert_eq!(
+        body["searchableAttributes"],
+        json!(["titre", "filename", "person_name", "text_content", "metadata"]),
+        "searchableAttributes exactes : {body}"
+    );
+    assert_eq!(
+        body["filterableAttributes"],
+        json!(FILTERABLE_ATTRIBUTES),
+        "filterables INCHANGÉS (source unique) : {body}"
+    );
+    assert_eq!(
+        body["sortableAttributes"],
+        json!(["created_at", "date_fin"]),
+        "sortables inchangés : {body}"
+    );
+
+    ctx.teardown().await;
 }
 
 // ---------------------------------------------------------------------------

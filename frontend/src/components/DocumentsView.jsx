@@ -297,6 +297,16 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           query={searchMode ? (filters.q || null) : null}
           onClose={() => setViewerDoc(null)}
           onDownload={actions.download}
+          /* Task 5 (design 2026-11-30) : panneau métadonnées sous la
+             prévisualisation — types pour les libellés du meta_schema,
+             Modifier (canWrite) rouvre le dialogue d'édition ancré
+             « métadonnées » (même construction que le menu contextuel). */
+          types={types}
+          onEditMetadata={
+            canWrite
+              ? () => actions.openEdit({ ...viewerDoc, _initialSection: 'metadata' })
+              : null
+          }
         />
       )}
       </div>

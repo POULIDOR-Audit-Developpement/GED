@@ -508,6 +508,7 @@ fn meili_doc_json_null_type() {
         type_domain: None,
         ai_suggested: false,
         ai_meta_suggested: false,
+        ai_meta_keys: serde_json::json!([]),
     };
     let doc = meili_doc_json(&row, None);
     assert!(
