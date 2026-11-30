@@ -97,6 +97,11 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
   // clé que la liste ci-dessous) → id de type ; '' ou absence = « Type
   // global » (la valeur du select global s'applique).
   const [fileTypes, setFileTypes] = useState({})
+  // Titre optionnel (Task 7, design 2026-11-29-ged-corrections-ia-liste) :
+  // affiché et envoyé UNIQUEMENT pour un dépôt mono-fichier (le backend
+  // accepte déjà `titre`, défaut = nom du fichier ; imposer le même titre
+  // à un lot n'a pas de sens).
+  const [titre, setTitre] = useState('')
   const [dateDebut, setDateDebut] = useState('')
   const [dateFin, setDateFin] = useState('')
   const [notes, setNotes] = useState('')
@@ -216,6 +221,9 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
             // override dédiée, sinon type global, sinon null = sans type.
             // Aligné sur l'ordre des fichiers DU SOUS-LOT (contrat backend).
             type_ids: batch.map((file) => fileTypes[`${file.name}:${file.size}`] || typeId || null),
+            // Titre mono-fichier (Task 7) : envoyé seulement si renseigné —
+            // sinon le serveur prend le nom du fichier (défaut v1).
+            ...(batch.length === 1 && titre.trim() ? { titre: titre.trim() } : {}),
             // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
             // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
             ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
@@ -363,6 +371,19 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
                 </li>
               ))}
             </ul>
+          )}
+
+          {files.length === 1 && (
+            <label className="hub-field">
+              <span className="hub-label">Titre (optionnel)</span>
+              <input
+                className="hub-input"
+                value={titre}
+                placeholder="Sinon : nom du fichier"
+                onChange={(event) => setTitre(event.target.value)}
+                disabled={uploading}
+              />
+            </label>
           )}
 
           <div className="hub-field">
