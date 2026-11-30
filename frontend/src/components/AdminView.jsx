@@ -782,7 +782,7 @@ function AiPanel() {
           <>
             {!statusQuery.isLoading && up && (
               <div className="hub-alert hub-alert-success" role="status">
-                Conteneur <strong>opérationnel</strong> — <code>{'{GED_AI_URL}'}</code> sondé en {status.container.latency_ms} ms.
+                Conteneur <strong>opérationnel</strong> — <code>{status.url || 'GED_AI_URL'}</code> sondé en {status.container.latency_ms} ms.
               </div>
             )}
             {statusQuery.isLoading && <p style={{ color: 'var(--hub-color-muted)' }}>Sondage du conteneur…</p>}
