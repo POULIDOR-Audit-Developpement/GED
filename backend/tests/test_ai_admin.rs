@@ -229,6 +229,7 @@ async fn status_ollama_up() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(true));
+    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
     assert_eq!(body["container"]["up"], json!(true));
     assert_eq!(body["loaded"].as_array().map(Vec::len), Some(1));
     assert_eq!(body["loaded"][0]["name"], json!("qwen2.5:3b-instruct"));
@@ -249,6 +250,7 @@ async fn status_ollama_down_still_200() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["container"]["up"], json!(false));
+    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
     assert_eq!(body["loaded"], json!([]));
     assert_eq!(body["available"], json!([]));
     ctx.teardown().await;
@@ -264,6 +266,7 @@ async fn status_disabled_no_probe() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(false));
+    assert_eq!(body["url"], json!(ctx.ai_server.uri()));
     assert_eq!(body["loaded"], json!([]));
     let requests = ctx.ai_server.received_requests().await;
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);

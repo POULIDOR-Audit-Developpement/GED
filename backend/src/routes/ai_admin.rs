@@ -41,17 +41,20 @@ pub fn ai_admin_router(state: Arc<AppState>) -> Router {
 }
 
 /// `GET /api/admin/ai/status` — santé du conteneur + modèles (chargés /
-/// disponibles). `enabled=false` → réponse immédiate SANS sonde ; sonde
-/// injoignable → 200 + `up:false` (jamais 500, miroir health/deps).
+/// disponibles) + `url` sondée (affichée par le panneau admin, garde
+/// ADMIN uniquement). `enabled=false` → réponse immédiate SANS sonde ;
+/// sonde injoignable → 200 + `up:false` (jamais 500, miroir health/deps).
 async fn ai_status(
     State(_state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
     _guard: RoleGuard,
 ) -> Json<Value> {
+    let base = ged.ged_ai_url.trim_end_matches('/');
     if !ged.ged_ai_enabled {
         return Json(json!({
             "enabled": false,
             "model": ged.ged_ai_model,
+            "url": base,
             "container": {"up": false, "latency_ms": Value::Null},
             "loaded": [],
             "available": [],
@@ -65,25 +68,24 @@ async fn ai_status(
         Ok(c) => c,
         Err(err) => {
             warn!("🤖 status : client HTTP : {err}");
-            return Json(down_status(&ged.ged_ai_model));
+            return Json(down_status(&ged.ged_ai_model, base));
         }
     };
-    let base = ged.ged_ai_url.trim_end_matches('/');
     let started = Instant::now();
     let ps = http.get(format!("{base}/api/ps")).send().await;
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let Ok(resp) = ps else {
-        return Json(down_status(&ged.ged_ai_model));
+        return Json(down_status(&ged.ged_ai_model, base));
     };
     if !resp.status().is_success() {
-        return Json(down_status(&ged.ged_ai_model));
+        return Json(down_status(&ged.ged_ai_model, base));
     }
     let body: Value = match resp.json().await {
         Ok(v) => v,
         Err(err) => {
             warn!("🤖 status : /api/ps non JSON : {err}");
-            return Json(down_status(&ged.ged_ai_model));
+            return Json(down_status(&ged.ged_ai_model, base));
         }
     };
     let loaded: Vec<Value> = body["models"]
@@ -136,6 +138,7 @@ async fn ai_status(
     Json(json!({
         "enabled": true,
         "model": ged.ged_ai_model,
+        "url": base,
         "container": {"up": true, "latency_ms": latency_ms},
         "loaded": loaded,
         "available": available,
@@ -143,10 +146,11 @@ async fn ai_status(
 }
 
 /// Réponse « conteneur down » homogène (jamais 500).
-fn down_status(model: &str) -> Value {
+fn down_status(model: &str, url: &str) -> Value {
     json!({
         "enabled": true,
         "model": model,
+        "url": url,
         "container": {"up": false, "latency_ms": Value::Null},
         "loaded": [],
         "available": [],
