@@ -1,3 +1,32 @@
+## [0.20.0] - 1er décembre 2026
+
+### ⚡ Détection IA manuelle (bouton « Détecter par l'IA » des actions)
+
+- **API** : `POST /api/documents/{id}/analyze` (manager+, miroir reindex —
+  cloisonnement domaine inclus) : document **sans type** → job `classify`
+  (classification doc-ia, puis métadonnées + réindexation en cascade) ;
+  document **déjà typé** → job `meta` seulement (remplissage additif des
+  champs vides, jamais de re-classification — garde v1 : le type humain/IA
+  reste inviolable). Garde service IA : désactivé ou doc-ia absent de la
+  découverte M2M → `409` immédiat (résolution locale en cache, jamais 500).
+- **Worker** : nouveau job `classify` (migration 013 — CHECK `jobs.job_type`
+  élargi additivement, pattern 009) ; type posé → cascade `meta` + `sync`
+  (le `type_code` indexé Meili est rafraîchi), best-effort total sans retry
+  (une relance manuelle reste toujours possible). Document typé entre-temps
+  (course avec un PUT humain) → job terminé sans enrichissement ni écrasement.
+- **UI** : entrée « Détecter par l'IA » / « Relancer les métadonnées IA »
+  dans le menu « … » et le menu contextuel clic droit (gated manager+,
+  icône Sparkles, liste + mode compact du viewer) ; mutation dédiée dans
+  `useDocumentActions` ; suivi « IA en direct » (badge d'étape extract/meta +
+  polling 2 s) armé au SUCCÈS de la planification seulement — un 409
+  (IA off/down) reste un message d'erreur, jamais un badge mensonger.
+- **Docs** : `/analyze` documenté (docs/API.md).
+- **Tests** : `test_ai_analyze.rs` (8 tests — modes selon l'état, gardes
+  403/404/409, courses PUT humain / doc-ia down) ; réparation au passage de
+  la fixture `classify_traces_suggested_event` (test_ai_admin), obsolète
+  depuis la bascule doc-ia v0.4 (stored_path suivi à la lettre). NB :
+  `test_ai_classify` reste rouge sur main (échecs pré-existants indépendants
+  de cette release, cf. registre des todos).
 ## [0.19.0] - 30 novembre 2026
 
 ### ⚡ Refonte ergonomique des 3 vues (modale d'édition, tableau documents, types)
