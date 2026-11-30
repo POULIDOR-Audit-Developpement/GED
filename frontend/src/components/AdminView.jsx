@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Bot, Check, Clock, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { Bot, Check, Clock, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, formatDateTime } from '../lib/format.js'
 import ConfirmDialog from './ConfirmDialog.jsx'
@@ -39,11 +39,37 @@ const HABILITABLE_DOMAINS = ['rh', 'medicosocial']
 const CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
 const CODE_HINT = 'Lettres, chiffres et tirets — commence par une lettre ou un chiffre (64 max).'
 
+/// Genres de champs suggérés (design 2026-11-29-ged-corrections-ia-liste,
+/// section E) — miroir de la validation serveur (422 sinon).
+const META_KINDS = [
+  { value: 'text', label: 'Texte' },
+  { value: 'number', label: 'Nombre' },
+  { value: 'date', label: 'Date' },
+]
+
+/// Séquence locale pour des ids de lignes STABLES (jamais l'index :
+/// insertion/suppression, miroir DocumentEditDialog).
+let schemaRowSeq = 0
+
+/// meta_schema API → lignes d'édition (valeurs par défaut si champ partiel).
+const toSchemaRows = (metaSchema) => {
+  if (!Array.isArray(metaSchema)) return []
+  return metaSchema.map((field) => ({
+    id: `schema-${++schemaRowSeq}`,
+    key: field?.key ?? '',
+    label: field?.label ?? '',
+    kind: field?.kind ?? 'text',
+  }))
+}
+
 function TypeForm({ type, onClose }) {
   const [code, setCode] = useState(type?.code ?? '')
   const [libelle, setLibelle] = useState(type?.libelle ?? '')
   const [appliesTo, setAppliesTo] = useState(type?.applies_to ?? 'both')
   const [sortOrder, setSortOrder] = useState(type?.sort_order ?? 0)
+  // Champs de métadonnées suggérés (Task 8, design 2026-11-29) — éditeur
+  // simple clé | libellé | genre ; vide au POST/PUT = null (pas de champs).
+  const [metaRows, setMetaRows] = useState(() => toSchemaRows(type?.meta_schema))
 
   const invalidate = [['document-types']]
   const createType = useApiMutation({
@@ -64,11 +90,22 @@ function TypeForm({ type, onClose }) {
 
   const submit = (event) => {
     event.preventDefault()
+    // meta_schema (Task 8) : lignes à clé non vide seulement ; aucune =
+    // null (remise à NULL — pas de champs suggérés). Les libellés vides
+    // retombent sur la clé ; le serveur re-valide (422 affiché tel quel).
+    const schema = metaRows
+      .filter((row) => row.key.trim())
+      .map((row) => ({
+        key: row.key.trim(),
+        label: row.label.trim() || row.key.trim(),
+        kind: row.kind,
+      }))
     const body = {
       code: code.trim(),
       libelle: libelle.trim(),
       applies_to: appliesTo,
       sort_order: Number(sortOrder) || 0,
+      meta_schema: schema.length > 0 ? schema : null,
     }
     if (type) updateType.mutate({ id: type.id, body })
     else createType.mutate(body)
@@ -128,6 +165,91 @@ function TypeForm({ type, onClose }) {
               onChange={(event) => setSortOrder(event.target.value)}
             />
           </label>
+
+          <div className="hub-field">
+            <span className="hub-label">Champs suggérés (métadonnées)</span>
+            {metaRows.map((row) => (
+              <div
+                key={row.id}
+                style={{ display: 'flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}
+              >
+                <input
+                  className="hub-input"
+                  value={row.key}
+                  placeholder="clé (ex. mois)"
+                  aria-label="Clé du champ suggéré"
+                  maxLength={64}
+                  onChange={(event) =>
+                    setMetaRows((previous) =>
+                      previous.map((item) =>
+                        item.id === row.id ? { ...item, key: event.target.value } : item,
+                      ),
+                    )
+                  }
+                />
+                <input
+                  className="hub-input"
+                  value={row.label}
+                  placeholder="libellé"
+                  aria-label="Libellé du champ suggéré"
+                  onChange={(event) =>
+                    setMetaRows((previous) =>
+                      previous.map((item) =>
+                        item.id === row.id ? { ...item, label: event.target.value } : item,
+                      ),
+                    )
+                  }
+                />
+                <select
+                  className="hub-select"
+                  value={row.kind}
+                  aria-label="Genre du champ suggéré"
+                  onChange={(event) =>
+                    setMetaRows((previous) =>
+                      previous.map((item) =>
+                        item.id === row.id ? { ...item, kind: event.target.value } : item,
+                      ),
+                    )
+                  }
+                >
+                  {META_KINDS.map((kind) => (
+                    <option key={kind.value} value={kind.value}>
+                      {kind.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="hub-icon-button"
+                  aria-label="Retirer ce champ suggéré"
+                  title="Retirer ce champ"
+                  onClick={() =>
+                    setMetaRows((previous) => previous.filter((item) => item.id !== row.id))
+                  }
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            ))}
+            <button
+              type="button"
+              className="hub-button hub-button-secondary hub-button--sm"
+              onClick={() =>
+                setMetaRows((previous) => [
+                  ...previous,
+                  { id: `schema-${++schemaRowSeq}`, key: '', label: '', kind: 'text' },
+                ])
+              }
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                <Plus size={14} /> Ajouter un champ
+              </span>
+            </button>
+            <span className="text-muted text-xs">
+              Préremplit l'éditeur de métadonnées des documents de ce type (ex. Bulletin de salaire
+              : mois, net à payer).
+            </span>
+          </div>
         </div>
         <div className="hub-modal-footer">
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={pending}>
