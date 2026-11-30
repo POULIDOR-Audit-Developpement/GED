@@ -1,3 +1,43 @@
+## [0.17.0] - 30 novembre 2026
+
+### ⚡ IA en direct sur la liste des documents (badge d'étape + étiquettes de métadonnées)
+
+- **Badge pulsant d'étape** dans la colonne Type pendant le traitement du
+  worker (« Extraction du texte… » → type posé avec icône Bot → « Métadonnées
+  en cours… ») pour les documents déposés dans la session ; disparition à la
+  finalisation (`aiMetaSuggested`/`metadata` non vide) ou après 5 min
+  (garde-fou IA désactivée/erreur). Animations limitées à `opacity` /
+  `transform` (charte perf).
+- **Étiquettes de métadonnées** sous le badge de type (nouveau composant
+  `MetaChips`) : ≤ 3 chips bleu IA (libellé du `meta_schema`, fallback clé
+  brute hors schéma), étincelle sur les clés écrites par l'IA (`aiMetaKeys`),
+  pastille `+N` ouvrant le viewer (panneau métadonnées complet via le clic
+  ligne). Apparition animée (`ged-chip-in`).
+- **Infobulle « champ : valeur »** portée au body (`createPortal`, position
+  fixed mesurée après montage, clamp viewport + bascule au-dessus) — visible
+  au survol ET au focus (chips `tabIndex=0`, `aria-label`, Échap) ;
+  insensible au wrapper `overflow-x: auto` du tableau et au split view étroit
+  (`.ged-viewer-split`).
+- **Polling ciblé** : `refetchInterval` (forme fonction) ~2 s sur la query
+  documents tant qu'un document déposé dans la session (ids « surveillés »
+  issus de la réponse d'upload) attend son type ou ses métadonnées — helpers
+  purs `frontend/src/lib/aiLive.js` (`aiPhase`/`computeProcessing`/
+  `pruneWatched`/`registerUploaded`, smoke `frontend/scripts/smoke-ailive.mjs`) ;
+  auto-stop à la finalisation, prune des ids finalisés/expirés/hors page.
+- **Limitation v1 actée (revue)** : pas de live IA en mode recherche Meili —
+  les hits n'embarquent pas `metadata`/`aiMetaSuggested`/`aiMetaKeys`
+  (garde G2 backend) : court-circuit `searchMode` (ni badge ni polling).
+  V1.1 tracée : assouplir G2 sélectivement dans
+  `SEARCH_ATTRIBUTES_TO_RETRIEVE`.
+- Attribution vérace : icône Bot + title « proposé par l'IA » uniquement si
+  `aiSuggested` (dépôt typé manuellement ≠ provenance IA).
+- Frontend uniquement (`DocumentsView`/`DocumentsTable`/`MetaChips`,
+  styles tokens `--hub-*`, classes `ged-*`) ; zéro modification
+  backend/nginx/cache ; queryKeys TanStack inchangés ; `DocumentsTable`
+  nouvelle prop `processing` (Map id→phase, défaut vide — DeadlinesView
+  inchangée). Filet : smoke aiLive + `lint-classes` + cycle atelier
+  (7/7 checks UI validés).
+
 ## [0.16.1] - 30 novembre 2026
 
 ### ⚡ Statut IA admin : URL réelle du conteneur affichée
