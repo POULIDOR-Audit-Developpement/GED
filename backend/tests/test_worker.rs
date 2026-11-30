@@ -53,6 +53,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `facture` (both, retention 10 ans) — migration 006.
+const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 
 /// Contexte de test : state (pool + config UPLOADS_DIR en tempdir) +
 /// settings (`ged` — MÊMES valeurs que cfg, dont MEILI_URL du mock) + DB.
@@ -1193,5 +1195,333 @@ async fn bench_ingestion_throughput() {
     println!("Facteur traitement : {:.1}×", batch_rate / seq_rate);
     println!("─────────────────────────────────────────────────────────");
 
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 (design 2026-11-29-ged-corrections-ia-liste) — job `meta` :
+// titre/dates/métadonnées suggérés par l'IA. Enfile UNIQUEMENT à la
+// PREMIÈRE extraction (jamais sur les réindex PUT/admin) quand la
+// classification réussit OU que le document était déjà typé ; échec de
+// classification → pas de meta. Écritures GARDÉES : titre humain jamais
+// écrasé (garde titre = filename), dates seulement si vides, clés du
+// schéma seulement si absentes, flag ai_meta_suggested + recompute
+// rétention + sync Meili.
+// ---------------------------------------------------------------------------
+
+/// Comme [`mount`] avec l'IA activée + serveur IA dédié (miroir
+/// test_ai_classify) — retourne aussi le serveur IA pour les mocks.
+async fn mount_ai() -> Option<(Ctx, MockServer)> {
+    let db = setup_test_db().await?;
+    let server = MockServer::start().await;
+    mount_meili(&server).await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let uploads = tempfile::tempdir().expect("tempdir uploads");
+    let ai_server = MockServer::start().await;
+    let mut cfg = test_config(&server);
+    cfg.insert(
+        "UPLOADS_DIR".to_string(),
+        uploads.path().to_string_lossy().to_string(),
+    );
+    cfg.insert("MEILI_URL".to_string(), server.uri());
+    cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
+    cfg.insert("GED_AI_URL".to_string(), ai_server.uri());
+    let ged = Arc::new(GedSettings::from_map(&cfg));
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    Some((
+        Ctx {
+            state,
+            ged,
+            server,
+            uploads,
+            db_name: db.name,
+        },
+        ai_server,
+    ))
+}
+
+/// INSERT d'un document PDF (fichier ÉCRIT dans UPLOADS_DIR) — premier
+/// passage de l'extraction (text_content NULL). `type_id` : Some = déjà
+/// typé à l'ingestion ; `titre` = défaut filename si None.
+async fn insert_ai_document(
+    ctx: &Ctx,
+    type_id: Option<&str>,
+    titre: Option<&str>,
+    metadata: Option<Value>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let stored = format!("ai/{id}.pdf");
+    let full = ctx.uploads.path().join(&stored);
+    std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir ai/");
+    std::fs::write(&full, minimal_pdf("Facture EDF de mars")).expect("écriture PDF fixture");
+    let filename = format!("{id}.pdf");
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, metadata) \
+         VALUES ($1, $2, $3, $4, $5, 'application/pdf', 10, $6, 'tester', $7)",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(titre.unwrap_or(&filename))
+    .bind(&filename)
+    .bind(&stored)
+    .bind("0".repeat(64))
+    .bind(metadata)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT doc AI");
+    id
+}
+
+#[tokio::test]
+async fn meta_job_first_extraction_applies_suggestions() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    // Schéma du type facture : une clé suggérée.
+    sqlx::query(
+        "UPDATE document_types SET meta_schema = $2 WHERE id = $1",
+    )
+    .bind(SEED_FACTURE)
+    .bind(json!([{"key": "numero", "label": "Numéro", "kind": "text"}]))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("schema facture");
+
+    // Ordre des appels (montage FIFO) : 1 = classification, 2 = meta.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"type_code": "facture"}"#}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&ai)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": "Facture EDF mars 2026", "date_debut": "2026-03-15", "date_fin": "2026-04-15", "meta": {"numero": "F-2026-031"}}"#}}]
+        })))
+        .mount(&ai)
+        .await;
+
+    let id = insert_ai_document(&ctx, None, None, None).await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    // Drain des jobs sync (extract + meta enfilent chacun le leur).
+    let mut drained = 0;
+    while run_once(&ctx.state, &ctx.ged).await {
+        drained += 1;
+        assert!(drained <= 4, "drain : boucle infinie de jobs");
+    }
+
+    let (titre, metadata, date_debut, date_fin, ai_meta, _type) =
+        sqlx::query_as::<_, (String, Option<Value>, Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, bool, Option<String>)>(
+            "SELECT titre, metadata, date_debut, date_fin, ai_meta_suggested, type_id \
+             FROM documents WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("état méta");
+    assert_eq!(_type.as_deref(), Some(SEED_FACTURE), "type posé par l'IA");
+    assert_eq!(titre, "Facture EDF mars 2026", "titre suggéré appliqué");
+    assert_eq!(date_debut, Some(chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()));
+    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 4, 15).unwrap()));
+    assert_eq!(metadata, Some(json!({"numero": "F-2026-031"})), "clé du schéma appliquée");
+    assert!(ai_meta, "flag ai_meta_suggested posé");
+
+    // Rétention recalculée AVANT sync (miroir v1 : le doc IA-daté doit être
+    // purgé comme un doc humain-daté).
+    let (retention, syncs, metas): (Option<chrono::NaiveDate>, i64, i64) = sqlx::query_as(
+        "SELECT retention_until, \
+         (SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'), \
+         (SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta') \
+         FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("post-états");
+    assert_eq!(retention, Some(chrono::NaiveDate::from_ymd_opt(2036, 4, 15).unwrap()));
+    assert_eq!(metas, 1, "exactement UN job meta");
+    assert!(syncs >= 1, "sync Meili enfilé après meta");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_job_already_typed_first_extraction_no_classify() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    // Doc DÉJÀ TYPOSé à l'ingestion + première extraction → SEUL le job
+    // meta doit appeler l'IA (pas de classification).
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": "Titre IA", "meta": null}"#}}]
+        })))
+        .mount(&ai)
+        .await;
+
+    let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    // Drain des syncs.
+    while run_once(&ctx.state, &ctx.ged).await {}
+
+    let calls = ai.received_requests().await.unwrap_or_default()
+        .into_iter().filter(|r| r.url.path() == "/v1/chat/completions").count();
+    assert_eq!(calls, 1, "typed → PAS de classification, meta seul");
+    let (titre, ai_meta): (String, bool) = sqlx::query_as(
+        "SELECT titre, ai_meta_suggested FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état");
+    assert_eq!(titre, "Titre IA");
+    assert!(ai_meta);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_job_not_enqueued_when_classification_fails() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    // AUCUN mock → classification échoue (404) → PAS de job meta.
+    let id = insert_ai_document(&ctx, None, None, None).await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    // Drain du sync (enfilé par l'extract) — AUCUN job meta ne doit exister.
+    while run_once(&ctx.state, &ctx.ged).await {}
+
+    let metas: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("compte meta");
+    assert_eq!(metas, 0, "classification échouée → pas de meta");
+    let ai_meta: bool = sqlx::query_scalar("SELECT ai_meta_suggested FROM documents WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("flag");
+    assert!(!ai_meta);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_job_never_enqueued_on_reindex() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    // Doc déjà EXTRAIT (text_content présent, déjà typé) + job extract =
+    // réindex PUT/admin → AUCUN appel IA, AUCUN job meta (Review Focus 2 :
+    // pas d'enrichissement rétroactif du corpus).
+    let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET text_content = 'déjà extrait' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("text_content pré-existant");
+    insert_job(&ctx, &id, "extract", 2).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "réindex traité");
+    // Drain du sync — aucun meta ne doit être enfilé ni traité.
+    while run_once(&ctx.state, &ctx.ged).await {}
+
+    let calls = ai.received_requests().await.unwrap_or_default()
+        .into_iter().filter(|r| r.url.path() == "/v1/chat/completions").count();
+    assert_eq!(calls, 0, "réindex : zéro appel IA");
+    let metas: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("compte meta");
+    assert_eq!(metas, 0);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_job_never_touches_human_title_or_existing_keys() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    sqlx::query("UPDATE document_types SET meta_schema = $2 WHERE id = $1")
+        .bind(SEED_FACTURE)
+        .bind(json!([{"key": "numero", "label": "Numéro", "kind": "text"}]))
+        .execute(&ctx.state.pool)
+        .await
+        .expect("schema facture");
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": "Titre IA écrasant", "date_fin": "2026-05-20", "meta": {"numero": "IA-123"}}"#}}]
+        })))
+        .mount(&ai)
+        .await;
+
+    // Titre HUMAIN (≠ filename) + metadata existante sur la même clé.
+    let id = insert_ai_document(
+        &ctx,
+        Some(SEED_FACTURE),
+        Some("Mon titre manuel"),
+        Some(json!({"numero": "MANUEL"})),
+    )
+    .await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    // Drain des syncs.
+    while run_once(&ctx.state, &ctx.ged).await {}
+
+    let (titre, metadata, date_fin, ai_meta): (String, Option<Value>, Option<chrono::NaiveDate>, bool) =
+        sqlx::query_as(
+            "SELECT titre, metadata, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("état méta");
+    assert_eq!(titre, "Mon titre manuel", "titre humain JAMAIS écrasé");
+    assert_eq!(
+        metadata,
+        Some(json!({"numero": "MANUEL"})),
+        "clé existante JAMAIS écrasée"
+    );
+    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()));
+    assert!(ai_meta, "dates posées = flag");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_job_invalid_json_no_writes() {
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "réponse hors-sujet sans JSON"}}]
+        })))
+        .mount(&ai)
+        .await;
+
+    let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité sans échec");
+
+    let (titre, ai_meta, metas): (String, bool, i64) = sqlx::query_as(
+        "SELECT titre, ai_meta_suggested, \
+         (SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta' AND state = 'done') \
+         FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
+    assert_ne!(titre, "réponse hors-sujet sans JSON", "aucune écriture");
+    assert!(!ai_meta, "pas de flag sans écriture");
+    assert_eq!(metas, 1, "job meta terminé NORMALEMENT (jamais d'échec)");
     ctx.teardown().await;
 }
