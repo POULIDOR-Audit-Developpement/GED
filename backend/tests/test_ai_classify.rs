@@ -487,13 +487,16 @@ async fn worker_hook_disabled_no_call() {
         .execute(&ctx.state.pool)
         .await
         .expect("UPDATE stored_path");
-    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    // Review I3 : l'invariant doit être épinglé sur l'endpoint VIVANT
+    // (doc-ia) — un stub sur un endpoint mort passerait trivialement.
+    mount_docia_post(&ctx.ai_server, "w3").await;
+    mount_docia_result(&ctx.ai_server, "w3", "done", Some("facture")).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
     assert_eq!(type_id, None, "GED_AI_ENABLED=0 : doc sans type");
     assert!(!ai_suggested);
-    assert_eq!(chat_calls(&ctx.ai_server).await, 0, "aucun appel IA (Review Focus 6)");
+    assert_eq!(docia_calls(&ctx.ai_server).await, 0, "aucun appel doc-ia (Review Focus 6)");
     ctx.teardown().await;
 }
 
@@ -867,5 +870,151 @@ async fn ai_suggestions_cascade_on_document_delete() {
         .await
         .expect("comptage après purge");
     assert_eq!(lignes.0, 0, "CASCADE : suggestions emportées avec le document");
+    ctx.teardown().await;
+}
+
+
+// ---------------------------------------------------------------------------
+// Review fix (I2 / I4) — Review Focus 2/3 épinglés + garde titre humain
+// ---------------------------------------------------------------------------
+
+/// stub GET → `skipped` (format non analysable).
+async fn mount_docia_skipped(server: &MockServer, id: &str) {
+    mount_docia_result(server, id, "skipped", None).await;
+}
+
+#[tokio::test]
+async fn classify_skipped_no_meta_job() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "sk1").await;
+    mount_docia_skipped(&ctx.ai_server, "sk1").await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
+
+    assert!(!applied, "skipped : aucun enrichissement");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    // Review Focus 3 : skipped → le worker n'enfile JAMAIS de job `meta`
+    // (une seule tentative par ingestion).
+    let meta: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
+    )
+    .bind(&id)
+    .fetch_optional(&ctx.state.pool)
+    .await
+    .expect("SELECT job meta");
+    assert!(meta.is_none(), "skipped : aucun job meta enqueue");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_error_status_no_write() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "er1").await;
+    mount_docia_result(&ctx.ai_server, "er1", "error", None).await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
+
+    assert!(!applied, "error : aucun enrichissement");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_poll_timeout_leaves_untyped() {
+    // Review Focus 2 (e2e) : analyse toujours `running` → la patience
+    // GED_AI_TIMEOUT_MS (10 s dans le mount de test) s'épuise → aucune
+    // écriture, le job extract se complète normalement (le worker ignore
+    // le booléen — l'IA ne fait jamais échouer l'ingestion).
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
+    write_upload(&ctx, &id);
+    mount_docia_post(&ctx.ai_server, "to1").await;
+    mount_docia_result(&ctx.ai_server, "to1", "running", None).await;
+
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
+
+    assert!(!applied, "patience épuisée : aucun enrichissement");
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id, None);
+    assert!(!ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_titre_custom_not_overwritten() {
+    // Review I4 : garde `titre = filename` — un titre HUMAIN (≠ filename)
+    // n'est jamais écrasé ; les autres champs (dates vides) restent
+    // suggérés (wrote → applied) mais « titre » n'apparaît PAS dans
+    // ai_meta_keys.
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
+    write_upload(&ctx, &id);
+    sqlx::query("UPDATE documents SET titre = 'Titre humain choisi' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("titre humain");
+    mount_docia_post(&ctx.ai_server, "mt1").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/mt1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "mt1", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "FICTIF",
+                "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {
+                    "titre": {"value": "Titre IA écraseur", "confidence": 0.9},
+                    "date_debut": {"value": "2026-01-20", "confidence": 0.9},
+                    "date_fin": {"value": null, "confidence": 0.1}
+                },
+                "warnings": []
+            },
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    let applied = ged_am::ai::extract_meta(
+        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+    )
+    .await;
+    assert!(applied, "les dates vides sont suggérées malgré le titre humain");
+
+    let (titre, keys): (String, Value) = sqlx::query_as(
+        "SELECT titre, ai_meta_keys FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
+    assert_eq!(titre, "Titre humain choisi", "garde titre = filename : jamais écrasé");
+    let keys: std::collections::BTreeSet<String> = keys
+        .as_array()
+        .expect("tableau ai_meta_keys")
+        .iter()
+        .map(|k| k.as_str().expect("clé string").to_string())
+        .collect();
+    assert!(
+        !keys.contains("titre"),
+        "le titre non écrit n'est PAS marqué (attribution vérace), clés = {keys:?}"
+    );
     ctx.teardown().await;
 }

@@ -56,7 +56,7 @@ fn docia_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .use_rustls_tls()
             .build()
-            .expect("client reqwest (rustls) — configuration statique valide")
+            .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
@@ -147,6 +147,7 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
     let endpoint = format!("/api/v1/analyses/{analysis_id}");
     let echeance = tokio::time::Instant::now() + Duration::from_millis(patience_ms);
     loop {
+        let mut terminal: Option<Value> = None;
         match state
             .m2m
             .call_discovered_service(
@@ -160,10 +161,17 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
             .await
         {
             Ok(reponse) if reponse.status == 200 => {
-                let corps = reponse.json?;
-                match corps.get("status").and_then(Value::as_str) {
-                    Some("done") | Some("error") | Some("skipped") => return Some(corps),
-                    Some("pending") | Some("running") | _ => {}
+                // Corps 200 non JSON → warn + RE-POLLING (review M9 : la
+                // patience est consommée comme promis, pas de sortie
+                // immédiate).
+                match reponse.json {
+                    Some(corps) => match corps.get("status").and_then(Value::as_str) {
+                        Some("done") | Some("error") | Some("skipped") => {
+                            terminal = Some(corps)
+                        }
+                        _ => {}
+                    },
+                    None => warn!("⚠️ GET analyse doc-ia : corps non JSON — re-polling"),
                 }
             }
             Ok(reponse) => {
@@ -175,6 +183,9 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
             Err(err) => {
                 warn!("⚠️ GET analyse doc-ia : {err} — re-polling");
             }
+        }
+        if let Some(corps) = terminal {
+            return Some(corps);
         }
         if tokio::time::Instant::now() + POLL_INTERVAL > echeance {
             warn!(

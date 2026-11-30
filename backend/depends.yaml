@@ -1,19 +1,17 @@
-# ============================================================
-# Dépendances inter-apps de GED AM
-# ============================================================
-# Déclaré au Hub à chaque register par le socle
-# (hub-client app.rs::sync_state_to_hub → push_depends, best-effort) —
-# alimente le dashboard dépendances du Hub (table app_dependencies).
+# Dépendances inter-apps de GED (slug ged-am)
+# (voyage avec git ; poussé au Hub à chaque register par hub-client,
+# best-effort — alimente le dashboard dépendances du Hub).
 #
-# ⚠️ Le Dockerfile.backend fait `COPY depends.yaml /app/depends.yaml`
-# (le socle le cherche dans le CWD runtime).
+# ⚠️ Slugs : TOUJOURS le slug RÉEL au registre du Hub (résolution par
+# préfixe du socle : « file-transfert » est le slug exact partagé).
 #
-# Slug canonique du registre Hub (service partagé IS_SHARED, cf.
-# backend/m2m_share.yaml du service).
+# NB (variante Rust) : ce fichier vit dans backend/ car le contexte de
+# build Docker est ./backend ; le Dockerfile le COPY en /app/depends.yaml
+# (emplacement cherché par le socle au runtime).
 depends_on:
+  - slug: file-transfert
+    note: "Partage externe de documents (POST /api/dispatch/m2m/flux/{flux_id}/push en multipart, header X-App-Slug: ged-am) + listing des flux (GET /api/dispatch/m2m/flux) ; trace locale ft_shares"
+  - slug: proxy-metier
+    note: "Rattachement des documents aux identités externes Philia (GET /api/persons/lookup — recherche q/kind/limit et résolution id/kind, headers X-Slug: proxy-metier + X-App-Slug: ged-am) ; cache local person_cache"
   - slug: doc-ia
-    note: >
-      Intelligence documentaire : classification du type + extraction de
-      métadonnées (titre, dates, champs du meta_schema) via POST/GET
-      /api/v1/analyses (2 analyses par document, best-effort — la GED
-      fonctionne sans doc-ia, les documents restent sans suggestions).
+    note: "Intelligence documentaire (v0.4, design 2026-11-30-docia-branchement-ged) : classification du type + extraction de métadonnées (titre, dates, champs du meta_schema) via POST/GET /api/v1/analyses (2 analyses par document, best-effort — la GED fonctionne sans doc-ia, les documents restent sans suggestions)"

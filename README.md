@@ -192,7 +192,7 @@ est strictement identique à avant (aucun appel, aucun conteneur IA local).
   JAMAIS de méta : aucun enrichissement rétroactif.
 - Badge **« suggéré »** : **modifier type/champ à la main = validation**
   (badge retiré). Les documents déjà typés ne sont **jamais re-classés**.
-- Réten­tion RGPD recalculée exactement comme pour un typage manuel ; la
+- Rétention RGPD recalculée exactement comme pour un typage manuel ; la
   réponse doc-ia est stockée **sans le texte extrait** (table
   `ai_suggestions`, purge avec le document).
 

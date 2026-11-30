@@ -9,10 +9,6 @@
 //! (codes revalidés dans le catalogue filtré, UPDATE gardé anti-course),
 //! validation humaine obligatoire (flags + events inchangés).
 //!
-//! Construction PAR POINT D'USAGE (miroir `meili.rs`) :
-//! [`classify_document`] construit son client depuis `GedSettings` — pas
-//! de global, isolation des tests (`GED_AI_URL` distinct par wiremock).
-//!
 //! Le modèle ne fait JAMAIS autorité : le `type_code` renvoyé est cherché
 //! dans le catalogue chargé (filtré par cohérence `ext_kind`, miroir
 //! `check_coherence`) et l'UPDATE est gardé par `AND type_id IS NULL`
@@ -46,11 +42,11 @@ struct MetaSuggestion {
     meta: Option<serde_json::Value>,
 }
 
-/// Classifie UN document (best-effort) : pose `type_id` + `ai_suggested`
-/// si le modèle renvoie un code du catalogue filtré. `true` = type posé.
-/// `image` = 1ʳᵉ page rasterisée (Task 4 : `None` = texte seul ; un rejet
-/// 4xx amont retente une fois en texte seul, timeout/5xx = arrêt). Ne
-/// retourne JAMAIS d'erreur : tout écart est loggé et vaut `false`.
+/// Classifie UN document (best-effort) via doc-ia : envoie le FICHIER
+/// (multipart M2M), poll jusqu'à un état terminal, pose `type_id` +
+/// `ai_suggested` si le code renvoyé est du catalogue filtré. `true` =
+/// type posé. Ne retourne JAMAIS d'erreur : tout écart est loggé et vaut
+/// `false`.
 pub async fn classify_document(
     pool: &sqlx::PgPool,
     ged: &GedSettings,
@@ -552,7 +548,9 @@ pub async fn extract_meta(
 }
 
 /// Trace un événement IA (best-effort : échec → `warn!`, jamais bloquant —
-/// même sémantique que le reste de l'IA). Consumé par
+/// même sémantique que le reste de l'IA). Consumé par les jobs IA
+/// (`suggested`) et par `documents.rs` (`accepted`/`corrected`/`cleared`
+/// au PUT humain) — alimente le dashboard `/api/admin/ai/stats`.
 pub async fn record_event(pool: &sqlx::PgPool, document_id: &str, event: &str, type_code: Option<&str>) {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(err) = sqlx::query(
