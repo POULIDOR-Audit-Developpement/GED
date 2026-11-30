@@ -733,3 +733,100 @@ async fn first_page_image_rasterizes_pdf() {
         .await;
     assert_eq!(got, None, "PDF corrompu : None");
 }
+
+// ---------------------------------------------------------------------------
+// v2.1 — VISION SANS OCR (demande utilisateur, report de la revue 0.14.0) :
+// un document à texte vide/extrait nul (scan sans couche texte, outcome
+// `Text("")` du worker) est classé ET enrichi d'après l'IMAGE seule — la
+// garde « texte vide » ne bloque plus quand une image 1ʳᵉ page est
+// fournie. Sans texte NI image : rien à envoyer (false, aucun appel).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn classify_vision_only_without_text() {
+    let Some(ctx) = mount(true).await else { return };
+    // Doc sans AUCUN texte (text_content NULL) : scan sans couche texte.
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    mount_chat(&ctx.ai_server, r#"{"type_code":"facture"}"#).await;
+    let png = vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4];
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &id,
+        Some(&("image/png".to_string(), png)),
+    )
+    .await;
+    assert!(applied, "classification vision sans texte réussie");
+
+    let bodies = chat_bodies(&ctx.ai_server).await;
+    let user = &bodies[0]["messages"][1]["content"];
+    assert!(user.is_array(), "contenu vision = tableau : {user}");
+    let prompt_text = user[0]["text"].as_str().expect("texte du prompt");
+    assert!(
+        prompt_text.contains("Aucun texte extractible"),
+        "prompt adapté sans texte : {prompt_text}"
+    );
+    assert!(!prompt_text.contains("Texte du document"), "{prompt_text}");
+    assert_eq!(user[1]["type"], "image_url", "image présente : {user}");
+
+    let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE));
+    assert!(ai_suggested);
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn classify_no_text_no_image_returns_false() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    // AUCUN mock → tout appel serait compté ; aucun ne doit partir.
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &id, None).await;
+    assert!(!applied, "ni texte ni image : rien à envoyer");
+    assert_eq!(chat_calls(&ctx.ai_server).await, 0, "zéro appel IA");
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn meta_vision_only_applies_without_text() {
+    let Some(ctx) = mount(true).await else { return };
+    // Doc TYPÉ sans texte (scan) : le job meta travaille sur l'image seule.
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": "Scan facture EDF", "date_fin": "2026-06-30", "meta": null}"#}}]
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    let png = vec![0x89, 0x50, 0x4E, 0x47, 9, 9, 9];
+    // extract_meta rasterise/lit depuis uploads_dir + stored_path : fixture
+    // fichier réel image/png (octets bruts, aucun OCR requis). Le titre est
+    // remis au DÉFAUT filename (le garde `titre = filename` doit alors
+    // accepter la suggestion — sinon il le refuse, comportement 0.14.0).
+    let dir = tempfile::tempdir().expect("tmpdir");
+    std::fs::create_dir_all(dir.path().join("ai")).expect("mkdir ai/");
+    std::fs::write(dir.path().join("ai/scan.png"), &png).expect("écriture PNG");
+    sqlx::query(
+        "UPDATE documents SET stored_path = 'ai/scan.png', mime_type = 'image/png', \
+         titre = filename WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("update stored_path + titre défaut");
+    let applied = ged_am::ai::extract_meta(&ctx.state.pool, &ctx.ged, dir.path().to_str().expect("utf8"), &id).await;
+    assert!(applied, "meta vision sans texte réussie");
+
+    let (titre, date_fin, ai_meta): (String, Option<chrono::NaiveDate>, bool) = sqlx::query_as(
+        "SELECT titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
+    assert_eq!(titre, "Scan facture EDF", "titre suggéré sans texte");
+    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap()));
+    assert!(ai_meta);
+    ctx.teardown().await;
+}
