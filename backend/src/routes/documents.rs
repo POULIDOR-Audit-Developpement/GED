@@ -226,6 +226,11 @@ pub struct DocumentRow {
     /// design 2026-11-29) — `true` jusqu'à la première modification humaine
     /// du champ concerné (PUT).
     pub ai_meta_suggested: bool,
+    /// Suivi d'origine IA par champ (migration 010, design 2026-11-30) —
+    /// tableau JSONB des clés écrites par le job `meta` ("titre",
+    /// "date_debut", "date_fin", clés `metadata`) ; une édition humaine
+    /// retire exactement la clé modifiée (PUT). Badge par champ du viewer.
+    pub ai_meta_keys: Value,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
@@ -239,7 +244,7 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, 
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
-     d.ai_meta_suggested, \
+     d.ai_meta_suggested, d.ai_meta_keys, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
@@ -285,6 +290,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "type_libelle": row.type_libelle,
         "aiSuggested": row.ai_suggested,
         "aiMetaSuggested": row.ai_meta_suggested,
+        "aiMetaKeys": row.ai_meta_keys,
     })
 }
 
