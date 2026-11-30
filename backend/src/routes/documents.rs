@@ -329,6 +329,10 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
         "type_libelle": row.type_libelle,
         "domain": row.type_domain,
         "status": row.status,
+        // Task 4 (design 2026-11-30) : metadata indexée ENTIÈRE (cherchable
+        // — « ACME » trouve la facture) mais JAMAIS renvoyée dans les hits
+        // (garde G2 côté /search). Peut être null (doc sans metadata).
+        "metadata": row.metadata,
         "date_debut": row.date_debut.map(|d| d.to_string()),
         "date_fin": row.date_fin.map(|d| d.to_string()),
         "retention_until": row.retention_until.map(|d| d.to_string()),
