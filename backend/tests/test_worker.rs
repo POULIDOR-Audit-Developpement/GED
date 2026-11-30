@@ -1251,11 +1251,23 @@ async fn insert_ai_document(
     titre: Option<&str>,
     metadata: Option<Value>,
 ) -> String {
+    insert_ai_document_pdf(ctx, type_id, titre, metadata, minimal_pdf("Facture EDF de mars")).await
+}
+
+/// Variante avec bytes PDF explicites (v2.1 : PDF « scan » SANS couche
+/// texte pour le flux vision sans OCR).
+async fn insert_ai_document_pdf(
+    ctx: &Ctx,
+    type_id: Option<&str>,
+    titre: Option<&str>,
+    metadata: Option<Value>,
+    pdf: Vec<u8>,
+) -> String {
     let id = uuid::Uuid::new_v4().to_string();
     let stored = format!("ai/{id}.pdf");
     let full = ctx.uploads.path().join(&stored);
     std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir ai/");
-    std::fs::write(&full, minimal_pdf("Facture EDF de mars")).expect("écriture PDF fixture");
+    std::fs::write(&full, pdf).expect("écriture PDF fixture");
     let filename = format!("{id}.pdf");
     sqlx::query(
         "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
@@ -1539,5 +1551,53 @@ async fn meta_job_invalid_json_no_writes() {
     assert_ne!(titre, "réponse hors-sujet sans JSON", "aucune écriture");
     assert!(!ai_meta, "pas de flag sans écriture");
     assert_eq!(metas, 1, "job meta terminé NORMALEMENT (jamais d'échec)");
+    ctx.teardown().await;
+}
+
+
+#[tokio::test]
+async fn meta_job_vision_without_ocr_end_to_end() {
+    // v2.1 — scan SANS couche texte (pdftotext vide → OCR vide → Text("")) :
+    // classification VISION puis job meta travaillent sur l'image seule.
+    let Some((ctx, ai)) = mount_ai().await else { return };
+    if !has_bin("pdftotext") || !has_bin("pdftoppm") || !has_bin("tesseract") {
+        eprintln!("⏭️ SKIP : poppler/tesseract absents de l'hôte");
+        return;
+    }
+    // Ordre des appels (FIFO) : 1 = classification, 2 = meta.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"type_code": "facture"}"#}}]
+        })))
+        .up_to_n_times(1)
+        .mount(&ai)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": r#"{"titre_suggere": "Scan facture EDF", "date_fin": "2026-07-31", "meta": null}"#}}]
+        })))
+        .mount(&ai)
+        .await;
+
+    let id = insert_ai_document_pdf(&ctx, None, None, None, minimal_pdf("")).await;
+    insert_job(&ctx, &id, "extract", 2).await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité");
+    while run_once(&ctx.state, &ctx.ged).await {}
+
+    let (type_id, titre, date_fin, ai_meta): (Option<String>, String, Option<chrono::NaiveDate>, bool) =
+        sqlx::query_as(
+            "SELECT type_id, titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("état méta");
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "classé par vision sans texte");
+    assert_eq!(titre, "Scan facture EDF", "titre suggéré sur scan");
+    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()));
+    assert!(ai_meta);
     ctx.teardown().await;
 }

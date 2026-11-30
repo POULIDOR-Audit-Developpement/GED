@@ -205,6 +205,11 @@ sûrs (`GED_AI_URL=http://ai:11434`, `GED_AI_TIMEOUT_MS=10000`,
   (seulement si absentes) — posés avec le flag `aiMetaSuggested`. Les
   réindexations PUT/admin ne déclenchent JAMAIS `meta` : aucun
   enrichissement rétroactif du corpus.
+- **Vision sans OCR (v2.1)** : un document **sans texte extractible**
+  (scan sans couche texte — extraction vide) est classé **et** enrichi
+  d'après son **image seule** : la garde « texte vide » ne bloque plus
+  quand l'image 1ʳᵉ page est disponible. Sans texte **ni** image
+  (rasterisation impossible), l'IA s'abstient — best-effort inchangé.
 - Le document affiche alors un badge **« suggéré »** avec une icône dans la
   liste : **modifier le type / le champ à la main = validation** (le badge
   disparaît) — l'IA ne fait jamais autorité.

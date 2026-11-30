@@ -253,7 +253,15 @@ pub async fn classify_document(
             return false;
         }
     };
-    if type_id.is_some() || text.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    if type_id.is_some() {
+        return false;
+    }
+    // Vision sans OCR (v2.1, demande utilisateur) : texte vide/extrait nul
+    // toléré SI une image 1ʳᵉ page est fournie — le modèle classifie
+    // d'après l'image (scans sans couche texte). Ni texte ni image : rien
+    // à envoyer au modèle.
+    let has_text = !text.as_deref().map(str::trim).unwrap_or("").is_empty();
+    if !has_text && image.is_none() {
         return false;
     }
 
@@ -290,11 +298,17 @@ pub async fn classify_document(
             list.push_str(&format!("- {code} — {libelle}\n"));
         }
     }
-    let user_prompt = format!(
-        "Types possibles :\n{}\n\nTexte du document :\n{}",
-        list,
-        truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
-    );
+    let mut user_prompt = format!("Types possibles :\n{}\n", list);
+    if has_text {
+        user_prompt.push_str(&format!(
+            "\nTexte du document :\n{}",
+            truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
+        ));
+    } else {
+        user_prompt.push_str(
+            "\nAucun texte extractible (document scanné) — classifie à partir de l'image.",
+        );
+    }
 
     // 4. Appel IA (API OpenAI-compatible, déterministe) — image 1ʳᵉ page
     //    jointe quand disponible (Task 4) ; fallback TEXTE SEUL UNIQUEMENT
@@ -414,7 +428,11 @@ pub async fn extract_meta(
     let Some(type_id) = type_id else {
         return false; // sans type : pas de job meta (enfile par le worker)
     };
-    if text.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    // Vision sans OCR (v2.1) : texte vide toléré SI l'image 1ʳᵉ page est
+    // disponible (rasterisation PDF ou lecture image directe) ; ni l'un ni
+    // l'autre → rien à envoyer au modèle.
+    let has_text = !text.as_deref().map(str::trim).unwrap_or("").is_empty();
+    if !has_text && stored_path.is_none() {
         return false;
     }
 
@@ -454,10 +472,16 @@ pub async fn extract_meta(
             list.join(", ")
         ));
     }
-    prompt.push_str(&format!(
-        "\nTexte du document :\n{}",
-        truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
-    ));
+    if has_text {
+        prompt.push_str(&format!(
+            "\nTexte du document :\n{}",
+            truncate_bytes(text.as_deref().unwrap_or(""), ged.ged_ai_max_text_bytes),
+        ));
+    } else {
+        prompt.push_str(
+            "\nAucun texte extractible (document scanné) — extrais les métadonnées à partir de l'image.",
+        );
+    }
 
     // 3. Appel vision (image 1ʳᵉ page quand rasterisable, miroir Task 4) —
     //    chemin serveur canonique (UPLOADS_DIR + stored_path, miroir worker).
