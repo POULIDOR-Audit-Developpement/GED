@@ -9,6 +9,7 @@
 //! tokenisée du squelette, tests recopiés au fil des tâches).
 
 pub mod ai;
+pub mod docia;
 pub mod extraction;
 pub mod meili;
 pub mod person_cache;
