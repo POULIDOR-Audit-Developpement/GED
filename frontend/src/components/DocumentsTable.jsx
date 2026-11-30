@@ -3,6 +3,7 @@ import { Archive, Bot, Check, Download, FileText, History, MoreHorizontal, Penci
 import { useApiMutation } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
+import MetaChips from './MetaChips.jsx'
 
 // Rendu sûr de l'extrait de recherche (snippet Meili, Task 1 viewer PDF) :
 // split sur les seules balises littérales <mark>/</mark> produites par
@@ -308,6 +309,7 @@ export default function DocumentsTable({
   onShare,
   onReindex,
   reindexPending = false,
+  processing = new Map(),
   types = [],
   onEditMetadata = null,
 }) {
@@ -351,6 +353,9 @@ export default function DocumentsTable({
           {items.map((doc) => {
             const overdue = isOverdue(doc.date_fin)
             const days = daysUntil(doc.date_fin)
+            // IA en direct : phase du document surveillé ('extract'|'meta'),
+            // null = repos (lib/aiLive — calcul DocumentsView).
+            const phase = processing.get(doc.id) ?? null
             const personLabel =
               (doc.personName || doc.person_name || '').trim()
             const openDoc = () => {
@@ -409,18 +414,54 @@ export default function DocumentsTable({
                   {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
                       IA v1 : icône Bot quand le type a été posé par la
                       classification (title explicatif ; toute modification
-                      humaine du type fait tomber aiSuggested côté API). */}
-                  <span
-                    className="hub-badge hub-badge--pill"
-                    title={doc.aiSuggested && doc.type_libelle
-                      ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                      : undefined}
-                  >
-                    {doc.type_libelle || 'Sans type'}
-                    {doc.aiSuggested && doc.type_libelle && (
-                      <Bot size={14} className="hub-icon" aria-hidden="true" />
+                      humaine du type fait tomber aiSuggested côté API).
+                      IA en direct (design 2026-11-30-ia-en-direct) : pendant
+                      le traitement d'un dépôt de la session, badge d'étape
+                      pulsant (phase extract/meta, lib/aiLive) sous le
+                      libellé, puis étiquettes de métadonnées MetaChips —
+                      tout le travail IA regroupé dans la colonne Type. */}
+                  <div className="ged-type-cell">
+                    {phase && doc.type_libelle ? (
+                      /* Vérité d'attribution : Bot + title IA SEULEMENT si le
+                         type vient réellement de l'IA (doc.aiSuggested) — un
+                         dépôt typé manuellement ne doit pas prétendre à une
+                         provenance IA pendant la phase meta (revue #4). */
+                      <span
+                        className="hub-badge hub-badge--pill"
+                        title={doc.aiSuggested
+                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                          : undefined}
+                      >
+                        {doc.type_libelle}
+                        {doc.aiSuggested && (
+                          <Bot size={14} className="hub-icon" aria-hidden="true" />
+                        )}
+                      </span>
+                    ) : phase ? (
+                      <span className="hub-badge hub-badge--pill">Sans type</span>
+                    ) : (
+                      <span
+                        className="hub-badge hub-badge--pill"
+                        title={doc.aiSuggested && doc.type_libelle
+                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                          : undefined}
+                      >
+                        {doc.type_libelle || 'Sans type'}
+                        {doc.aiSuggested && doc.type_libelle && (
+                          <Bot size={14} className="hub-icon" aria-hidden="true" />
+                        )}
+                      </span>
                     )}
-                  </span>
+                    {phase && (
+                      <span className="ged-ai-work" role="status" aria-live="polite">
+                        <i aria-hidden="true" />
+                        <i aria-hidden="true" />
+                        <i aria-hidden="true" />
+                        {phase === 'extract' ? 'Extraction du texte…' : 'Métadonnées en cours…'}
+                      </span>
+                    )}
+                    <MetaChips doc={doc} types={types} />
+                  </div>
                 </td>
                 <td>
                   {doc.date_fin ? (
