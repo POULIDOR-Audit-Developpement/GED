@@ -1,3 +1,35 @@
+## [0.18.0] - 30 novembre 2026
+
+### ⚡ Bascule du moteur IA vers doc-ia (service partagé du parc)
+
+- **Plus de conteneur Ollama local** : le worker envoie chaque nouveau
+  document au service **doc-ia** du parc via M2M (discovery Hub) — POST
+  analyse (fichier + profil : catégories filtrées par domaine, champs du
+  `meta_schema`) puis polling asynchrone (patience totale
+  `GED_AI_TIMEOUT_MS`, défaut 60 s). Le service fait lui-même
+  extraction/OCR/vision (modèle vision côté doc-ia 0.4.0).
+- **Gardes inchangées** : le code renvoyé est revalidé dans le catalogue
+  (défense en profondeur), UPDATE gardé par `type_id IS NULL` ; titre
+  humain jamais écrasé (`titre = filename`), dates seulement si vides,
+  clés du schéma seulement si absentes ; le modèle ne fait jamais
+  autorité, toute validation reste humaine (flags + events inchangés).
+- **RGPD** : réponse doc-ia stockée SANS le texte extrait (nouvelle table
+  `ai_suggestions`, migration 012, CASCADE au hard-delete du sweep) ;
+  rétention recalculée après toute écriture IA (miroir typage manuel).
+- **Supervision** : `/api/admin/ai/status` sonde désormais `GET
+  /api/v1/models` du service (modèle actif/installés, Ollama joignable) ;
+  `/api/admin/ai/stats` inchangé (`ai_events`, vrais taux).
+- **Dépendance déclarée** au Hub (`depends.yaml` : file-transfert,
+  proxy-metier, doc-ia) — alimente le dashboard dépendances.
+- **Nettoyage du moteur local** : conteneur `ai` + volume `ollama_data`
+  supprimés du compose (plus de profil `ai`, plus de `make ai-pull`) ;
+  client Ollama/vision retiré du backend ; settings réduits à
+  `GED_AI_ENABLED` (défaut 0) + `GED_AI_TIMEOUT_MS` (défaut 60000).
+- **Best-effort absolu** : doc-ia down / timeout / analyse en erreur ou
+  `skipped` → document sans type ni suggestions, ingestion/OCR/recherche/
+  purge 100 % nominales (jamais d'échec d'ingestion).
+- **Prérequis** : doc-ia 0.4.0+ déployé et enregistré au Hub.
+
 ## [0.17.0] - 30 novembre 2026
 
 ### ⚡ IA en direct sur la liste des documents (badge d'étape + étiquettes de métadonnées)
