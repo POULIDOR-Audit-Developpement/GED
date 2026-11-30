@@ -1,3 +1,15 @@
+## [0.16.1] - 30 novembre 2026
+
+### ⚡ Statut IA admin : URL réelle du conteneur affichée
+
+- `GET /api/admin/ai/status` expose désormais `url` (GED_AI_URL réellement
+  sondée, trimée) dans les trois branches de réponse (désactivé, conteneur
+  down, opérationnel) — jusqu'ici le panneau admin affichait le placeholder
+  littéral `{GED_AI_URL}` codé en dur faute d'URL dans la réponse.
+- Panneau Admin → IA : l'URL affichée vient de la réponse du backend,
+  fallback `GED_AI_URL` si la clé est absente (déploiement défilant).
+- Tests : assertion `url` dans les 3 tests de statut (up / down / disabled).
+
 ## [0.16.0] - 30 novembre 2026
 
 ### ⚡ Panneau métadonnées viewer (badges IA par champ) + métadonnées cherchables
