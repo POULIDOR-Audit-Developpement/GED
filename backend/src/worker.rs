@@ -532,6 +532,13 @@ async fn process_job(
     match job_type {
         "extract" => process_extract(state, ged, job_id, document_id, attempts).await,
         "sync" => process_sync(state, ged, job_id, document_id, attempts).await,
+        "meta" => {
+            // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
+            // : best-effort — le résultat booléen est ignoré, l'IA ne fait
+            // JAMAIS échouer le worker (miroir classification v1).
+            ai::extract_meta(&state.pool, ged, &state.cfg.uploads_dir, document_id).await;
+            let _ = complete_job(&state.pool, job_id).await;
+        }
         other => {
             warn!("⚠️ Job {job_id} : type inconnu « {other} » — abandonné");
             let _ = complete_job(&state.pool, job_id).await;
@@ -607,8 +614,36 @@ async fn process_extract(
             // Best-effort : le résultat booléen est ignoré — l'IA ne fait
             // jamais échouer l'ingestion, et le job `sync` enqueue plus bas
             // indexera le type appliqué (une seule passe Meili).
+            let mut classified = false;
             if ged.ged_ai_enabled && text_content.is_none() && type_id.is_none() {
-                ai::classify_document(&state.pool, ged, document_id).await;
+                // Vision (Task 4) : image 1ʳᵉ page rasterisée et passée à la
+                // classification — `None` (échec rasterisation) = texte seul.
+                let image =
+                    crate::extraction::first_page_image(&full.to_string_lossy(), mime).await;
+                classified =
+                    ai::classify_document(&state.pool, ged, document_id, image.as_ref()).await;
+            }
+            // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
+            // : PREMIÈRE extraction uniquement (les réindex PUT/admin ne
+            // déclenchent JAMAIS de meta — aucun enrichissement rétroactif
+            // du corpus), quand la classification a RÉUSSI ou que le document
+            // était DÉJÀ typé. Échec de classification → pas de meta (une
+            // seule tentative par ingestion). Best-effort (INSERT loggé).
+            if ged.ged_ai_enabled
+                && text_content.is_none()
+                && (classified || type_id.is_some())
+            {
+                let meta_job_id = uuid::Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')",
+                )
+                .bind(&meta_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+                {
+                    error!("❌ Enqueue job meta ({document_id}) : {err}");
+                }
             }
             let _ = complete_job(&state.pool, job_id).await;
             // Enqueue du sync Meilisearch (Task 7, ruling 1 : l'INSERT est

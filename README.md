@@ -165,13 +165,13 @@ est tracé en base (`ft_shares`). Les limites sont compatibles : `DISPATCH_MAX_U
 > déploiement qui les change dans `.env` est effectif après
 > `docker compose up -d` (avant le fix, seul le défaut code s'appliquait).
 
-## Classification IA (v1)
+## Classification IA (v2 — vision + métadonnées)
 
 Optionnelle et **100 % locale** : un conteneur **Ollama** dédié (service
 compose `ai`, réseau interne, **aucun port public**) propose automatiquement
-le type des documents déposés **sans type**. Sans activation, le
-comportement est strictement identique à avant (aucun conteneur `ai`,
-aucun appel IA).
+le type des documents déposés **sans type**, puis leur **titre / dates /
+métadonnées suggérées** (job `meta`). Sans activation, le comportement est
+strictement identique à avant (aucun conteneur `ai`, aucun appel IA).
 
 ### Activation (3 temps)
 
@@ -180,14 +180,17 @@ aucun appel IA).
 COMPOSE_PROFILES=ai
 # 2) Dans le .env — activer la classification :
 GED_AI_ENABLED=1
-# 3) Télécharger le modèle dans le conteneur (~2 Go, une seule fois) :
+# 3) Télécharger le modèle dans le conteneur (~6 Go, une seule fois) :
 make ai-pull
 ```
 
-Puis `docker compose up -d`. Le modèle par défaut est `qwen2.5:3b-instruct`
-(surcharge `GED_AI_MODEL` dans le `.env` ou `make ai-pull GED_AI_MODEL_TAG=<modèle>`) ;
-les autres réglages gardent des défauts sûrs (`GED_AI_URL=http://ai:11434`,
-`GED_AI_TIMEOUT_MS=10000`, `GED_AI_MAX_TEXT_BYTES=4000`, cf. `.env.example`).
+Puis `docker compose up -d`. Le modèle par défaut est `qwen2.5vl:7b`
+(**vision** — l'image de la 1ʳᵉ page accompagne le texte OCR ; un rejet
+d'image 4xx retente en texte seul, timeout = arrêt) : surcharge
+`GED_AI_MODEL` dans le `.env` ou `make ai-pull GED_AI_MODEL_TAG=<modèle>`
+(le 3B texte seul reste possible) ; les autres réglages gardent des défauts
+sûrs (`GED_AI_URL=http://ai:11434`, `GED_AI_TIMEOUT_MS=10000`,
+`GED_AI_MAX_TEXT_BYTES=8000`, cf. `.env.example`).
 
 ### Comportement
 
@@ -195,13 +198,20 @@ les autres réglages gardent des défauts sûrs (`GED_AI_URL=http://ai:11434`,
   texte), l'IA propose un type **parmi le catalogue** (types `rh` /
   `medicosocial` inclus, filtrés selon le domaine du document) — le type est
   posé automatiquement.
+- Toujours à la **première extraction** d'un document **typé** (typage
+  classification réussie OU typage humain à l'upload), le job `meta` propose
+  un **titre** (jamais écrasé si le titre n'est plus le nom du fichier), des
+  **dates** (seulement si vides) et les **clés du `meta_schema` du type**
+  (seulement si absentes) — posés avec le flag `aiMetaSuggested`. Les
+  réindexations PUT/admin ne déclenchent JAMAIS `meta` : aucun
+  enrichissement rétroactif du corpus.
 - Le document affiche alors un badge **« suggéré »** avec une icône dans la
-  liste : **modifier le type à la main = validation** (le badge disparaît) —
-  l'IA ne fait jamais autorité.
+  liste : **modifier le type / le champ à la main = validation** (le badge
+  disparaît) — l'IA ne fait jamais autorité.
 - Les documents **déjà typés ne sont jamais re-classés** (ni à la réindex
   admin, ni à un dépôt ultérieur) : un type choisi par un humain est définitif.
-- Si le type est posé par l'IA, la rétention RGPD est recalculée exactement
-  comme pour un typage manuel.
+- Si le type ou des dates sont posés par l'IA, la rétention RGPD est
+  recalculée exactement comme pour un typage manuel.
 
 ### Panne
 
@@ -217,10 +227,10 @@ rattrape pas a posteriori (garde « première extraction »).
 - Modèle exécuté **100 % en local** : l'inférence tourne sur le **GPU de
   l'hôte** (réservation NVIDIA, opt-in), dans un conteneur sans aucun port
   publié.
-- **Aucune donnée vers une API externe** : seul le texte extrait du document
-  (tronqué à `GED_AI_MAX_TEXT_BYTES`, 4 000 octets par défaut) transite vers
-  le conteneur Ollama local ; le traitement RGPD est identique au typage
-  manuel.
+- **Aucune donnée vers une API externe** : seuls le texte extrait du document
+  (tronqué à `GED_AI_MAX_TEXT_BYTES`, 8 000 octets par défaut) et l'image de
+  sa 1ʳᵉ page transitent vers le conteneur Ollama local ; le traitement RGPD
+  est identique au typage manuel.
 
 Design détaillé :
 [`docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md`](docs/superpowers/specs/2026-11-29-ged-ia-classification-design.md).

@@ -180,3 +180,44 @@
     gap: 10px;
   }
 }
+
+/* Liste compacte des documents (Task 9, design 2026-11-29-ged-corrections-
+   ia-liste) : clic sur la ligne = visualiser (hover discret, aucune
+   animation) ; menu « … » en popover SANS lib (fermeture clic-extérieur /
+   Échap), tokens HUBCSS uniquement. */
+.ged-doc-row:hover td {
+  background: var(--hub-color-surface-muted);
+}
+.ged-actions-menu-anchor {
+  position: relative;
+}
+.ged-actions-menu-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: var(--hub-z-sticky);
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  padding: var(--hub-space-1);
+  background: var(--hub-color-surface);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  box-shadow: var(--shadow-hub-raised);
+}
+.ged-actions-menu-item {
+  justify-content: flex-start;
+  gap: var(--hub-space-2);
+  border: 0;
+  background: transparent;
+  color: var(--hub-color-text);
+  cursor: pointer;
+  min-height: 32px;
+  padding: 0 var(--hub-space-2);
+}
+.ged-actions-menu-item:hover {
+  background: var(--hub-color-surface-muted);
+}
+.ged-actions-menu-item--danger {
+  color: var(--hub-color-danger);
+}

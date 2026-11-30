@@ -45,10 +45,11 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 25 clés exactes (colonnes documents exposées +
+/// DocumentItem : 26 clés exactes (colonnes documents exposées +
 /// search_status/retention_until/metadata v2 Task 4 + identité externe
 /// Task 5 : extKind/extId/extNom/extPrenom/personName — camelCase, miroir
-/// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007)
+/// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007
+/// + aiMetaSuggested IA v2 migration 009, design 2026-11-29 Task 3)
 /// — `stored_path` JAMAIS exposé, `person_id`/`person_*` du JOIN persons
 /// disparus (shape unique, Tasks 8/10/11/12).
 fn assert_document_item_shape(item: &Value) {
@@ -58,6 +59,7 @@ fn assert_document_item_shape(item: &Value) {
     assert_eq!(
         keys,
         vec![
+            "aiMetaSuggested",
             "aiSuggested",
             "created_at",
             "date_debut",
@@ -86,7 +88,7 @@ fn assert_document_item_shape(item: &Value) {
         ],
         "shape DocumentItem exacte : {item}"
     );
-    assert_eq!(obj.len(), 25, "set de clés épinglé (aucune extra) : {item}");
+    assert_eq!(obj.len(), 26, "set de clés épinglé (aucune extra) : {item}");
     assert!(
         obj.get("stored_path").is_none(),
         "stored_path jamais exposé : {item}"
@@ -2059,6 +2061,464 @@ async fn skipped_invisible_doc_redacted() {
     assert_eq!(
         skipped[0]["existing_titre"], json!(conf_titre),
         "habilité : titre divulgué (contrôle positif)"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 (design 2026-11-29-ged-corrections-ia-liste) — PUT ext_kind/ext_id
+// : rattachement identité modifiable après dépôt (dual_option pair —
+// absents = inchangés, les deux null = détachement, les deux fournis =
+// rattachement/changement), résolution SERVEUR fail-closed (miroir upload),
+// cohérence type/kind re-validée sur le kind EFFECTIF, réindexation Meili
+// sur tout changement d'identité (ext_id/ext_kind indexés).
+// ---------------------------------------------------------------------------
+
+fn pm_item_salarie() -> Value {
+    json!({
+        "source": "philia",
+        "kind": "salarie",
+        "id": "S1",
+        "nom": "MARTIN",
+        "prenom": "Jean",
+        "ville": "Caen",
+        "dateNaissance": "1985-06-02",
+        "telephone": "02 31 55 66 77",
+        "agencyId": "agence-est",
+    })
+}
+
+async fn seed_bulletin_id(pool: &sqlx::PgPool) -> String {
+    sqlx::query_scalar("SELECT id FROM document_types WHERE code = 'bulletin_salaire'")
+        .fetch_one(pool)
+        .await
+        .expect("seed bulletin_salaire présent")
+}
+
+#[tokio::test]
+async fn put_attach_identity_and_reserved_type() {
+    let Some(ctx) = mount(&[]).await else { return };
+    mock_pm_lookup(&ctx, vec![pm_item_salarie()]).await;
+    let bulletin = seed_bulletin_id(&ctx.state.pool).await;
+
+    // Doc GÉNÉRAL (type facture « both ») déposé sans identité.
+    let (status, body) = upload_one(&ctx, None, SEED_FACTURE, "gen.pdf", b"g").await;
+    assert_eq!(status, 201, "{body}");
+    let doc_id = body["items"][0]["id"].as_str().expect("id").to_string();
+
+    // PUT : rattacher le salarié + passer au type réservé DANS LE MÊME PUT
+    // (le flux nominal de correction du design).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "ext_kind": "salarie",
+                "ext_id": "S1",
+                "type_id": bulletin,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["extKind"], "salarie", "{body}");
+    assert_eq!(body["extId"], "S1", "{body}");
+    assert_eq!(body["extNom"], "MARTIN", "snapshot du mock : {body}");
+    assert_eq!(body["personName"], "MARTIN Jean", "{body}");
+
+    // ext_source épinglé en base + snapshot persisté (résolution serveur).
+    let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture document");
+    assert_eq!(ext_source, "philia");
+    assert_eq!(
+        (ext_nom.as_str(), ext_prenom.as_deref()),
+        ("MARTIN", Some("Jean"))
+    );
+
+    // Réindexation : le changement d'identité (type compris) enfile la
+    // passe Meili (search_status='pending' + job extract).
+    let (pending, extract_jobs): (String, i64) = sqlx::query_as(
+        "SELECT search_status, (SELECT count(*) FROM jobs WHERE document_id = $1) \
+         FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture jobs");
+    assert_eq!(pending, "pending", "réindexation enfile : {pending}");
+    assert!(extract_jobs >= 1, "au moins un job enfile : {extract_jobs}");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_detach_identity_with_reserved_type_422() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let bulletin = seed_bulletin_id(&ctx.state.pool).await;
+
+    // Doc rattaché à un salarié avec le type réservé (cohérent).
+    let doc_id = insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
+
+    // Détachement SANS changement de type → le type existant (salarie)
+    // deviendrait incohérent sur un doc général → 422 explicite.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_kind": serde_json::Value::Null, "ext_id": serde_json::Value::Null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["detail"],
+        "Type incohérent avec la nouvelle identité — changez aussi le type",
+        "{body}"
+    );
+
+    // Rien n'a bougé (écriture refusée avant UPDATE).
+    let (ext_kind, ext_id): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT ext_kind, ext_id FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture document");
+    assert_eq!(
+        (ext_kind.as_deref(), ext_id.as_deref()),
+        (Some("salarie"), Some("S1")),
+        "identité intacte"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_detach_identity_with_both_type_200() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let bulletin = seed_bulletin_id(&ctx.state.pool).await;
+    let doc_id = insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
+
+    // Détachement + passage au type « both » DANS LE MÊME PUT → 200.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "ext_kind": serde_json::Value::Null,
+                "ext_id": serde_json::Value::Null,
+                "type_id": SEED_FACTURE,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["extKind"], Value::Null, "{body}");
+    assert_eq!(body["type_id"], SEED_FACTURE, "{body}");
+
+    // Les 5 colonnes ext_* NULL (CHECK tout-ou-rien 003).
+    let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT ext_source, ext_kind, ext_id, ext_nom, ext_prenom FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture document");
+    assert!(
+        ext_source.is_none()
+            && ext_kind.is_none()
+            && ext_id.is_none()
+            && ext_nom.is_none()
+            && ext_prenom.is_none(),
+        "tout-ou-rien : {ext_source:?} {ext_kind:?} {ext_id:?} {ext_nom:?} {ext_prenom:?}"
+    );
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_identity_unknown_fail_closed() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // PM répond 404 (« Personne introuvable ») → resolve_by_id NotFound →
+    // 422 « inconnue ».
+    mock_pm_unknown(&ctx).await;
+
+    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_kind": "client", "ext_id": "999"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["detail"], "Identité inconnue côté proxy-metier", "{body}");
+
+    // Fail-closed : l'ancienne identité est intacte.
+    let ext_id: Option<String> =
+        sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
+    assert_eq!(ext_id.as_deref(), Some("42"), "identité inchangée");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_identity_cache_fallback_when_proxy_down() {
+    let Some(ctx) = mount(&[]).await else { return };
+    mock_pm_down(&ctx).await;
+    // Cache local : salarié S2 (état dégradé pré-existant).
+    sqlx::query(
+        "INSERT INTO person_cache (ext_source, ext_kind, ext_id, nom, prenom, ville) \
+         VALUES ('philia', 'salarie', 'S2', 'LEMOINE', 'Ada', 'Cherbourg')",
+    )
+    .execute(&ctx.state.pool)
+    .await
+    .expect("seed person_cache salarié");
+
+    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    // PM KO → repli cache → snapshot LEMOINE Ada (miroir upload).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_kind": "salarie", "ext_id": "S2"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["extNom"], "LEMOINE", "snapshot du cache : {body}");
+    assert_eq!(body["personName"], "LEMOINE Ada", "{body}");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_identity_partial_422() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    // ext_kind seul → 422 (miroir upload, pair).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_kind": "client"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body["detail"],
+        "ext_kind et ext_id doivent être fournis ensemble",
+        "{body}"
+    );
+
+    // ext_id seul → 422.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_id": "42"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+
+    // Identité inchangée après les refus.
+    let ext_id: Option<String> =
+        sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
+    assert_eq!(ext_id.as_deref(), Some("42"));
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn put_identity_unchanged_when_absent() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    // PUT sans ext_* : identité strictement inchangée (pin existant étendu
+    // aux nouveaux champs dual_option).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"notes": "sans rattachement"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["extKind"], "client", "{body}");
+    assert_eq!(body["extId"], "42", "{body}");
+    assert_eq!(body["personName"], "DUPONT Eve", "{body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 (design 2026-11-29-ged-corrections-ia-liste) — ai_meta_suggested :
+// exposé dans DocumentItem (aiMetaSuggested) ; chute sur PUT quand le champ
+// concerné CHANGE VRAIMENT — titre/dates présents = voulus (dual_option,
+// le front ne renvoie que les champs modifiés) ; metadata présente ET
+// ≠ stockée (le front renvoie TOUJOURS metadata : sans comparaison JSONB,
+// toute sauvegarde ferait tomber le flag).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ai_meta_flag_exposed_and_drop_semantics() {
+    let Some(ctx) = mount(&[]).await else { return };
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+
+    // Prérequis : état laissé par le job `meta` (Task 5) — flag TRUE +
+    // métadonnées suggérées.
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE, metadata = $2 WHERE id = $1")
+        .bind(&doc_id)
+        .bind(json!({"mois": "janvier"}))
+        .execute(&ctx.state.pool)
+        .await
+        .expect("setup flag");
+
+    // GET expose le flag.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], true, "{body}");
+
+    // PUT metadata IDENTIQUE → flag reste TRUE (aucun champ changé).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": {"mois": "janvier"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], true, "metadata identique : {body}");
+
+    // PUT metadata DIFFÉRENTE → flag FALSE.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"metadata": {"mois": "février"}})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "metadata changée : {body}");
+
+    // Reset flag → PUT titre PRÉSENT (même contenu) → flag FALSE
+    // (présence = intention, dual_option).
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"titre": "Doc 42"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "titre présent : {body}");
+
+    // Reset flag → PUT date PRÉSENTE (null = remise à NULL) → flag FALSE.
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"date_debut": serde_json::Value::Null})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["aiMetaSuggested"], false, "date présente : {body}");
+
+    // Reset flag → PUT notes seule → flag INCHANGÉ (TRUE).
+    sqlx::query("UPDATE documents SET ai_meta_suggested = TRUE WHERE id = $1")
+        .bind(&doc_id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("reset flag");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"notes": "rien à voir avec le titre"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["aiMetaSuggested"], true,
+        "notes seules : flag inchangé : {body}"
     );
 
     ctx.teardown().await;

@@ -79,10 +79,15 @@ struct DocumentType {
     domain: String,
     /// Durée de conservation (v2) — NULL = jamais purgée automatiquement.
     retention_years: Option<i32>,
+    /// Champs de métadonnées SUGGÉRÉS (design 2026-11-29-ged-corrections-ia-
+    /// liste, Task 1) — JSONB NULL = aucun ; sinon tableau [{key, label,
+    /// kind ∈ text|number|date}] (validé à l'écriture). Préremplit l'éditeur
+    /// de métadonnées et alimente le prompt du job `meta` (Task 5).
+    meta_schema: Option<serde_json::Value>,
 }
 
 const TYPE_COLUMNS: &str =
-    "id, code, libelle, applies_to, sort_order, actif, domain, retention_years";
+    "id, code, libelle, applies_to, sort_order, actif, domain, retention_years, meta_schema";
 
 fn type_json(t: &DocumentType) -> Value {
     json!({
@@ -94,6 +99,7 @@ fn type_json(t: &DocumentType) -> Value {
         "actif": t.actif,
         "domain": t.domain,
         "retention_years": t.retention_years,
+        "meta_schema": t.meta_schema,
     })
 }
 
@@ -146,6 +152,21 @@ struct TypeInput {
     /// 'both', rétention NULL).
     #[serde(default)]
     domain: Option<String>,
+    /// Champs de métadonnées suggérés (Task 1) : absent = inchangé (PUT) /
+    /// NULL (POST), null = NULL, valeur = schéma validé (422 sinon) —
+    /// sémantique `dual_option` miroir de `retention_years`.
+    #[serde(default, deserialize_with = "dual_option_value")]
+    meta_schema: Option<Option<serde_json::Value>>,
+}
+
+/// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
+fn dual_option_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
 }
 
 /// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
@@ -206,6 +227,67 @@ fn validate_input(input: &TypeInput) -> Result<(), Response> {
             }]})),
         )
             .into_response());
+    }
+    Ok(())
+}
+
+/// Champs de métadonnées suggérés (Task 1) — 422 propre (miroir du style
+/// `domain`) si le schéma n'est pas un tableau [{key ≤ 64 caractères,
+/// label non vide, kind ∈ text|number|date}] ou si deux clés se répètent
+/// (le préremplissage de l'éditeur et le merge du job `meta` supposent des
+/// clés uniques). `None` (absent) et `Some(None)` (null) sont valides.
+fn validate_meta_schema(input: &Option<Option<serde_json::Value>>) -> Result<(), Response> {
+    let Some(Some(schema)) = input else {
+        return Ok(());
+    };
+    let Some(items) = schema.as_array() else {
+        return Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "meta_schema invalide : tableau attendu".to_string(),
+        ));
+    };
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let Some(key) = item.get("key").and_then(|v| v.as_str()) else {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "meta_schema invalide : chaque champ requiert une clé « key »".to_string(),
+            ));
+        };
+        if key.is_empty() || key.chars().count() > 64 {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "meta_schema invalide : clé vide ou > 64 caractères".to_string(),
+            ));
+        }
+        if !seen.insert(key.to_string()) {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("meta_schema invalide : clé dupliquée « {key} »"),
+            ));
+        }
+        if item
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(|label| label.is_empty())
+            .unwrap_or(true)
+        {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "meta_schema invalide : chaque champ requiert un « label » non vide".to_string(),
+            ));
+        }
+        let kind_ok = item
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|kind| matches!(kind, "text" | "number" | "date"))
+            .unwrap_or(false);
+        if !kind_ok {
+            return Err(detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "meta_schema invalide : kind ∈ text, number ou date attendu".to_string(),
+            ));
+        }
     }
     Ok(())
 }
@@ -276,9 +358,7 @@ async fn list_document_types(
     // G17 : clause domaine PARENTHÉSÉE — sans parenthèses, un `AND` ajouté
     // plus tard (filtre futur) se lierait au seul bras `domain = ANY(...)`
     // (précédence AND > OR) et rouvrirait tout le domaine 'both'.
-    let mut sql = "SELECT id, code, libelle, applies_to, sort_order, actif, domain, \
-          retention_years FROM document_types"
-        .to_string();
+    let mut sql = format!("SELECT {TYPE_COLUMNS} FROM document_types");
     if domains.is_some() {
         sql.push_str(" WHERE (domain = 'both' OR domain = ANY($1::text[]))");
     }
@@ -300,6 +380,11 @@ async fn create_document_type(
     Json(input): Json<TypeInput>,
 ) -> Response {
     if let Err(response) = validate_input(&input) {
+        return response;
+    }
+    // meta_schema (Task 1) : schéma des champs suggérés — 422 si invalide
+    // (miroir des validations domain/rétention ci-dessous).
+    if let Err(response) = validate_meta_schema(&input.meta_schema) {
         return response;
     }
     // G16 : validations au POST, miroir PUT — domain enum {rh,
@@ -327,9 +412,13 @@ async fn create_document_type(
     // domain='both', retention NULL.
     let new_domain = input.domain.clone().unwrap_or_else(|| "both".to_string());
     let new_retention = input.retention_years.flatten();
+    // meta_schema (Task 1) : absent → NULL (POST v1-inchangé), null → NULL,
+    // valeur → schéma (déjà validé).
+    let new_meta_schema = input.meta_schema.flatten();
     let created = sqlx::query_as::<_, DocumentType>(&format!(
         "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain, \
-         retention_years) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {TYPE_COLUMNS}"
+         retention_years, meta_schema) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         RETURNING {TYPE_COLUMNS}"
     ))
     .bind(&type_id)
     .bind(&input.code)
@@ -338,6 +427,7 @@ async fn create_document_type(
     .bind(sort_order)
     .bind(&new_domain)
     .bind(new_retention)
+    .bind(new_meta_schema.clone())
     .fetch_one(&state.pool)
     .await;
     match created {
@@ -353,6 +443,10 @@ async fn update_document_type(
     Json(input): Json<TypeInput>,
 ) -> Response {
     if let Err(response) = validate_input(&input) {
+        return response;
+    }
+    // meta_schema (Task 1) : schéma des champs suggérés — 422 si invalide.
+    if let Err(response) = validate_meta_schema(&input.meta_schema) {
         return response;
     }
     // Rétention (v2 Task 5) : 1..=100 sinon 422 (miroir de la contrainte
@@ -377,9 +471,12 @@ async fn update_document_type(
     }
     // Durée actuelle (pour détecter le CHANGEMENT → hook recompute) et
     // valeur effective (absent = inchangé) ; domaine courant pour la même
-    // sémantique.
-    let current: (Option<i32>, String) = match sqlx::query_as::<_, (Option<i32>, String)>(
-        "SELECT retention_years, domain FROM document_types WHERE id = $1 AND actif = true",
+    // sémantique ; meta_schema courant pour la dual_option (Task 1).
+    let current: (Option<i32>, String, Option<serde_json::Value>) = match sqlx::query_as::<
+        _,
+        (Option<i32>, String, Option<serde_json::Value>),
+    >(
+        "SELECT retention_years, domain, meta_schema FROM document_types WHERE id = $1 AND actif = true",
     )
     .bind(&type_id)
     .fetch_optional(&state.pool)
@@ -393,12 +490,19 @@ async fn update_document_type(
     let new_retention = input.retention_years.unwrap_or(current_retention);
     let retention_changed = input.retention_years.is_some() && new_retention != current_retention;
     let new_domain = input.domain.clone().unwrap_or(current.1);
+    // meta_schema (Task 1) : absent = inchangé, null = NULL, valeur = schéma.
+    let new_meta_schema = match &input.meta_schema {
+        // `value` est déjà Option<Value> : null → None (NULL), valeur → schéma.
+        Some(value) => value.clone(),
+        None => current.2,
+    };
 
     let sort_order = input.sort_order.unwrap_or(0);
     let updated = sqlx::query_as::<_, DocumentType>(
         "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
-         sort_order = $5, retention_years = $6, domain = $7 WHERE id = $1 AND actif = true \
-         RETURNING id, code, libelle, applies_to, sort_order, actif, domain, retention_years",
+         sort_order = $5, retention_years = $6, domain = $7, meta_schema = $8 \
+         WHERE id = $1 AND actif = true \
+         RETURNING id, code, libelle, applies_to, sort_order, actif, domain, retention_years, meta_schema",
     )
     .bind(&type_id)
     .bind(&input.code)
@@ -407,6 +511,7 @@ async fn update_document_type(
     .bind(sort_order)
     .bind(new_retention)
     .bind(&new_domain)
+    .bind(new_meta_schema)
     .fetch_optional(&state.pool)
     .await;
     match updated {

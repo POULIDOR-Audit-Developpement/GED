@@ -541,7 +541,8 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
   "personName": "Martin Claire",
   "type_code": "contrat",
   "type_libelle": "Contrat",
-  "aiSuggested": false
+  "aiSuggested": false,
+  "aiMetaSuggested": false
 }
 ```
 
@@ -549,6 +550,15 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
 > l'ingestion (badge « suggéré » dans l'UI) — la première modification
 > humaine du type via PUT (`type_id` fourni, changement ou vidage) repasse
 > le flag à `false`.
+
+> **`aiMetaSuggested`** (IA v2, design 2026-11-29-ged-corrections-ia-liste) :
+> `true` = titre/dates/métadonnées posés par le job `meta` à la première
+> extraction (jamais sur les réindexations — aucun enrichissement rétroactif
+> du corpus). Les écritures sont gardées : jamais un titre humain (garde
+> `titre = filename`), dates seulement si vides, clés du `meta_schema` du
+> type seulement si absentes. Le flag tombe au PUT quand le champ concerné
+> change vraiment (titre/date présent ; metadata différente de la valeur
+> stockée).
 
 > `extKind`/`extId`/`extNom`/`extPrenom` portent l'identité externe (clés
 > camelCase, miroir du lookup `/api/persons/lookup`) et `personName` est la
@@ -886,16 +896,17 @@ PUT /api/documents/{id}
 
 | Champ | Sémantique |
 |-------|------------|
-| `titre` | absent = inchangé · `null`/`""` interdit vide (422) |
-| `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement |
+| `titre` | absent = inchangé · `null`/`""` interdit vide (422). **Task 3 (IA v2)** : présent → `aiMetaSuggested` repasse à `false` (le front n'envoie que les champs réellement modifiés) |
+| `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement. dates présentes → `aiMetaSuggested` à `false` |
+| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR fail-closed (proxy-metier puis cache local, 422 « Identité inconnue / non vérifiable »), snapshot `ext_nom`/`ext_prenom` rafraîchi. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type » |
+| `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL. Présent **et différent** de la valeur stockée → `aiMetaSuggested` à `false` |
 | `status` | 4 états (hors liste → 422 shape enum) |
 | `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |
-| `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL |
 
-> Le rattachement identité **n'est pas modifiable par PUT** — il se pose à
-> l'upload (`ext_kind`/`ext_id` ne sont pas des champs PUT ; une version
-> chaînée porte les champs `ext_*` de SON propre dépôt, sans héritage du
-> parent).
+> ~~Le rattachement identité n'est pas modifiable par PUT~~ **Task 2
+> (design 2026-11-29)** : `ext_kind`/`ext_id` sont désormais des champs PUT
+> (dual_option pair, fail-closed serveur). Tout changement d'identité (et
+> de type) déclenche la réindexation Meili (`ext_id`/`ext_kind` indexés).
 
 Un changement de `date_debut`/`date_fin`/`type_id` recalcule automatiquement
 `retention_until` (formulaire canonique) — un PUT metadata/status seul n'écrase
@@ -907,7 +918,9 @@ jamais une prolongation manuelle.
 `404` document/type introuvable · `422` date invalide, statut hors enum,
 `retention_until` non future, metadata hostile, titre vide, type incohérent
 avec le kind de l'identité (message historique « … ne s'applique pas aux
-fiches {kind} »).
+fiches {kind} » ou « Type incohérent avec la nouvelle identité — changez
+aussi le type »), identité inconnue/non vérifiable, `ext_kind`/`ext_id`
+fournis seuls.
 
 ### Changer le statut
 
@@ -988,14 +1001,21 @@ GET /api/document-types
     "sort_order": 10,
     "actif": true,
     "domain": "both",
-    "retention_years": 5
+    "retention_years": 5,
+    "meta_schema": [
+      { "key": "numero", "label": "Numéro de facture", "kind": "text" }
+    ]
   }
 ]
 ```
 
 > Les colonnes v2 `domain` et `retention_years` sont **exposées** en lecture
 > (classification visible, cloisonnement appliqué serveur ; durée visible aussi
-> via `retention_until` des documents).
+> via `retention_until` des documents). **`meta_schema`** (Task 1, design
+> 2026-11-29-ged-corrections-ia-liste) : champs de métadonnées SUGGÉRÉS du
+> type — tableau `[{key (≤64 car.), label, kind ∈ text|number|date}]` ;
+> `null` = aucun. Préremplit l'éditeur de métadonnées et alimente le job
+> IA `meta`.
 
 ```http
 POST /api/document-types
@@ -1014,8 +1034,9 @@ POST /api/document-types
 |-------|------------|
 | `domain` | absent → `'both'` (comportement v1) · valeur ∈ `rh` \| `medicosocial` \| `both` (422 « Domaine invalide » sinon) |
 | `retention_years` | absent ou `null` → NULL (jamais purgée automatiquement) · valeur = 1..100 (422 « retention_years doit être entre 1 et 100 » sinon) |
+| `meta_schema` (Task 1, design 2026-11-29) | absent → NULL (aucun champ suggéré) · `null` → NULL · tableau `[{key ≤64, label non vide, kind ∈ text\|number\|date}]` — clé dupliquée/vide/kind invalide → 422 « meta_schema invalide … » |
 
-**Réponse** `201 Created` : type créé (`domain`/`retention_years` exposés).
+**Réponse** `201 Created` : type créé (`domain`/`retention_years`/`meta_schema` exposés).
 
 ```http
 PUT /api/document-types/{id}

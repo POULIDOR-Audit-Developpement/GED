@@ -175,7 +175,7 @@ async fn classify_traces_suggested_event() {
         .mount(&ctx.ai_server)
         .await;
 
-    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &doc).await;
+    let applied = ged_am::ai::classify_document(&ctx.state.pool, &ctx.ged, &doc, None).await;
     assert!(applied, "classification réussie attendue");
 
     let events: Vec<(String, Option<String>)> = sqlx::query_as(
