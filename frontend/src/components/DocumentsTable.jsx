@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import { Archive, Bot, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
+import { Archive, Check, Download, FileText, History, MoreHorizontal, Pencil, RotateCw, Send, Tag, Trash2 } from 'lucide-react'
 import { useApiMutation } from '@poulidor/hub-socle'
 import { formatBytes, formatDate, daysUntil, isOverdue, isRetentionWarning } from '../lib/format.js'
 import { isViewableDocument } from '../lib/pdf.js'
@@ -342,11 +342,12 @@ export default function DocumentsTable({
           <tr>
             <th>Document</th>
             <th>Type</th>
+            <th>Métadonnées</th>
             <th>Échéance</th>
-            <th>Rétention</th>
+            <th className="ged-col-retention">Rétention</th>
             <th>Statut</th>
-            <th>Indexation</th>
-            <th>Actions</th>
+            <th className="ged-col-indexation">Indexation</th>
+            <th className="ged-col-actions">Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -412,46 +413,46 @@ export default function DocumentsTable({
                 </td>
                 <td>
                   {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
-                      IA v1 : icône Bot quand le type a été posé par la
-                      classification (title explicatif ; toute modification
-                      humaine du type fait tomber aiSuggested côté API).
-                      IA en direct (design 2026-11-30-ia-en-direct) : pendant
-                      le traitement d'un dépôt de la session, badge d'étape
-                      pulsant (phase extract/meta, lib/aiLive) sous le
-                      libellé, puis étiquettes de métadonnées MetaChips —
-                      tout le travail IA regroupé dans la colonne Type. */}
+                      Design 2026-11-30-refonte-vues-ged : l'indicateur IA
+                      devient un DOT discret (plus d'icône Bot — survol :
+                      « Type suggéré par l'IA » ; toute modification humaine
+                      du type fait tomber aiSuggested côté API) et les
+                      étiquettes de métadonnées (MetaChips) déménagent dans
+                      leur colonne dédiée. IA en direct (design
+                      2026-11-30-ia-en-direct) : le badge d'étape pulsant
+                      (phase extract/meta, lib/aiLive) reste ICI — état de
+                      travail transitoire, pas l'indicateur d'origine. */}
                   <div className="ged-type-cell">
-                    {phase && doc.type_libelle ? (
-                      /* Vérité d'attribution : Bot + title IA SEULEMENT si le
-                         type vient réellement de l'IA (doc.aiSuggested) — un
-                         dépôt typé manuellement ne doit pas prétendre à une
-                         provenance IA pendant la phase meta (revue #4). */
-                      <span
-                        className="hub-badge hub-badge--pill"
-                        title={doc.aiSuggested
-                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                          : undefined}
-                      >
-                        {doc.type_libelle}
-                        {doc.aiSuggested && (
-                          <Bot size={14} className="hub-icon" aria-hidden="true" />
-                        )}
-                      </span>
-                    ) : phase ? (
-                      <span className="hub-badge hub-badge--pill">Sans type</span>
-                    ) : (
-                      <span
-                        className="hub-badge hub-badge--pill"
-                        title={doc.aiSuggested && doc.type_libelle
-                          ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                          : undefined}
-                      >
-                        {doc.type_libelle || 'Sans type'}
-                        {doc.aiSuggested && doc.type_libelle && (
-                          <Bot size={14} className="hub-icon" aria-hidden="true" />
-                        )}
-                      </span>
-                    )}
+                    <span className="ged-type-line">
+                      {phase && doc.type_libelle ? (
+                        /* Vérité d'attribution : title IA SEULEMENT si le
+                           type vient réellement de l'IA (doc.aiSuggested) —
+                           un dépôt typé manuellement ne doit pas prétendre à
+                           une provenance IA pendant la phase meta (revue #4). */
+                        <span
+                          className="hub-badge hub-badge--pill"
+                          title={doc.aiSuggested
+                            ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                            : undefined}
+                        >
+                          {doc.type_libelle}
+                        </span>
+                      ) : phase ? (
+                        <span className="hub-badge hub-badge--pill">Sans type</span>
+                      ) : (
+                        <span
+                          className="hub-badge hub-badge--pill"
+                          title={doc.aiSuggested && doc.type_libelle
+                            ? 'Type proposé par l\'IA — modifiez le type pour valider'
+                            : undefined}
+                        >
+                          {doc.type_libelle || 'Sans type'}
+                        </span>
+                      )}
+                      {doc.aiSuggested && doc.type_libelle && (
+                        <span className="ged-ia-dot" title="Type suggéré par l'IA" />
+                      )}
+                    </span>
                     {phase && (
                       <span className="ged-ai-work" role="status" aria-live="polite">
                         <i aria-hidden="true" />
@@ -460,8 +461,10 @@ export default function DocumentsTable({
                         {phase === 'extract' ? 'Extraction du texte…' : 'Métadonnées en cours…'}
                       </span>
                     )}
-                    <MetaChips doc={doc} types={types} />
                   </div>
+                </td>
+                <td>
+                  <MetaChips doc={doc} types={types} />
                 </td>
                 <td>
                   {doc.date_fin ? (
@@ -478,7 +481,7 @@ export default function DocumentsTable({
                     '—'
                   )}
                 </td>
-                <td>
+                <td className="ged-col-retention">
                   {doc.retention_until ? (
                     <span style={{ display: 'inline-flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}>
                       {formatDate(doc.retention_until)}
@@ -506,7 +509,7 @@ export default function DocumentsTable({
                     <span className="hub-badge">Archivé</span>
                   )}
                 </td>
-                <td onClick={(event) => event.stopPropagation()}>
+                <td className="ged-col-indexation" onClick={(event) => event.stopPropagation()}>
                   {doc.search_status === 'pending' && (
                     <span className="hub-badge ged-badge-muted" title="Extraction du texte en cours">
                       Indexation…
@@ -537,7 +540,7 @@ export default function DocumentsTable({
                     </span>
                   )}
                 </td>
-                <td onClick={(event) => event.stopPropagation()}>
+                <td className="ged-col-actions" onClick={(event) => event.stopPropagation()}>
                   <div style={{ display: 'flex', gap: 'var(--hub-space-1)', alignItems: 'center' }}>
                     <button
                       type="button"
