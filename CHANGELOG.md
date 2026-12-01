@@ -1,3 +1,17 @@
+## [0.22.2] - 1er décembre 2026
+
+### ⚡ Badge IA en direct réduit aux 3 points animés
+
+- Pastille de traitement du worker (phase `extract` en colonne Type, phase
+  `meta` en tête des étiquettes Métadonnées via `leading` de MetaChips) :
+  libellé visible retiré (retour utilisateur 01/12 — les en-têtes de
+  colonnes portent déjà l'info) ; le texte subsiste en `title` (survol) et
+  `aria-label` (lecteurs d'écran) sur l'élément `role="status"`.
+- CSS `frontend/src/styles/index.css` : suppression de `.ged-ai-work-label`
+  (inutilisé), `font-size`/`font-weight` retirés (plus de texte), padding
+  2px 8px. Effet de bord : colonnes Type/Métadonnées plus étroites →
+  moins de débordement horizontal de la table en liste.
+
 ## [0.22.1] - 1er décembre 2026
 
 ### ⚡ Config MCP opencode : serveur hub activé (format actuel)
