@@ -84,6 +84,13 @@ ALTER TABLE ai_suggestions DROP CONSTRAINT ai_suggestions_kind_check;
 ALTER TABLE ai_suggestions ADD CONSTRAINT ai_suggestions_kind_check
   CHECK (kind IN ('classify','meta','identity'));
 
+-- ai_events : accueillir le rattachement auto (sinon l'INSERT best-effort
+-- perd l'événement en silence — builder check 02/12). V1 minimal :
+-- identity_auto seul ; les actions manuelles restent visibles sur le document.
+ALTER TABLE ai_events DROP CONSTRAINT ai_events_event_check;
+ALTER TABLE ai_events ADD CONSTRAINT ai_events_event_check
+  CHECK (event IN ('suggested','accepted','corrected','cleared','identity_auto'));
+
 DROP TABLE IF EXISTS person_cache;
 ```
 
@@ -97,11 +104,15 @@ désambiguïsation passe par `dossier_ref` affiché dans les résultats de reche
 
 | Endpoint | Rôle | Description |
 |---|---|---|
-| `GET /api/persons/lookup?q=&kind=&limit=` | MANAGER | Recherche locale `persons` (ILIKE nom/prénom/dossier_ref, min 2 car., limit 1..50 défaut 15). Réponse même forme qu'aujourd'hui `{persons, degraded:false}` pour ne pas casser le front. |
-| `POST /api/persons` | MANAGER | Création `{kind, nom, prenom, dossier_ref?, notes?}` → renvoie la fiche |
+| `GET /api/persons/lookup?q=&kind=&limit=` | MANAGER | Recherche locale `persons` (ILIKE nom/prénom/dossier_ref, min 2 car., limit 1..50 défaut 15). **Réponse : forme actuelle conservée à l'identique** `{degraded: false, results: [...]}` avec les clés camelCase épinglées (`kind`, `extId`, `nom`, `prenom`, `ville`, `dateNaissance`, `telephone`, `agencyId` — à `null` pour la table locale) **plus `dossierRef`** — compat front stricte (builder check : la clé réelle est `results`, pas `persons`). |
+| `POST /api/persons` | MANAGER | Création `{kind, nom, prenom, dossier_ref?, notes?}` → renvoie la fiche créée (le front enchaîne le rattachement) |
 | `PUT /api/persons/{id}` | MANAGER | Modification. **Renommage → propagation** : UPDATE `documents.ext_nom/ext_prenom` des docs rattachés + job `sync` Meili par doc touché (reprend le schéma de propagation de l'ancien `person_cache::upsert_many`) |
 | `DELETE /api/persons/{id}` | MANAGER | Désactivation recommandée ; suppression dure refusée (409) si des documents y sont rattachés (`SELECT count` sur `idx_documents_ext`) |
-| `GET /api/admin/persons/stats` (optionnel) | ADMIN | Comptages par kind pour l'onglet Admin |
+| `GET /api/documents/{id}/suggestions` | USER | Suggestions IA du document (lecture = consultation) : `[{kind, result, created_at}]` depuis `ai_suggestions`. La carte UI identité s'en sert (builder check : aucune route ne lisait la table). |
+| `DELETE /api/documents/{id}/suggestions/{kind}` | MANAGER | « Ignorer » une suggestion (DELETE la ligne `ai_suggestions`) |
+
+En complément : un rattachement réussi (`PUT /api/documents/{id}` avec
+`ext_kind`/`ext_id`) **supprime la suggestion `identity`** du document.
 
 Suppressions : `backend/src/proxy_metier.rs`, entrée `proxy-metier` de
 `backend/depends.yaml`, appels dans `routes/documents.rs` (`resolve_identity_or_422`
@@ -112,33 +123,44 @@ de tests dédiés (`test_proxy_metier.rs`, `test_person_cache.rs` — remplacés
 
 ### 5.3 Rattachement IA hybride (worker)
 
-Nouveau job `identity` enchaîné après `extract` (texte en mémoire, jamais
-persisté) dans `worker.rs` + module `backend/src/identity.rs` :
+Nouveau job `identity` (module `backend/src/identity.rs`), enfilé par
+`process_extract` **et par l'endpoint de ré-analyse manuelle existant**
+(`POST /api/documents/{id}/analyze` — c'est lui qui couvre le corpus existant de
+46 documents, sans backfill magique au boot). Texte en mémoire, jamais persisté.
 
-1. **Extraction des candidats** : le texte est scanné pour chaque paire
-   `(prenom, nom)` des `persons` actives — **match exact normalisé** : casse et
-   accents ignorés (unicité word-boundary), ordre « prénom nom » **et** « nom prénom ».
-2. **Décision** :
-   - **0 paire trouvée mais ≥ 1 séquence nommée détectée** — non, v1 : pas de
-     détection NER. Cas réel : paire trouvée ou rien.
-   - **Exactement 1 personne distincte matchée** → auto-rattachement : UPDATE
-     `documents.ext_*` (si le document n'a pas déjà une identité posée
-     manuellement — jamais d'écrasement d'un choix humain), événement
-     `ai_events` (`event='identity_auto'`), log worker.
-   - **Plusieurs personnes distinctes matchées (homonymes)** → suggestion.
-   - **Aucune** → rien (pas de fabrication d'identité).
-3. **Suggestion** : dans les cas non-auto, `ai_suggestions` ligne
-   `kind='identity'`, `result = {"matches": [{id, kind, nom, prenom,
-   dossier_ref}], "candidate": null}` — écrase la précédente (idempotence, même
-   contrat que classify/meta).
-4. Si le document a déjà `ext_id` posé : le job est sauté (l'humain a tranché).
-5. `document_types.applies_to` doit rester cohérent : si le type du document est
-   `applies_to='salarie'`, seules les personnes `kind='salarie'` sont candidates
-   (et inversement) ; type `both` ou NULL → les deux kinds.
+**Knob** : `GED_IDENTITY_MATCH` (`.env.example` documenté), **défaut « 1 »**
+(actif). Indépendant de `GED_AI_ENABLED` (défaut 0, qui ne porte que
+classify/meta) — sinon la feature serait morte par défaut, précisément dans les
+environnements sans services externes que cette release veut réparer (builder
+check). La partie appelant doc-ia reste best-effort : sans doc-ia, seule la
+détection locale s'applique, jamais d'erreur bloquante.
 
-Le job `identity` est enfilé par `process_extract` (miroir de l'enchaînement
-`meta`/`classify` existant) et reste best-effort : échec → log + `ai_events`,
-jamais bloquant.
+Flux, dans l'ordre :
+
+1. **Déjà tranché ?** Si `ext_id` est posé → job sauté (jamais d'écrasement d'un
+   choix humain, manuel ou auto antérieur).
+2. **Scan local exact** : le texte est scanné pour chaque paire `(prenom, nom)`
+   des `persons` actives — match exact normalisé (casse/accents ignorés,
+   word-boundary, ordre « prénom nom » **et** « nom prénom »), filtrées par
+   `document_types.applies_to` (type `salarie` → candidates `salarie` ;
+   `both`/NULL → les deux kinds).
+   - **Exactement 1 personne distincte** → auto-rattachement : UPDATE
+     `documents.ext_*` avec `ext_source='local'` + job `sync` Meili + événement
+     `ai_events` `identity_auto` + log worker.
+   - **Plusieurs personnes distinctes (homonymes)** → suggestion
+     `{matches: [{id, kind, nom, prenom, dossierRef}]}` (l'humain choisit).
+3. **Aucun match local → candidat doc-ia** (la demande initiale : « l'IA essaie
+   de le trouver, sinon on crée ») : appel doc-ia best-effort avec un profil
+   d'extraction « identité » (champs `nom`, `prenom` texte libre — même mécanique
+   que `extract_meta`). Si un candidat plausible est renvoyé → suggestion
+   `{candidate: {nom, prenom}}` ; l'UI proposera **Créer « {prenom} {nom} »**
+   (formulaire prérempli, confirmation humaine obligatoire — décision hybride).
+   doc-ia injoignable ou réponse vide → pas de suggestion, document inchangé.
+4. **Rien détecté du tout** → aucune suggestion (pas de fabrication).
+5. La suggestion (`kind='identity'`) écrase la précédente du document
+   (idempotence, même contrat que classify/meta).
+
+Le job reste best-effort : échec → log + `ai_events`, jamais bloquant.
 
 ### 5.4 Frontend
 
@@ -149,11 +171,16 @@ jamais bloquant.
   dossier_ref) → `POST /api/persons` → sélection automatique de la fiche créée.
 - **`DocumentUpload.jsx`** : rien de structural ; l'identité reste optionnelle à
   l'upload (l'IA rattachera après dépôt).
-- **Panneau méta / détail document** (`MetaPanel`/vue liste) : carte suggestion
-  IA « Identité détectée : Marie Dupont [client · dossier 123] » avec actions
-  **Rattacher** (si matches) / **Créer** (nouvelle fiche depuis la suggestion) /
-  **Ignorer** (DELETE suggestion). Rattacher = `PUT /api/documents/{id}` existant ;
-  le badge de traitement IA existant reste le point d'entrée visuel.
+- **Suggestions d'identité (nouvelle carte, alimentée par
+  `GET /api/documents/{id}/suggestions`)** — trois cas réels :
+  - `{matches}` (homonymes) : « Plusieurs personnes correspondent » → choisir la
+    bonne → rattachement ;
+  - `{candidate}` (identité détectée par doc-ia, inconnue localement) :
+    « Identité détectée : {prenom} {nom} » → **Créer** (formulaire prérempli →
+    `POST /api/persons` → `PUT /api/documents/{id}`) ;
+  - **Ignorer** → `DELETE …/suggestions/identity`.
+  Placement : panneau méta / détail document, dans le sillage du badge IA live
+  existant (builder check : détail laissé au builder, cf. §6).
 - **Onglet Admin → nouvelle vue « Personnes »** : liste paginée (recherche lookup,
   badges kind), édition inline nom/prénom/dossier_ref/notes, toggle actif,
   suppression dure (409 si documents rattachés — message clair). Conventions
@@ -174,10 +201,13 @@ jamais bloquant.
 - `test_persons_local.rs` : CRUD + propagation renommage → snapshots documents +
   suppression 409 si rattachée + lookup (min 2 car., limit, kind filter).
 - `test_identity_job.rs` : match exact normalisé (casse/accents, ordre des termes),
-  auto-rattachement unique, homonymes → suggestion, jamais d'écrasement d'une
-  identité posée manuellement, respect `applies_to`, skip si ext_id déjà posé.
+  auto-rattachement unique (+ event `identity_auto` + sync Meili), homonymes →
+  suggestion matches, candidat doc-ia → suggestion candidate (et rien si doc-ia
+  KO), jamais d'écrasement d'une identité posée, respect `applies_to`, skip si
+  `ext_id` déjà posé, knob `GED_IDENTITY_MATCH` à 0 → job no-op.
 - `test_documents_attach.rs` (existant adapté) : résolution locale, plus de 503,
-  cohérence type↔kind inchangée.
+  cohérence type↔kind inchangée, rattachement PUT → suggestion identity purgée.
+- `test_persons_suggestions_api.rs` : GET/DELETE suggestions (rôles USER/MANAGER).
 - Frontend : cycle `verify-feature` (build + boot + smoke UI).
 
 ## 6. Laissé au builder
@@ -186,8 +216,13 @@ jamais bloquant.
   regex Aho-Corasick-like ou simple `contains` par personne — le volume vise
   quelques milliers de fiches max, un scan par personne suffit en v1).
 - Placement exact de la carte suggestion dans la vue liste vs détail (suivre le
-  pattern `ai-live-badge` / ticker du 01/12).
-- Wording exact des messages UI (français, ton de l'app).
+  pattern `ai-live-badge` / ticker du 01/12) et le wording exact des messages UI.
+- Profil doc-ia exact de l'extraction candidate (description des champs, garde-fous
+  de réponse : nom/prénom non vides, longueur bornée, refus d'un candidat qui est
+  en fait un match local raté faute d'accents — re-scanner avant suggestion).
 - Ordre des jobs (`extract` → `identity` → `meta`/`classify`) : `identity` peut
   tourner en parallèle de `meta` ; ne pas créer de collision d'UPDATE sur
   `documents` (le worker est mono-job par document à la fois — vérifier).
+- Point d'entrée ré-analyse : brancher `identity` sur l'endpoint d'analyse
+  existant ; si une action de masse existe déjà sur la liste, la proposer aussi
+  (sinon ré-analyse par document — corpus actuel : 46 documents).
