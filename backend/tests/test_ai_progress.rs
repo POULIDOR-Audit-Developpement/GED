@@ -107,6 +107,32 @@ async fn ai_progress_sans_token_401() {
     ctx.teardown().await;
 }
 
+/// Les index posés par les migrations 014/015 existent (Review Focus 3 du
+/// plan : le tick sonde MAX(updated_at) sur DEUX tables — sans index, seq
+/// scan à chaque sondage, coût croissant avec les jobs error/pending
+/// jamais purgés).
+#[tokio::test]
+async fn ai_progress_indexes_presents() {
+    let Some(ctx) = mount().await else { return };
+    let (_, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents/ai-progress", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(body["in_flight"], json!(0));
+    for index in ["idx_documents_updated_at", "idx_jobs_updated_at"] {
+        let (found,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1",
+        )
+        .bind(index)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("SELECT pg_indexes");
+        assert_eq!(found, 1, "index manquant : {index}");
+    }
+    ctx.teardown().await;
+}
+
 /// Base vide → 200 avec `in_flight: 0` et les deux timestamps null.
 #[tokio::test]
 async fn ai_progress_base_vide() {
