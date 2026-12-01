@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react'
 import { Search, UploadCloud } from 'lucide-react'
 import { useApiQuery, useAuth } from '@poulidor/hub-socle'
 import {
-  AI_POLL_INTERVAL_MS,
   computeProcessing,
   pruneWatched,
   registerUploaded,
 } from '../lib/aiLive.js'
 import { isRetentionWarning } from '../lib/format.js'
+import { useAiProgress } from '../hooks/useAiProgress.js'
 import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import BadgeFilter from './BadgeFilter.jsx'
 import DocumentActionDialogs from './DocumentActionDialogs.jsx'
@@ -56,8 +56,8 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // IA en direct (design 2026-11-30-ia-en-direct) : ids surveillés des
   // documents DÉPOSÉS DANS LA SESSION (via onUploaded du dialogue) →
   // deadline de surveillance (5 min, garde-fou IA désactivée/erreur).
-  // Tant qu'un id surveillé est en cours (aiLive), la query documents se
-  // rafraîchit toutes les 2 s ; sinon polling coupé.
+  // Le badge d'étape (phase extract/meta) est dérivé de ce set — la
+  // FRAÎCHEUR des données vient du ticker global (useAiProgress).
   const [watched, setWatched] = useState(() => new Map())
   const handleUploaded = (createdDocs) =>
     setWatched((prev) => registerUploaded(createdDocs, Date.now(), prev))
@@ -69,6 +69,13 @@ export default function DocumentsView({ canWrite, searchSeed }) {
     actions.analyze(doc, {
       onSuccess: () => setWatched((prev) => registerUploaded([doc], Date.now(), prev)),
     })
+  // Ticker temps réel GLOBAL (design 2026-12-01-ai-ticker) : TOUTE écriture
+  // sur les documents (pipeline IA, édition humaine, autre utilisateur,
+  // re-traitement) fait bouger la signature du ticker → invalidation
+  // ['documents']+['document'] → la vue se met à jour SANS rechargement.
+  // Cadence adaptative : 1 s tant qu'un job est en vol ou qu'un dépôt de
+  // session est surveillé, 3 s au repos.
+  useAiProgress({ hasWatched: watched.size > 0 })
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -131,9 +138,6 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // Les hits Meilisearch portent type_code mais PAS type_id : résolu via la
   // liste des types pour que le dialogue d'édition pré-sélectionne le BON
   // type (sinon le select tomberait silencieusement sur la 1re option).
-  // Défini AVANT documentsQuery : le refetchInterval du polling IA y recourt
-  // (mêmes shapes liste v1 / recherche) et peut être résolu de façon
-  // synchrone par TanStack lors du setOptions — pas de référence en TDZ.
   const withResolvedType = (doc) =>
     doc.type_id
       ? doc
@@ -180,25 +184,11 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           page_size: 20,
         },
     auth: true,
-    // Polling ciblé IA en direct : ne tourne QUE pendant qu'un document
-    // déposé dans la session attend son type ou ses métadonnées (design
-    // 2026-11-30-ia-en-direct). Forme fonction : évaluée par TanStack avec
-    // query.state.data à jour ; closure `watched` fraîche à chaque rendu
-    // (l'objet d'options est recréé à chaque rendu du composant).
-    // LIMITATION v1 (revue #2) : mode recherche → JAMAIS de polling — les
-    // hits Meili n'embarquent pas metadata/aiMetaSuggested (garde G2 du
-    // backend), donc une ligne n'y peut jamais finaliser : sans ce court-
-    // circuit, badge mensonger + ~5 min de polling par document. Le live IA
-    // n'existe qu'en vue liste ; v1.1 backend : assouplir G2 sélectivement.
-    refetchInterval: (query) => {
-      if (searchMode || watched.size === 0) return false
-      const items = Array.isArray(query.state.data?.items)
-        ? query.state.data.items.map(withResolvedType)
-        : []
-      return computeProcessing(items, watched, Date.now()).size > 0
-        ? AI_POLL_INTERVAL_MS
-        : false
-    },
+    // RAFRAÎCHISSEMENT : assuré par le ticker GLOBAL `useAiProgress`
+    // (design 2026-12-01-ai-ticker, monté plus haut) — signature
+    // in_flight/last_change → invalidation ['documents']+['document'],
+    // cadence adaptative 1 s en vol / 3 s au repos. Le refetchInterval
+    // ciblé v1 (2 s, dépôts de session) est supprimé : subsumé.
   })
 
   // Facettes servies uniquement en mode recherche (repli dégradé → {} :
@@ -230,7 +220,7 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const popCursor = () => setCursorStack((stack) => stack.slice(0, -1))
 
   // Les hits Meilisearch portent type_code mais PAS type_id : résolu via
-  // withResolvedType (défini plus haut, partagé avec le refetchInterval).
+  // withResolvedType (défini plus haut).
   const documents = (documentsQuery.data?.items ?? []).map(withResolvedType)
   // Chip « Bientôt purgeables » (review finale I5) : filtre CLIENT appliqué
   // aux items de la page affichée uniquement — la pagination et le total
@@ -246,8 +236,8 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   const total = documentsQuery.data?.total ?? 0
 
   // IA en direct : phase par ligne ('extract' | 'meta', badge d'étape de
-  // DocumentsTable), calculée au rendu — ≤ 20 items, pas de memo. Le
-  // refetchInterval (plus haut) recalcule lui-même depuis query.state.data.
+  // DocumentsTable), calculée au rendu — ≤ 20 items, pas de memo. La
+  // fraîcheur des données vient du ticker global (useAiProgress).
   // LIMITATION v1 (revue #2) : en mode recherche, AUCUN état AI-live (ni
   // badge ni étiquettes — les hits n'embarquent pas metadata/aiMetaSuggested,
   // le badge y mentirait jusqu'au deadline) → Map stable partagée.
