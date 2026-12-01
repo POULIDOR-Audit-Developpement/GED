@@ -1,3 +1,36 @@
+## [0.22.0] - 1er décembre 2026
+
+### ⚡ Métadonnées par défaut par type de document + bouton « Réinitialiser »
+
+- Base de 4-6 champs par type seedée via migration idempotente
+  `016_default_meta_schemas.sql` : `UPDATE document_types SET meta_schema =
+  $json$…$json$::jsonb WHERE code = '<code>' AND meta_schema IS NULL`
+  (dollar-quoting : apostrophes françaises des libellés) — ne touche JAMAIS
+  un schéma non-NULL (config admin préservée, y compris le clear délibéré
+  en `[]`, voir ci-dessous).
+- Nouveau module `backend/src/meta_defaults.rs` : `DEFAULT_META_SCHEMAS`
+  (source de vérité runtime du reset) + `default_for_code()` ; test
+  anti-dérive `migration_matches_defaults` (containment byte à byte
+  const → migration + cardinalité : exactement un énoncé par code) et
+  `defaults_are_valid_schemas` (shape miroir de `validate_meta_schema`).
+- Endpoint admin `POST /api/document-types/{id}/reset-meta` (sous-router
+  ADMIN, miroir PUT/DELETE) : lookup actif → 404 « Type introuvable » ;
+  code sans base définie → 404 « Aucune base par défaut pour ce type » ;
+  UPDATE RETURNING re-vérifié `actif = true` (race désactivation → 404).
+- `type_json` enrichi de `has_default_meta` : le bouton « Réinitialiser les
+  champs par défaut » (TypeForm + ConfirmDialog, erreur d'échec affichée
+  dans le dialogue) n'apparaît que pour les types seedés.
+- Clear délibéré → `[]` au lieu de `null` (submit TypeForm) : la colonne
+  reste non-NULL et la migration ne réamorce pas au reboot. `[]` ≡ NULL
+  vérifié sur tous les consommateurs (`ai.rs extract_meta` via `as_array()`,
+  DocumentEditDialog / DocumentMetaPanel / MetaChips via `Array.isArray`,
+  `validate_meta_schema` accepte le tableau vide).
+- Vérifications : migrations 001→016 jouées sur PostgreSQL éphémère
+  (amorçage 14 types × 4-6 champs, idempotence, préservation custom/clear) ;
+  suite Rust verte ; revue de code « With fixes » → 1 Important fixé (erreur
+  de reset affichée). Boot réel (endpoint/UI) au prochain déploiement : la
+  016 s'appliquera aux types encore vides.
+
 ## [0.21.3] - 1er décembre 2026
 
 ### ⚡ Suite de tests doc-ia réparée : 255 verts / 0 rouge
