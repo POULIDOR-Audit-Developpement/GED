@@ -7,8 +7,10 @@
 //!
 //! La constante ci-dessous est la source de vérité RUNTIME ; la migration
 //! `016_default_meta_schemas.sql` embarque les mêmes JSON. Le test
-//! [`tests::migration_matches_defaults`] impose l'égalité byte à byte entre
-//! les deux (toute divergence casse la compilation des tests).
+//! [`tests::migration_matches_defaults`] garantit que chaque énoncé de la
+//! migration embarque EXACTEMENT le JSON du const (containment byte à byte
+//! const → migration) et que la migration ne contient AUCUN autre énoncé
+//! (cardinalité) — toute divergence casse la compilation des tests.
 //!
 //! Schéma de chaque champ : {key ≤ 64, label non vide, kind ∈ text|number|date}
 //! — miroir de `validate_meta_schema` (routes/document_types.rs).
@@ -111,6 +113,14 @@ mod tests {
     #[test]
     fn migration_matches_defaults() {
         let sql = include_str!("../migrations/016_default_meta_schemas.sql");
+        // Cardinalité : autant d'énoncés UPDATE que de codes — détecte un
+        // énoncé en trop (code absent du const : seed silencieux, reset 404)
+        // ou dupliqué (dernier UPDATE gagnant en SQL, divergence du const).
+        assert_eq!(
+            sql.matches("UPDATE document_types SET meta_schema").count(),
+            DEFAULT_META_SCHEMAS.len(),
+            "la migration ne doit contenir EXACTEMENT un énoncé par code du const"
+        );
         for (code, json) in DEFAULT_META_SCHEMAS {
             let expected = format!(
                 "UPDATE document_types SET meta_schema = $json${json}$json$::jsonb WHERE code = '{code}' AND meta_schema IS NULL;"
