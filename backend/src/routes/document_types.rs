@@ -19,6 +19,10 @@
 //!   soft-deleted) → 409 `{"detail":"Type utilisé par des documents"}` ;
 //!   sinon soft `actif=false` (`{"message":"Type désactivé"}`) ; absent ou
 //!   déjà désactivé → 404 « Type introuvable ».
+//! - POST `/{id}/reset-meta` : remet `meta_schema` à la base par défaut du
+//!   code (`crate::meta_defaults`, design 2026-12-01-meta-schema-defaults) ;
+//!   id absent/inactif → 404 « Type introuvable », code sans base → 404
+//!   « Aucune base par défaut pour ce type ».
 //! - [`type_applies_to`] : lookup partagé avec Task 7 (cohérence kind à
 //!   l'upload).
 
@@ -57,6 +61,10 @@ pub fn document_types_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/document-types/{id}",
             put(update_document_type).delete(delete_document_type),
+        )
+        .route(
+            "/api/document-types/{id}/reset-meta",
+            post(reset_meta_schema),
         )
         .route_layer(Extension(require_role(RoleLevel::ADMIN)));
     read.merge(write).with_state(state)
@@ -101,6 +109,10 @@ fn type_json(t: &DocumentType) -> Value {
         "domain": t.domain,
         "retention_years": t.retention_years,
         "meta_schema": t.meta_schema,
+        // Base par défaut disponible pour ce code (design 2026-12-01-meta-
+        // schema-defaults) : le front n'affiche le bouton « Réinitialiser »
+        // que pour les types seedés (types personnalisés → false).
+        "has_default_meta": crate::meta_defaults::default_for_code(&t.code).is_some(),
     })
 }
 
@@ -531,6 +543,51 @@ async fn update_document_type(
         }
         Ok(None) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
         Err(err) => write_error("Mise à jour type", err),
+    }
+}
+
+/// Réinitialise `meta_schema` du type à sa base par défaut (design
+/// 2026-12-01-meta-schema-defaults) — miroir `delete_document_type` :
+/// lookup par id ACTIF → 404 « Type introuvable » (absent ou désactivé) ;
+/// code sans base définie (type personnalisé) → 404 « Aucune base par
+/// défaut pour ce type ». La base écrase la config courante (choix
+/// explicite de l'admin, confirmé côté UI) ; les métadonnées déjà saisies
+/// sur les documents ne sont pas touchées.
+async fn reset_meta_schema(
+    State(state): State<Arc<AppState>>,
+    Path(type_id): Path<String>,
+    _guard: RoleGuard,
+) -> Response {
+    let code: (String,) = match sqlx::query_as::<_, (String,)>(
+        "SELECT code FROM document_types WHERE id = $1 AND actif = true",
+    )
+    .bind(&type_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => return db_error("Réinitialisation métadonnées (lecture)", err),
+    };
+    let Some(default_schema) = crate::meta_defaults::default_for_code(&code.0) else {
+        return detail_response(
+            StatusCode::NOT_FOUND,
+            "Aucune base par défaut pour ce type".to_string(),
+        );
+    };
+    let updated = sqlx::query_as::<_, DocumentType>(&format!(
+        "UPDATE document_types SET meta_schema = $2 WHERE id = $1 AND actif = true \
+         RETURNING {TYPE_COLUMNS}"
+    ))
+    .bind(&type_id)
+    .bind(default_schema)
+    .fetch_optional(&state.pool)
+    .await;
+    match updated {
+        Ok(Some(t)) => Json(type_json(&t)).into_response(),
+        // Race (désactivation concurrente) → même réponse que le lookup.
+        Ok(None) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => db_error("Réinitialisation métadonnées", err),
     }
 }
 
