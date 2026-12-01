@@ -1,3 +1,28 @@
+## [0.21.3] - 1er décembre 2026
+
+### ⚡ Suite de tests doc-ia réparée : 255 verts / 0 rouge
+
+- 7 tests doc-ia rouges depuis la bascule v0.4 (moteur IA local retiré) :
+  `test_worker` `meta_job_*` ×4, `test_ai_classify`
+  (`worker_hook_first_extraction_only`, `meta_titre_custom_not_overwritten`),
+  `test_docia_client` (`post_analysis_202_returns_id`).
+- Causes (diagnostic, RIEN côté production — correctifs 100 % tests) :
+  - `mount_ai` (test_worker) ne montait JAMAIS la découverte doc-ia et
+    posait `GED_AI_URL` (config morte) → zéro appel IA ;
+  - les mocks visaient `POST /v1/chat/completions` (moteur IA local
+    retiré) → portage vers la shape doc-ia (POST `/api/v1/analyses` 202 +
+    GET `analyses/{id}` done) pour 5 tests ; pinning `max_tokens` 50/300
+    (chat-completions) remplacé par le contrat d'appels (2 analyses) ;
+  - `docia_calls` comptait POST **et** GET de polling — compte désormais
+    les analyses (POST) uniquement ;
+  - fixture `meta_titre_custom_not_overwritten` : `date_debut` posée en
+    dur par `insert_doc` → la garde « jamais une date existante »
+    bloquait toute écriture ; la fixture vide désormais le champ ;
+  - wiremock 0.6.5 enregistre `http://localhost{path}` pour toute requête
+    forme-origin : l'assertion d'URL absolue de
+    `post_analysis_202_returns_id` était insatisfiable → assertion sur le
+    chemin + contrat (arrivée mock, 202 {id}, headers M2M).
+
 ## [0.21.2] - 1er décembre 2026
 
 ### ⚡ IA en direct : le badge d'étape tombe à la fin du job + colonne Métadonnées
