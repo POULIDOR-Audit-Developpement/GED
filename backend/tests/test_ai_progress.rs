@@ -141,6 +141,8 @@ async fn ai_progress_base_vide() {
     assert_eq!(body["in_flight"], json!(0));
     assert!(body["last_job_change"].is_null(), "jobs vide → null");
     assert!(body["last_doc_change"].is_null(), "documents vide → null");
+    assert_eq!(body["jobs_at_max"], json!(0), "jobs vide → 0 au max");
+    assert_eq!(body["docs_at_max"], json!(0), "documents vide → 0 au max");
     ctx.teardown().await;
 }
 
@@ -158,11 +160,13 @@ async fn ai_progress_document_et_jobs() {
         !body["last_doc_change"].is_null(),
         "INSERT document → last_doc_change non null"
     );
+    assert_eq!(body["docs_at_max"], json!(1), "1 document au timestamp max");
 
     ctx.insert_job(&doc, "running").await;
     let body = ctx.tick().await;
     assert_eq!(body["in_flight"], json!(1), "job running = en vol");
     assert!(!body["last_job_change"].is_null());
+    assert_eq!(body["jobs_at_max"], json!(1), "1 job au timestamp max");
 
     sqlx::query("UPDATE jobs SET state = 'done' WHERE document_id = $1")
         .bind(&doc)

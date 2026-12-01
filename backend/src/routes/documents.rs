@@ -143,9 +143,10 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 /// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
 /// upload` + marge).
 pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
-    // Lecture (user) : liste, stats (compteur SQL — le dashboard), RECHERCHE
-    // à facettes (Task 7, route statique — matchit la priorise sur `/{id}`),
-    // détail, download.
+    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
+    // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
+    // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
+    // sur `/{id}`), détail, download.
     let read = Router::new()
         .route("/api/documents", get(list_documents))
         .route("/api/documents/stats", get(documents_stats))
@@ -1855,14 +1856,22 @@ async fn documents_stats(
 // GET /api/documents/ai-progress — ticker temps réel global (user)
 // ---------------------------------------------------------------------------
 
-/// Ticker « IA en direct » global (design 2026-12-01-ai-ticker) : 3
-/// scalaires minuscules que le front compare (`useAiProgress`) pour
+/// Ticker « IA en direct » global (design 2026-12-01-ai-ticker) : scalaires
+/// minuscules que le front compare (`useAiProgress`) pour
 /// invalider ses queries — TOUTE écriture sur les documents (pipeline IA,
 /// édition humaine, autre utilisateur) fait bouger la signature, sans
 /// jamais recharger la page. Aucune donnée document dans la réponse :
 /// garde G2 (metadata jamais dans les réponses compactes) intact.
 /// Cadence adaptative côté front : 1 s tant qu'un job est en vol, 3 s au
 /// repos (pause onglet masqué — TanStack).
+///
+/// Anti-collision µs (minor #4, 2026-12-01) : deux écritures DISTINCTES
+/// commitées dans la même microseconde produiraient le même MAX(updated_at)
+/// → signature inchangée → changement raté jusqu'à la prochaine écriture.
+/// `*_at_max` = COUNT des lignes PARTAGEANT le timestamp max : deux
+/// écritures distinctes même-µs → +1 au compte → signature différente.
+/// (Seul cas résiduel : la MÊME ligne réécrite deux fois dans la même µs
+/// = une seule écriture logique.) Comptes indexés (014/015) : coût O(1).
 async fn ai_progress(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
     let _ = guard.payload(); // auth portée par route_layer — aucun scope métier ici
     match sqlx::query_as::<
@@ -1870,23 +1879,31 @@ async fn ai_progress(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
         (
             i64,
             Option<chrono::DateTime<Utc>>,
+            i64,
             Option<chrono::DateTime<Utc>>,
+            i64,
         ),
     >(
         "SELECT \
            (SELECT COUNT(*) FROM jobs WHERE state IN ('pending','running')), \
            (SELECT MAX(updated_at) FROM jobs), \
-           (SELECT MAX(updated_at) FROM documents)",
+           (SELECT COUNT(*) FROM jobs WHERE updated_at = (SELECT MAX(updated_at) FROM jobs)), \
+           (SELECT MAX(updated_at) FROM documents), \
+           (SELECT COUNT(*) FROM documents WHERE updated_at = (SELECT MAX(updated_at) FROM documents))",
     )
     .fetch_one(&state.pool)
     .await
     {
-        Ok((in_flight, last_job_change, last_doc_change)) => Json(json!({
-            "in_flight": in_flight,
-            "last_job_change": last_job_change,
-            "last_doc_change": last_doc_change,
-        }))
-        .into_response(),
+        Ok((in_flight, last_job_change, jobs_at_max, last_doc_change, docs_at_max)) => {
+            Json(json!({
+                "in_flight": in_flight,
+                "last_job_change": last_job_change,
+                "jobs_at_max": jobs_at_max,
+                "last_doc_change": last_doc_change,
+                "docs_at_max": docs_at_max,
+            }))
+            .into_response()
+        }
         Err(err) => db_error("Ticker ai-progress", err),
     }
 }

@@ -10,11 +10,13 @@ import { useApiQuery } from '@poulidor/hub-socle'
 // - 3 000 ms au repos (quelques octets) ;
 // - pause automatique onglet masqué (TanStack, défaut).
 //
-// Quand la signature (`in_flight|last_job_change|last_doc_change`)
-// change, invalide ['documents'] + ['document'] : liste, recherche et
-// détails se re-rendent seuls — SANS rechargement, quelle que soit
-// l'origine du changement (pipeline IA, édition humaine, autre
-// utilisateur). React ne peut pas être « poussé » sans canal serveur
+// Quand la signature (`in_flight|last_job_change|jobs_at_max|
+// last_doc_change|docs_at_max`) change, invalide ['documents'] +
+// ['document'] : liste, recherche et détails se re-rendent seuls — SANS
+// rechargement, quelle que soit l'origine du changement (pipeline IA,
+// édition humaine, autre utilisateur). Les comptes `*_at_max` (lignes
+// partageant le timestamp max) rendent la signature robuste aux écritures
+// distinctes dans la même microseconde (minor #4, 2026-12-01). React ne peut pas être « poussé » sans canal serveur
 // (SSE écarté en design) : ce hook EST le mécanisme de mise à jour.
 //
 // Pas de boucle : la signature est mémorisée dans un ref et comparée
@@ -36,7 +38,10 @@ export function useAiProgress({ hasWatched = false } = {}) {
   useEffect(() => {
     const data = ticker.data
     if (!data) return
-    const signature = `${data.in_flight}|${data.last_job_change}|${data.last_doc_change}`
+    const signature =
+      typeof data.in_flight === 'number'
+        ? `${data.in_flight}|${data.last_job_change}|${data.jobs_at_max ?? 0}|${data.last_doc_change}|${data.docs_at_max ?? 0}`
+        : ''
     // Premier rendu : les queries viennent de charger — mémoriser SANS
     // invalider (sinon tempête de refetch au montage).
     if (lastSignature.current === null) {
