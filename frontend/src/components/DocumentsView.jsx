@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Search, UploadCloud } from 'lucide-react'
 import { useApiQuery, useAuth } from '@poulidor/hub-socle'
 import {
@@ -76,7 +76,17 @@ export default function DocumentsView({ canWrite, searchSeed }) {
   // ['documents']+['document'] → la vue se met à jour SANS rechargement.
   // Cadence adaptative : 1 s tant qu'un job est en vol ou qu'un dépôt de
   // session est surveillé, 3 s au repos.
-  useAiProgress({ hasWatched: watched.size > 0 })
+  // Signal de fin (design 2026-12-01-ia-live-badge) : le set surveillé part
+  // en `?ids=` (clé triée = ordre d'arrivée indifférent) et le tick renvoie
+  // `active` — la phase d'une ligne n'existe QUE sur un id actif.
+  const watchedIdsKey = useMemo(
+    () => Array.from(watched.keys()).sort().join(','),
+    [watched],
+  )
+  const ticker = useAiProgress({ idsKey: watchedIdsKey })
+  // undefined = tick de ce set pas encore reçu → ids supposés actifs
+  // (badge immédiat au dépôt, lib/aiLive).
+  const activeIds = ticker.data?.active ? new Set(ticker.data.active) : undefined
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -238,20 +248,23 @@ export default function DocumentsView({ canWrite, searchSeed }) {
 
   // IA en direct : phase par ligne ('extract' | 'meta', badge d'étape de
   // DocumentsTable), calculée au rendu — ≤ 20 items, pas de memo. La
-  // fraîcheur des données vient du ticker global (useAiProgress).
+  // fraîcheur des données vient du ticker global (useAiProgress) ; la fin
+  // du badge vient de son `active` (job terminé, écrit ou non).
   // LIMITATION v1 (revue #2) : en mode recherche, AUCUN état AI-live (ni
   // badge ni étiquettes — les hits n'embarquent pas metadata/aiMetaSuggested,
   // le badge y mentirait jusqu'au deadline) → Map stable partagée.
   const processingMap = searchMode
     ? NO_PROCESSING
-    : computeProcessing(visibleDocuments, watched, Date.now())
+    : computeProcessing(visibleDocuments, watched, Date.now(), activeIds)
 
   // Prune des ids finalisés / expirés / hors page affichée : l'effet tourne
   // à chaque rendu mais setWatched ne change l'état QUE si pruneWatched
   // retourne une NOUVELLE Map (stabilité référentielle) — pas de boucle.
+  // activeIds dans les dépendances : la fin d'un job (tick) pruned l'id dès
+  // qu'il n'est plus actif, même sans refetch de la liste.
   useEffect(() => {
-    setWatched((prev) => pruneWatched(prev, visibleDocuments, Date.now()))
-  }, [visibleDocuments])
+    setWatched((prev) => pruneWatched(prev, visibleDocuments, Date.now(), activeIds))
+  }, [visibleDocuments, activeIds])
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>

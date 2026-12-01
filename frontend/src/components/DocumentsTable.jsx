@@ -164,6 +164,23 @@ function MenuItem({ Icon, label, danger = false, onClick }) {
   )
 }
 
+/// Badge d'étape du worker (IA en direct) : 3 points animés (opacité
+/// uniquement — charte perf parc) + libellé. `title` = libellé complet quand
+/// une colonne étroite (split view) le tronque. Deux emplacements (design
+/// 2026-12-01-ia-live-badge, choix Visual Companion) : colonne Type en phase
+/// `extract` (il remplace « Sans type ») ; colonne Métadonnées en phase
+/// `meta` (tête des étiquettes, via `leading` de MetaChips).
+function AiWork({ label }) {
+  return (
+    <span className="ged-ai-work" role="status" aria-live="polite" title={label}>
+      <i aria-hidden="true" />
+      <i aria-hidden="true" />
+      <i aria-hidden="true" />
+      <span className="ged-ai-work-label">{label}</span>
+    </span>
+  )
+}
+
 /// Menu contextuel CLIC DROIT (Task 10, design 2026-11-29-ged-corrections-
 /// ia-liste) — mêmes entrées que le menu « … » (menuEntries) + deux
 /// raccourcis en tête : « Modifier le type » (RETYPE rapide : PUT type_id
@@ -448,29 +465,18 @@ export default function DocumentsTable({
                       devient un DOT discret (plus d'icône Bot — survol :
                       « Type suggéré par l'IA » ; toute modification humaine
                       du type fait tomber aiSuggested côté API) et les
-                      étiquettes de métadonnées (MetaChips) déménagent dans
-                      leur colonne dédiée. IA en direct (design
-                      2026-11-30-ia-en-direct) : le badge d'étape pulsant
-                      (phase extract/meta, lib/aiLive) reste ICI — état de
-                      travail transitoire, pas l'indicateur d'origine. */}
+                      étiquettes de métadonnées (MetaChips) vivent dans leur
+                      colonne dédiée. IA en direct (designs 2026-11-30 puis
+                      2026-12-01-ia-live-badge, choix Visual Companion) :
+                      le badge d'étape « Extraction du texte… » REMPLACE
+                      « Sans type » ICI (c'est le type qui se détermine) ;
+                      « Métadonnées en cours… » vit dans la colonne
+                      Métadonnées, à la place des étiquettes. */}
                   <div className="ged-type-cell">
-                    <span className="ged-type-line">
-                      {phase && doc.type_libelle ? (
-                        /* Vérité d'attribution : title IA SEULEMENT si le
-                           type vient réellement de l'IA (doc.aiSuggested) —
-                           un dépôt typé manuellement ne doit pas prétendre à
-                           une provenance IA pendant la phase meta (revue #4). */
-                        <span
-                          className="hub-badge hub-badge--pill"
-                          title={doc.aiSuggested
-                            ? 'Type proposé par l\'IA — modifiez le type pour valider'
-                            : undefined}
-                        >
-                          {doc.type_libelle}
-                        </span>
-                      ) : phase ? (
-                        <span className="hub-badge hub-badge--pill">Sans type</span>
-                      ) : (
+                    {phase === 'extract' ? (
+                      <AiWork label="Extraction du texte…" />
+                    ) : (
+                      <span className="ged-type-line">
                         <span
                           className="hub-badge hub-badge--pill"
                           title={doc.aiSuggested && doc.type_libelle
@@ -479,23 +485,20 @@ export default function DocumentsTable({
                         >
                           {doc.type_libelle || 'Sans type'}
                         </span>
-                      )}
-                      {doc.aiSuggested && doc.type_libelle && (
-                        <span className="ged-ia-dot" title="Type proposé par l'IA — modifiez le type pour valider" />
-                      )}
-                    </span>
-                    {phase && (
-                      <span className="ged-ai-work" role="status" aria-live="polite">
-                        <i aria-hidden="true" />
-                        <i aria-hidden="true" />
-                        <i aria-hidden="true" />
-                        {phase === 'extract' ? 'Extraction du texte…' : 'Métadonnées en cours…'}
+                        {doc.aiSuggested && doc.type_libelle && (
+                          <span className="ged-ia-dot" title="Type proposé par l'IA — modifiez le type pour valider" />
+                        )}
                       </span>
                     )}
                   </div>
                 </td>
                 <td className="ged-col-meta">
-                  <MetaChips doc={doc} types={types} maxVisible={compact ? 1 : undefined} />
+                  <MetaChips
+                    doc={doc}
+                    types={types}
+                    maxVisible={compact ? 1 : undefined}
+                    leading={phase === 'meta' ? <AiWork label="Métadonnées en cours…" /> : null}
+                  />
                 </td>
                 <td className="ged-col-echeance">
                   {doc.date_fin ? (

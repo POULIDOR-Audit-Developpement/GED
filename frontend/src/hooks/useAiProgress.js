@@ -23,13 +23,23 @@ import { useApiQuery } from '@poulidor/hub-socle'
 // strictement — une seule invalidation par changement réel ; le refetch
 // des queries invalidées ne modifie jamais la réponse du ticker
 // (queryKey distinct).
-export function useAiProgress({ hasWatched = false } = {}) {
+//
+// Signal de fin de job (design 2026-12-01-ia-live-badge) : `idsKey` = ids
+// surveillés par la vue (« IA en direct »), triés et joints par des
+// virgules — vide = aucun. Il fait partie de la queryKey (chaque set a sa
+// réponse) et part en `?ids=` : la réponse porte `active` (ids ayant un
+// job IA en vol) que la vue convertit en Set pour `lib/aiLive`. Tant que
+// le tick de ce set n'est pas arrivé, `data` est undefined : la vue
+// suppose alors les ids actifs (badge immédiat), la vérité arrive au tick.
+export function useAiProgress({ idsKey = '' } = {}) {
   const queryClient = useQueryClient()
   const lastSignature = useRef(null)
+  const hasWatched = idsKey !== ''
 
   const ticker = useApiQuery({
-    queryKey: ['ai-progress'],
+    queryKey: ['ai-progress', idsKey],
     endpoint: '/api/documents/ai-progress',
+    params: hasWatched ? { ids: idsKey } : undefined,
     auth: true,
     refetchInterval: (query) =>
       query.state.data?.in_flight > 0 || hasWatched ? 1000 : 3000,
