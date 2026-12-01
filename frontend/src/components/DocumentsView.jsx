@@ -63,8 +63,9 @@ export default function DocumentsView({ canWrite, searchSeed }) {
     setWatched((prev) => registerUploaded(createdDocs, Date.now(), prev))
   // Détection IA manuelle : au SUCCÈS de la planification (200), le document
   // rejoint le suivi « IA en direct » (miroir registerUploaded — badge
-  // d'étape extract/meta + polling 2 s armés) ; en échec (409 IA off/down,
-  // 403…), rien à surveiller : l'erreur s'affiche via actions.error.
+  // d'étape extract/meta armé ; la fraîcheur des données vient du ticker
+  // global `useAiProgress`) ; en échec (409 IA off/down, 403…), rien à
+  // surveiller : l'erreur s'affiche via actions.error.
   const handleAnalyze = (doc) =>
     actions.analyze(doc, {
       onSuccess: () => setWatched((prev) => registerUploaded([doc], Date.now(), prev)),
