@@ -8,10 +8,16 @@
     "paths": [".opencode/skills"]
   },
   "mcp": {
-    "hub": {
-      "type": "local",
-      "command": ["python3", "-m", "hub_mcp.server"],
-      "enabled": false
+    "servers": {
+      "hub": {
+        "type": "local",
+        "command": [
+          "python3",
+          "-m",
+          "hub_mcp.server"
+        ],
+        "disabled": false
+      }
     }
   }
 }

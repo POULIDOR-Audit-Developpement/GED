@@ -1,3 +1,12 @@
+## [0.22.1] - 1er décembre 2026
+
+### ⚡ Config MCP opencode : serveur hub activé (format actuel)
+
+- `opencode.json` migré vers le format `mcp.servers.*` (aligné méta-repo) et
+  serveur MCP `hub` ACTIVÉ (`disabled: false`, auparavant `enabled: false`) —
+  les sessions opencode sur ged-am retrouvent le pilotage Hub (~63 outils
+  `hub_*` : apps, audit, backup, messagerie…). Vérifié fonctionnel en session.
+
 ## [0.22.0] - 1er décembre 2026
 
 ### ⚡ Métadonnées par défaut par type de document + bouton « Réinitialiser »
