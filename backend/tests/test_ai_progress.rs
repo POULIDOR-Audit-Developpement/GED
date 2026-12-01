@@ -10,6 +10,9 @@
 //! - INSERT document → `last_doc_change` non null, `in_flight` inchangé ;
 //! - job `running` → `in_flight: 1` + `last_job_change` non null ;
 //! - job passé à `done` → `in_flight: 0`.
+//! - filtre `?ids=a,b,c` (IA en direct, design 2026-12-01-ia-live-badge) →
+//!   `active` = ids surveillés ayant un job IA (`extract`/`classify`/`meta`)
+//!   en vol ; `sync` exclu ; champ toujours présent (`[]` sans ids).
 //!
 //! PostgreSQL réel jetable via `HUB_TEST_DATABASE_URL` (skip gracieux sans).
 
@@ -91,6 +94,51 @@ impl Ctx {
         assert_eq!(status, axum::http::StatusCode::OK, "ticker doit répondre 200");
         body
     }
+
+    /// Insert d'un job typé (job_type + état paramétrables).
+    async fn insert_job_as(&self, document_id: &str, job_type: &str, state: &str) {
+        sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(document_id)
+        .bind(job_type)
+        .bind(state)
+        .execute(&self.pool)
+        .await
+        .expect("INSERT direct job typé");
+    }
+
+    /// Tick avec filtre `ids` (surveillance « IA en direct » du front).
+    async fn tick_ids(&self, ids: &[&str]) -> Value {
+        let (status, body) = serve(
+            self.router.clone(),
+            request(
+                "GET",
+                &format!("/api/documents/ai-progress?ids={}", ids.join(",")),
+                Some(&self.user),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "ticker avec ids doit répondre 200");
+        body
+    }
+}
+
+/// `active` du ticker → ids triés (comparaison insensible à l'ordre SQL).
+fn active_ids(body: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = body["active"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
 }
 
 /// Sans token → 401 : le compteur n'est pas exposé publiquement (Review
@@ -175,6 +223,64 @@ async fn ai_progress_document_et_jobs() {
         .expect("UPDATE job done");
     let body = ctx.tick().await;
     assert_eq!(body["in_flight"], json!(0), "job done = plus en vol");
+
+    ctx.teardown().await;
+}
+
+/// Filtre `ids` (design 2026-12-01-ia-live-badge) : parmi les ids surveillés,
+/// `active` = ceux qui ont un job IA (`extract` / `classify` / `meta`) en vol
+/// — signal positif de FIN pour le front (badge d'étape tombé dès la fin du
+/// job, même quand l'IA n'a rien écrit). Un job `sync` (push Meili, retry
+/// possible sur panne) ne compte JAMAIS ; un document hors filtre n'apparaît
+/// jamais ; job passé à `done` → plus actif. `in_flight` reste le compteur
+/// GLOBAL (hors filtre inclus).
+#[tokio::test]
+async fn ai_progress_ids_renvoie_les_actifs() {
+    let Some(ctx) = mount().await else { return };
+    let a = ctx.insert_document().await;
+    let b = ctx.insert_document().await;
+    let c = ctx.insert_document().await;
+    let hors_filtre = ctx.insert_document().await;
+    ctx.insert_job_as(&a, "meta", "pending").await;
+    ctx.insert_job_as(&c, "sync", "pending").await;
+    ctx.insert_job_as(&hors_filtre, "meta", "running").await;
+
+    let body = ctx.tick_ids(&[a.as_str(), b.as_str(), c.as_str()]).await;
+    assert_eq!(
+        active_ids(&body),
+        vec![a.clone()],
+        "seul a a un job IA en vol (sync exclu, hors filtre exclu)"
+    );
+    assert_eq!(body["in_flight"], json!(3), "in_flight reste global");
+
+    sqlx::query("UPDATE jobs SET state = 'done' WHERE document_id = $1")
+        .bind(&a)
+        .execute(&ctx.pool)
+        .await
+        .expect("UPDATE job done");
+    let body = ctx.tick_ids(&[a.as_str(), b.as_str(), c.as_str()]).await;
+    assert!(
+        active_ids(&body).is_empty(),
+        "job done → plus actif (signal de fin, même sans écriture IA)"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Sans `ids` → `active: []` (champ TOUJOURS présent : le front lit la clé
+/// sans test d'existence) ; ids inconnus ou malformés → ignorés, 200.
+#[tokio::test]
+async fn ai_progress_ids_absent_ou_inconnus() {
+    let Some(ctx) = mount().await else { return };
+
+    let body = ctx.tick().await;
+    assert!(body["active"].is_array(), "active présent même sans ids : {body}");
+    assert!(active_ids(&body).is_empty());
+
+    let body = ctx
+        .tick_ids(&["00000000-0000-0000-0000-000000000000", "pas-un-id"])
+        .await;
+    assert!(active_ids(&body).is_empty(), "ids inconnus → aucun actif");
 
     ctx.teardown().await;
 }

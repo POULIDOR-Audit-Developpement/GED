@@ -1856,6 +1856,18 @@ async fn documents_stats(
 // GET /api/documents/ai-progress — ticker temps réel global (user)
 // ---------------------------------------------------------------------------
 
+/// Filtre optionnel du ticker (IA en direct, design 2026-12-01-ia-live-badge)
+/// : `?ids=a,b,c` = documents surveillés par le front. Absent → `active: []`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ProgressQuery {
+    ids: Option<String>,
+}
+
+/// Bornes du filtre `ids` : au-delà, les ids supplémentaires sont ignorés
+/// (le set surveillé reste celui des dépôts d'une session — jamais une
+/// requête arbitrairement longue).
+const PROGRESS_IDS_MAX: usize = 500;
+
 /// Ticker « IA en direct » global (design 2026-12-01-ai-ticker) : scalaires
 /// minuscules que le front compare (`useAiProgress`) pour
 /// invalider ses queries — TOUTE écriture sur les documents (pipeline IA,
@@ -1865,6 +1877,13 @@ async fn documents_stats(
 /// Cadence adaptative côté front : 1 s tant qu'un job est en vol, 3 s au
 /// repos (pause onglet masqué — TanStack).
 ///
+/// Signal positif de FIN (design 2026-12-01-ia-live-badge) : avec
+/// `?ids=…`, `active` = ids surveillés ayant un job IA en vol. Le front
+/// n'affiche le badge d'étape QUE sur un id actif — il tombe au tick qui
+/// suit la fin du job, même quand l'IA n'a rien écrit (timeout doc-ia,
+/// rien à suggérer, IA désactivée, extraction ignorée). Sans ce signal,
+/// le badge restait jusqu'au garde-fou de 5 min.
+///
 /// Anti-collision µs (minor #4, 2026-12-01) : deux écritures DISTINCTES
 /// commitées dans la même microseconde produiraient le même MAX(updated_at)
 /// → signature inchangée → changement raté jusqu'à la prochaine écriture.
@@ -1872,8 +1891,46 @@ async fn documents_stats(
 /// écritures distinctes même-µs → +1 au compte → signature différente.
 /// (Seul cas résiduel : la MÊME ligne réécrite deux fois dans la même µs
 /// = une seule écriture logique.) Comptes indexés (014/015) : coût O(1).
-async fn ai_progress(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
+async fn ai_progress(
+    State(state): State<Arc<AppState>>,
+    guard: RoleGuard,
+    Query(query): Query<ProgressQuery>,
+) -> Response {
     let _ = guard.payload(); // auth portée par route_layer — aucun scope métier ici
+    // Ids malformés/inconnus : matchent simplement aucune ligne (jamais de 400).
+    let ids: Vec<String> = query
+        .ids
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .take(PROGRESS_IDS_MAX)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Requête séparée (toujours un tableau, même vide) ; DISTINCT : un
+    // document peut porter deux jobs IA en vol (relance manuelle double).
+    // `sync` (push Meili) EXCLU : une panne Meili avec retry/backoff ne doit
+    // pas maintenir le badge d'étape après la fin du travail IA.
+    let active: Vec<String> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        match sqlx::query_scalar(
+            "SELECT DISTINCT document_id FROM jobs \
+             WHERE state IN ('pending','running') \
+               AND job_type IN ('extract','classify','meta') \
+               AND document_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return db_error("Ticker ai-progress (ids)", err),
+        }
+    };
     match sqlx::query_as::<
         _,
         (
@@ -1901,6 +1958,7 @@ async fn ai_progress(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Re
                 "jobs_at_max": jobs_at_max,
                 "last_doc_change": last_doc_change,
                 "docs_at_max": docs_at_max,
+                "active": active,
             }))
             .into_response()
         }

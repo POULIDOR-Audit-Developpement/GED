@@ -103,20 +103,25 @@ function Chip({ label, value }) {
   )
 }
 
-export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE }) {
+// `leading` (design 2026-12-01-ia-live-badge) : nœud rendu en TÊTE des
+// étiquettes — le badge d'étape « Métadonnées en cours… » pendant la phase
+// `meta` : il prend la place des étiquettes à venir SANS masquer celles
+// déjà posées (relance des métadonnées IA sur un document enrichi).
+export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE, leading = null }) {
   const { metadata, labels, orderedKeys } = orderedEntries(doc, types)
   // Valeurs null/' ' = information absente (contrat job IA « mets null,
   // n'invente rien ») : pas d'étiquette vide.
   const entries = orderedKeys
     .map((key) => ({ key, label: labels.get(key) ?? key, value: metadata[key] }))
     .filter((entry) => entry.value !== null && entry.value !== undefined && entry.value !== '')
-  if (entries.length === 0) return null
+  if (entries.length === 0 && !leading) return null
 
   const visible = entries.slice(0, maxVisible)
   const hiddenCount = entries.length - visible.length
 
   return (
     <div className="ged-meta-chips">
+      {leading}
       {visible.map((entry) => (
         <Chip
           key={entry.key}
