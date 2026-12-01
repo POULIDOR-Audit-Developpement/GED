@@ -95,15 +95,31 @@ function TypeForm({ type, onClose, focusSchema = false }) {
     invalidateKeys: invalidate,
     mutationOptions: { onSuccess: onClose },
   })
+  // Réinitialisation des champs par défaut (design 2026-12-01-meta-schema-
+  // defaults) : endpoint admin dédié (écrit en base), puis l'éditeur local
+  // reflète la base restaurée — l'admin garde la main (Enregistrer/Annuler).
+  const resetMeta = useApiMutation({
+    endpoint: ({ id }) => `/api/document-types/${id}/reset-meta`,
+    method: 'POST',
+    invalidateKeys: invalidate,
+    mutationOptions: {
+      onSuccess: (updated) => {
+        setMetaRows(toSchemaRows(updated?.meta_schema))
+        setConfirmReset(false)
+      },
+    },
+  })
+  const [confirmReset, setConfirmReset] = useState(false)
   const mutation = createType.isPending || updateType.isPending ? { pending: true } : null
   const error = createType.error || updateType.error
   const pending = Boolean(mutation)
 
   const submit = (event) => {
     event.preventDefault()
-    // meta_schema (Task 8) : lignes à clé non vide seulement ; aucune =
-    // null (remise à NULL — pas de champs suggérés). Les libellés vides
-    // retombent sur la clé ; le serveur re-valide (422 affiché tel quel).
+    // meta_schema (Task 8) : lignes à clé non vide seulement. Clear
+    // délibéré → [] (PAS null) : la colonne reste non-NULL et la migration
+    // 016 (garde `IS NULL`) ne réamorce pas la base au reboot. Les libellés
+    // vides retombent sur la clé ; le serveur re-valide (422 affiché tel quel).
     const schema = metaRows
       .filter((row) => row.key.trim())
       .map((row) => ({
@@ -120,7 +136,7 @@ function TypeForm({ type, onClose, focusSchema = false }) {
       // le champ au PUT réécrirait SILENCIEUSEMENT 0 en base. On renvoie
       // toujours la valeur stockée telle quelle (jamais éditable ici).
       sort_order: type?.sort_order ?? 0,
-      meta_schema: schema.length > 0 ? schema : null,
+      meta_schema: schema.length > 0 ? schema : [],
     }
     if (type) updateType.mutate({ id: type.id, body })
     else createType.mutate(body)
@@ -250,6 +266,20 @@ function TypeForm({ type, onClose, focusSchema = false }) {
                 <Plus size={14} /> Ajouter un champ
               </span>
             </button>
+            {/* Base par défaut (design 2026-12-01-meta-schema-defaults) :
+                seulement en édition et seulement si le CODE du type a une
+                base définie (has_default_meta — types personnalisés → caché). */}
+            {type?.has_default_meta && (
+              <button
+                type="button"
+                className="hub-button hub-button-secondary hub-button--sm"
+                onClick={() => setConfirmReset(true)}
+                disabled={pending || resetMeta.isPending}
+                title="Remettre les champs du type à la base par défaut"
+              >
+                Réinitialiser les champs par défaut
+              </button>
+            )}
             <span className="text-muted text-xs">
               Préremplit l'éditeur de métadonnées des documents de ce type (ex. Bulletin de salaire
               : mois, net à payer).
@@ -265,6 +295,25 @@ function TypeForm({ type, onClose, focusSchema = false }) {
           </button>
         </div>
       </div>
+      <ConfirmDialog
+        open={confirmReset}
+        title={`Restaurer les champs par défaut de « ${type?.libelle ?? ''} » ?`}
+        confirmLabel="Restaurer"
+        danger
+        pending={resetMeta.isPending}
+        onClose={() => setConfirmReset(false)}
+        onConfirm={() => resetMeta.mutate({ id: type.id })}
+      >
+        <p>
+          Les champs actuels du type seront remplacés par la base par défaut. Les métadonnées
+          déjà saisies sur les documents ne sont pas modifiées.
+        </p>
+        {resetMeta.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            {resetMeta.error.message}
+          </div>
+        )}
+      </ConfirmDialog>
     </div>
   )
 }
