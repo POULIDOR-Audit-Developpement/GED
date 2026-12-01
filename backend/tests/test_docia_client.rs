@@ -104,10 +104,17 @@ async fn post_analysis_202_returns_id() {
     let requetes = ctx.ai.received_requests().await.expect("requêtes");
     assert_eq!(requetes.len(), 1);
     let requete = &requetes[0];
+    // wiremock 0.6 enregistre l'URL en forme-origin : une requête SANS
+    // autorité (émission directe, `POST /api/v1/analyses`) est reconstruite
+    // avec le placeholder `http://localhost` (wiremock request.rs,
+    // `from_hyper` — authority None). L'HOST réel n'est donc pas observable
+    // ici ; l'arrivée de la requête sur CE mock (celui de l'api_url
+    // découverte — seul serveur doc-ia monté), sa réponse (id "a1") et le
+    // bon chemin prouvent l'appel vers le service découvert.
     assert_eq!(
-        requete.url.as_str(),
-        format!("{}/api/v1/analyses", ctx.ai.uri()),
-        "URL = api_url découverte du service"
+        requete.url.path(),
+        "/api/v1/analyses",
+        "chemin = endpoint doc-ia (mock = api_url découverte)"
     );
     let auth = requete
         .headers

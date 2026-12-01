@@ -1227,8 +1227,13 @@ async fn mount_ai() -> Option<(Ctx, MockServer)> {
     );
     cfg.insert("MEILI_URL".to_string(), server.uri());
     cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
-    cfg.insert("GED_AI_URL".to_string(), ai_server.uri());
     let ged = Arc::new(GedSettings::from_map(&cfg));
+    // Découverte doc-ia (v0.4) : le service partagé doc-ia pointe sur le
+    // serveur IA DÉDIÉ (miroir `mount(true)` de test_ai_classify). Sans ce
+    // montage, `resolve_docia` ne trouve PAS le service → zéro appel IA →
+    // les tests méta passaient « pour de mauvaises raisons » (aucun appel,
+    // les mocks chat-completions étant morts depuis la bascule 742c6be).
+    common::mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     Some((
         Ctx {
@@ -1240,6 +1245,72 @@ async fn mount_ai() -> Option<(Ctx, MockServer)> {
         },
         ai_server,
     ))
+}
+
+// -- Stubs doc-ia (v0.4 : POST /api/v1/analyses + GET analyses/{id}) -----
+// Miroir des helpers de test_ai_classify — le moteur IA local (POST
+// /v1/chat/completions) a été RETIRÉ (742c6be) : les mocks méta mockent
+// désormais le service partagé doc-ia.
+
+/// POST /api/v1/analyses → 202 {id} — lancement d'une analyse (illimité).
+async fn mount_docia_post(server: &MockServer, id: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": id, "status": "pending"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Idem, UNE SEULE FOIS (`up_to_n_times(1)` → le mock sort du scope après
+/// son 1er match) : sémantique FIFO — la 1re analyse lancée est la
+/// classification, les suivantes (méta) tombent sur le mock monté après.
+async fn mount_docia_post_once(server: &MockServer, id: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({
+            "id": id, "status": "pending"
+        })))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+}
+
+/// GET /api/v1/analyses/{id} → état terminal `done` : classification
+/// (codes) + champs extraits, shape doc-ia nichée sous `result`.
+async fn mount_docia_result(server: &MockServer, id: &str, classification: &[&str], fields: Value) {
+    let codes: Vec<Value> = classification
+        .iter()
+        .map(|code| json!({"code": code, "confidence": 0.9, "alternates": []}))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/api/v1/analyses/{id}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": id, "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "FICTIF",
+                "classification": codes,
+                "fields": fields,
+                "warnings": []
+            },
+            "error": null,
+            "created_at": "2026-01-01T00:00:00Z", "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Compteur d'ANALYSES doc-ia lancées (POST /api/v1/analyses) — les GET de
+/// polling d'une même analyse ne comptent pas (1 analyse = 1 POST + N GET).
+async fn docia_posts(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/api/v1/analyses" && req.method.as_str() == "POST")
+        .count()
 }
 
 /// INSERT d'un document PDF (fichier ÉCRIT dans UPLOADS_DIR) — premier
@@ -1300,22 +1371,23 @@ async fn meta_job_first_extraction_applies_suggestions() {
     .await
     .expect("schema facture");
 
-    // Ordre des appels (montage FIFO) : 1 = classification, 2 = meta.
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"type_code": "facture"}"#}}]
-        })))
-        .up_to_n_times(1)
-        .mount(&ai)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": "Facture EDF mars 2026", "date_debut": "2026-03-15", "date_fin": "2026-04-15", "meta": {"numero": "F-2026-031"}}"#}}]
-        })))
-        .mount(&ai)
-        .await;
+    // Ordre des analyses (FIFO) : 1 = classification, 2 = meta (job posé
+    // en cascade par l'extract).
+    mount_docia_post_once(&ai, "c1").await;
+    mount_docia_post(&ai, "m1").await;
+    mount_docia_result(&ai, "c1", &["facture"], json!({})).await;
+    mount_docia_result(
+        &ai,
+        "m1",
+        &[],
+        json!({
+            "titre": {"value": "Facture EDF mars 2026", "confidence": 0.9},
+            "date_debut": {"value": "2026-03-15", "confidence": 0.9},
+            "date_fin": {"value": "2026-04-15", "confidence": 0.9},
+            "numero": {"value": "F-2026-031", "confidence": 0.9}
+        }),
+    )
+    .await;
 
     let id = insert_ai_document(&ctx, None, None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
@@ -1346,21 +1418,12 @@ async fn meta_job_first_extraction_applies_suggestions() {
 
     // Rétention recalculée AVANT sync (miroir v1 : le doc IA-daté doit être
     // purgé comme un doc humain-daté).
-    // Review (fix critique, passe finale) : le job meta exige un budget de
-    // tokens SUPÉRIEUR à la classification (réponse complète titre/dates/
-    // meta — `max_tokens: 50` partagé tronquait les réponses réelles en
-    // plein JSON → parse impossible → zéro écriture, feature muette).
-    // Épinglé : classification 50, meta 300.
-    let bodies: Vec<Value> = ai
-        .received_requests()
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|req| req.url.path() == "/v1/chat/completions")
-        .map(|req| serde_json::from_slice(&req.body).expect("corps chat JSON"))
-        .collect();
-    assert_eq!(bodies[0]["max_tokens"], 50, "classification : budget serré");
-    assert_eq!(bodies[1]["max_tokens"], 300, "meta : budget complet");
+    // v0.4 doc-ia : le budget modèle vit chez doc-ia — ged-am ne pinne
+    // plus de `max_tokens` (l'ancien pinning chat-completions 50/300 a
+    // disparu avec le moteur local). Épinglé : le CONTRAT d'appels — 2
+    // analyses lancées (1 classification + 1 meta), les GET de polling ne
+    // comptent pas (docia_posts).
+    assert_eq!(docia_posts(&ai).await, 2, "1 classification + 1 meta");
 
     let (retention, syncs, metas): (Option<chrono::NaiveDate>, i64, i64) = sqlx::query_as(
         "SELECT retention_until, \
@@ -1382,15 +1445,16 @@ async fn meta_job_first_extraction_applies_suggestions() {
 #[tokio::test]
 async fn meta_job_already_typed_first_extraction_no_classify() {
     let Some((ctx, ai)) = mount_ai().await else { return };
-    // Doc DÉJÀ TYPOSé à l'ingestion + première extraction → SEUL le job
-    // meta doit appeler l'IA (pas de classification).
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": "Titre IA", "meta": null}"#}}]
-        })))
-        .mount(&ai)
-        .await;
+    // Doc DÉJÀ TYPOSé à l'ingestion + première extraction → SEULE la méta
+    // doit appeler doc-ia (pas de classification).
+    mount_docia_post(&ai, "m1").await;
+    mount_docia_result(
+        &ai,
+        "m1",
+        &[],
+        json!({"titre": {"value": "Titre IA", "confidence": 0.9}}),
+    )
+    .await;
 
     let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
@@ -1399,8 +1463,7 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
     // Drain des syncs.
     while run_once(&ctx.state, &ctx.ged).await {}
 
-    let calls = ai.received_requests().await.unwrap_or_default()
-        .into_iter().filter(|r| r.url.path() == "/v1/chat/completions").count();
+    let calls = docia_posts(&ai).await;
     assert_eq!(calls, 1, "typed → PAS de classification, meta seul");
     let (titre, ai_meta): (String, bool) = sqlx::query_as(
         "SELECT titre, ai_meta_suggested FROM documents WHERE id = $1",
@@ -1459,8 +1522,7 @@ async fn meta_job_never_enqueued_on_reindex() {
     // Drain du sync — aucun meta ne doit être enfilé ni traité.
     while run_once(&ctx.state, &ctx.ged).await {}
 
-    let calls = ai.received_requests().await.unwrap_or_default()
-        .into_iter().filter(|r| r.url.path() == "/v1/chat/completions").count();
+    let calls = docia_posts(&ai).await;
     assert_eq!(calls, 0, "réindex : zéro appel IA");
     let metas: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
@@ -1482,13 +1544,21 @@ async fn meta_job_never_touches_human_title_or_existing_keys() {
         .execute(&ctx.state.pool)
         .await
         .expect("schema facture");
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": "Titre IA écrasant", "date_fin": "2026-05-20", "meta": {"numero": "IA-123"}}"#}}]
-        })))
-        .mount(&ai)
-        .await;
+    // doc-ia suggère titre + date_fin + une clé DU SCHÉMA (numero) : les
+    // gardes ne doivent laisser passer QUE la date (titre humain, clé
+    // déjà posée).
+    mount_docia_post(&ai, "m1").await;
+    mount_docia_result(
+        &ai,
+        "m1",
+        &[],
+        json!({
+            "titre": {"value": "Titre IA écrasant", "confidence": 0.9},
+            "date_fin": {"value": "2026-05-20", "confidence": 0.9},
+            "numero": {"value": "IA-123", "confidence": 0.9}
+        }),
+    )
+    .await;
 
     // Titre HUMAIN (≠ filename) + metadata existante sur la même clé.
     let id = insert_ai_document(
@@ -1526,13 +1596,20 @@ async fn meta_job_never_touches_human_title_or_existing_keys() {
 #[tokio::test]
 async fn meta_job_invalid_json_no_writes() {
     let Some((ctx, ai)) = mount_ai().await else { return };
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": "réponse hors-sujet sans JSON"}}]
-        })))
-        .mount(&ai)
-        .await;
+    // Shape doc-ia MALFORMÉE (champs en chaînes nues au lieu de {value}) :
+    // `field_value` ignore tout — aucune écriture, le job meta se termine
+    // NORMALEMENT (jamais d'échec).
+    mount_docia_post(&ai, "ij1").await;
+    mount_docia_result(
+        &ai,
+        "ij1",
+        &[],
+        json!({
+            "titre": "Titre IA écrasant",
+            "date_fin": "2026-05-20"
+        }),
+    )
+    .await;
 
     let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
@@ -1548,7 +1625,7 @@ async fn meta_job_invalid_json_no_writes() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("état méta");
-    assert_ne!(titre, "réponse hors-sujet sans JSON", "aucune écriture");
+    assert_ne!(titre, "Titre IA écrasant", "aucune écriture depuis une shape malformée");
     assert!(!ai_meta, "pas de flag sans écriture");
     assert_eq!(metas, 1, "job meta terminé NORMALEMENT (jamais d'échec)");
     ctx.teardown().await;
@@ -1564,22 +1641,21 @@ async fn meta_job_vision_without_ocr_end_to_end() {
         eprintln!("⏭️ SKIP : poppler/tesseract absents de l'hôte");
         return;
     }
-    // Ordre des appels (FIFO) : 1 = classification, 2 = meta.
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"type_code": "facture"}"#}}]
-        })))
-        .up_to_n_times(1)
-        .mount(&ai)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "choices": [{"message": {"content": r#"{"titre_suggere": "Scan facture EDF", "date_fin": "2026-07-31", "meta": null}"#}}]
-        })))
-        .mount(&ai)
-        .await;
+    // Ordre des analyses (FIFO) : 1 = classification VISION (le fichier est
+    // envoyé à doc-ia qui voit l'image — aucun texte extrait), 2 = meta.
+    mount_docia_post_once(&ai, "v1").await;
+    mount_docia_post(&ai, "m2").await;
+    mount_docia_result(&ai, "v1", &["facture"], json!({})).await;
+    mount_docia_result(
+        &ai,
+        "m2",
+        &[],
+        json!({
+            "titre": {"value": "Scan facture EDF", "confidence": 0.9},
+            "date_fin": {"value": "2026-07-31", "confidence": 0.9}
+        }),
+    )
+    .await;
 
     let id = insert_ai_document_pdf(&ctx, None, None, None, minimal_pdf("")).await;
     insert_job(&ctx, &id, "extract", 2).await;
