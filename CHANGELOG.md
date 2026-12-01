@@ -1,3 +1,32 @@
+## [0.21.0] - 1er décembre 2026
+
+### ⚡ Temps réel global sur la JED (ticker `ai-progress`) — plus jamais de rechargement
+
+- **Route `GET /api/documents/ai-progress`** (lecture, USER+, test cargo
+  TDD) : 3 scalaires minuscules — `in_flight` (jobs
+  `pending`/`running`), `MAX(updated_at)` de `jobs` et de `documents`.
+  Aucune donnée document (garde G2 intact) ; 401 sans token.
+- **Migrations** `014_documents_updated_at_idx.sql` +
+  `015_jobs_updated_at_idx.sql` : index `updated_at` des DEUX tables
+  sondées — MAX indexé, pas de seq scan à chaque tick (revue finale #1,
+  croissance non bornée des jobs `error`/`pending` jamais purgés) ;
+  existence des index pinnée par test (`pg_indexes`, revue #2).
+- **Hook front `useAiProgress`** (nouveau, monté dans `DocumentsView`) :
+  sondage adaptatif — **1 s tant qu'un job est en vol** (ou dépôt/analyse
+  de session surveillée), **3 s au repos**, pause onglet masqué (TanStack).
+  Signature `in_flight|last_job_change|last_doc_change` comparée en
+  `useRef` → invalidation `['documents']` + `['document']` dès qu'elle
+  bouge → liste, recherche et détails se re-rendent seuls, **sans jamais
+  recharger la page**, quelle que soit l'origine du changement (pipeline
+  IA, édition humaine, autre utilisateur, re-traitement).
+- Suppression du `refetchInterval` ciblé v1 (2 s, dépôts de session) :
+  subsumé par le ticker. `watched`/`processingMap` conservés pour le
+  badge d'étape (phase extract/meta, deadline 5 min) — étendus aux
+  analyses manuelles par la v0.20.
+- Filet : `backend/tests/test_ai_progress.rs` (DB réelle jetable — 401 /
+  base vide / document / job running→done / index) ; ~266 tests cargo
+  réels ; cycle atelier + 4/4 checks UI « sans rechargement » validés.
+
 ## [0.20.0] - 1er décembre 2026
 
 ### ⚡ Détection IA manuelle (bouton « Détecter par l'IA » des actions)
