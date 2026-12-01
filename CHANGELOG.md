@@ -1,3 +1,20 @@
+## [0.21.1] - 1er décembre 2026
+
+### ⚡ Ticker ai-progress : signature anti-collision microseconde (minor #4)
+
+- `GET /api/documents/ai-progress` ajoute `jobs_at_max` / `docs_at_max`
+  (COUNT des lignes partageant le timestamp max) : deux écritures
+  distinctes commitées dans la même µs incrémentent le compte → la
+  signature du front change toujours → aucun changement raté (le seul cas
+  résiduel : la même ligne réécrite deux fois dans la même µs = une seule
+  écriture logique). Comptes indexés (014/015), coût O(1) par tick.
+- Front : signature `useAiProgress` étendue aux nouveaux champs (fallbacks
+  compatibles si backend < 0.21.1).
+- Commentaires à jour (détection IA manuelle v0.20, liste des routes de
+  lecture du sous-router documents).
+- Tests : assertions `*_at_max` dans `test_ai_progress.rs` (TDD rouge→vert
+  sur DB réelle).
+
 ## [0.21.0] - 1er décembre 2026
 
 ### ⚡ Temps réel global sur la JED (ticker `ai-progress`) — plus jamais de rechargement
