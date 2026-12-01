@@ -187,14 +187,20 @@ async fn mount_docia_result(server: &MockServer, id: &str, status: &str, code: O
         .await;
 }
 
-/// Compteur d'appels doc-ia (POST /api/v1/analyses + GET analyses/{id}).
+/// Compteur d'ANALYSES doc-ia lancées (POST /api/v1/analyses) — les GET
+/// de polling d'une même analyse ne comptent PAS (une analyse = 1 POST +
+/// N GET) : les attentes des tests s'expriment en analyses, pas en
+/// requêtes.
 async fn docia_calls(server: &MockServer) -> usize {
     server
         .received_requests()
         .await
         .map(|r| {
             r.iter()
-                .filter(|req| req.url.path().starts_with("/api/v1/analyses"))
+                .filter(|req| {
+                    req.url.path() == "/api/v1/analyses"
+                        && req.method.as_str() == "POST"
+                })
                 .count()
         })
         .unwrap_or(0)
@@ -946,6 +952,15 @@ async fn meta_titre_custom_not_overwritten() {
         .execute(&ctx.state.pool)
         .await
         .expect("titre humain");
+    // `insert_doc` pose date_debut = '2026-01-15' : la garde « jamais une
+    // date existante » protégerait ce champ et AUCUNE écriture ne passerait
+    // (le titre étant humain, il ne reste que les dates) — or ce test cible
+    // le TITRE humain avec les AUTRES champs vides (cf. intent ci-dessus).
+    sqlx::query("UPDATE documents SET date_debut = NULL WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("vidage date_debut (fixture)");
     mount_docia_post(&ctx.ai_server, "mt1").await;
     Mock::given(method("GET"))
         .and(path("/api/v1/analyses/mt1"))
