@@ -308,6 +308,11 @@ function TypeForm({ type, onClose, focusSchema = false }) {
           Les champs actuels du type seront remplacés par la base par défaut. Les métadonnées
           déjà saisies sur les documents ne sont pas modifiées.
         </p>
+        {resetMeta.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            {resetMeta.error.message}
+          </div>
+        )}
       </ConfirmDialog>
     </div>
   )
