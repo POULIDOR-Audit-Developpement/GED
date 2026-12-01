@@ -154,11 +154,11 @@
 }
 
 /* IA en direct (designs 2026-11-30-ia-en-direct puis 2026-12-01-ia-live-badge,
-   choix Visual Companion) : badge d'étape du worker — « Extraction du
-   texte… » dans la colonne Type (remplace « Sans type »), « Métadonnées en
-   cours… » en tête des étiquettes dans la colonne Métadonnées (MetaChips).
-   Tronçable : colonne étroite en split view → libellé en ellipsis, libellé
-   complet au survol (title). Animations limitées à opacity/transform
+   choix Visual Companion) : badge d'étape du worker — points animés SEULS
+   (retour utilisateur 01/12 : les en-têtes de colonnes portent déjà
+   l'info, le libellé reste en title/aria-label côté JSX) dans la colonne
+   Type (remplace « Sans type ») puis en tête des étiquettes de la colonne
+   Métadonnées (MetaChips). Animations limitées à opacity/transform
    (charte perf parc) ; tokens uniquement, dark auto. */
 .ged-ai-work {
   display: inline-flex;
@@ -166,19 +166,10 @@
   gap: 6px;
   max-width: 100%;
   overflow: hidden;
-  padding: 2px 10px;
+  padding: 2px 8px;
   border-radius: var(--radius-hub-full);
   background: var(--hub-color-primary-soft);
   color: var(--hub-color-primary);
-  font-size: var(--hub-font-size-xs);
-  font-weight: var(--hub-font-weight-semibold);
-}
-
-.ged-ai-work-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ged-ai-work i {

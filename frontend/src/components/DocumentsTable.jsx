@@ -164,19 +164,26 @@ function MenuItem({ Icon, label, danger = false, onClick }) {
   )
 }
 
-/// Badge d'étape du worker (IA en direct) : 3 points animés (opacité
-/// uniquement — charte perf parc) + libellé. `title` = libellé complet quand
-/// une colonne étroite (split view) le tronque. Deux emplacements (design
-/// 2026-12-01-ia-live-badge, choix Visual Companion) : colonne Type en phase
-/// `extract` (il remplace « Sans type ») ; colonne Métadonnées en phase
-/// `meta` (tête des étiquettes, via `leading` de MetaChips).
+/// Badge d'étape du worker (IA en direct) : 3 points animés seuls
+/// (opacité uniquement — charte perf parc). Retour utilisateur 01/12 :
+/// les en-têtes de colonnes portent déjà l'info → plus de libellé visible ;
+/// il subsiste en `title` (survol) et `aria-label` (lecteurs d'écran).
+/// Deux emplacements (design 2026-12-01-ia-live-badge, choix Visual
+/// Companion) : colonne Type en phase `extract` (il remplace « Sans type ») ;
+/// colonne Métadonnées en phase `meta` (tête des étiquettes, via `leading`
+/// de MetaChips).
 function AiWork({ label }) {
   return (
-    <span className="ged-ai-work" role="status" aria-live="polite" title={label}>
+    <span
+      className="ged-ai-work"
+      role="status"
+      aria-live="polite"
+      title={label}
+      aria-label={label}
+    >
       <i aria-hidden="true" />
       <i aria-hidden="true" />
       <i aria-hidden="true" />
-      <span className="ged-ai-work-label">{label}</span>
     </span>
   )
 }
@@ -468,10 +475,11 @@ export default function DocumentsTable({
                       étiquettes de métadonnées (MetaChips) vivent dans leur
                       colonne dédiée. IA en direct (designs 2026-11-30 puis
                       2026-12-01-ia-live-badge, choix Visual Companion) :
-                      le badge d'étape « Extraction du texte… » REMPLACE
-                      « Sans type » ICI (c'est le type qui se détermine) ;
-                      « Métadonnées en cours… » vit dans la colonne
-                      Métadonnées, à la place des étiquettes. */}
+                      le badge d'étape (points animés, libellé au survol —
+                      retour 01/12 : les en-têtes de colonnes suffisent)
+                      REMPLACE « Sans type » ICI (c'est le type qui se
+                      détermine) ; il vit dans la colonne Métadonnées en
+                      phase `meta`, à la place des étiquettes. */}
                   <div className="ged-type-cell">
                     {phase === 'extract' ? (
                       <AiWork label="Extraction du texte…" />
