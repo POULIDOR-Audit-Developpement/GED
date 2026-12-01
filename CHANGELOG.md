@@ -1,3 +1,40 @@
+## [0.21.2] - 1er décembre 2026
+
+### ⚡ IA en direct : le badge d'étape tombe à la fin du job + colonne Métadonnées
+
+- **Cause racine** (retour 01/12, prouvé par logs worker + base + logs
+  nginx) : le front déduisait « en cours » de l'ABSENCE de résultat
+  (`!aiMetaSuggested && !metadata`) ; un job IA terminé SANS écriture
+  (timeout doc-ia, rien à suggérer, IA désactivée, extraction ignorée)
+  laissait le badge « Métadonnées en cours… » jusqu'au garde-fou de 5 min.
+- `GET /api/documents/ai-progress?ids=a,b,c` → **`active`** : ids surveillés
+  ayant un job IA (`extract`/`classify`/`meta`) en vol — signal positif de
+  FIN. `sync` exclu (retry Meili ≠ travail IA) ; champ toujours présent
+  (`[]`, même sans `ids`) ; ids inconnus/malformés ignorés (jamais de 400) ;
+  borné à 500 ids (`PROGRESS_IDS_MAX`). Tests
+  `ai_progress_ids_renvoie_les_actifs` + `ai_progress_ids_absent_ou_inconnus`
+  (TDD rouge→vert, DB réelle).
+- Front : `lib/aiLive` ne lit plus les signaux de résultat — la phase n'existe
+  QUE sur un id `active` (`undefined` = tick du set pas encore reçu →
+  supposé actif, badge immédiat au dépôt). `useAiProgress({ idsKey })` :
+  queryKey `['ai-progress', idsKey]` + `?ids=` (set surveillé trié) ;
+  `active` → `Set` pour `computeProcessing`/`pruneWatched`.
+  Bonus : « Relancer les métadonnées IA » sur un document déjà enrichi
+  affiche enfin le badge (avant : `hasMeta` → repos immédiat).
+- **Placement (choix Visual Companion)** : « Extraction du texte… » REMPLACE
+  « Sans type » dans la colonne Type ; « Métadonnées en cours… » vit dans la
+  colonne Métadonnées, en tête des étiquettes (prop `leading` de `MetaChips` —
+  les étiquettes déjà posées restent visibles pendant une relance). Badge
+  tronçable en split view (`.ged-ai-work` max-width 100 % + libellé
+  ellipsis, `title`).
+- Design : `docs/superpowers/specs/2026-12-01-ia-live-badge-design.md`.
+- Dette constatée (non traitée ici, identique sur 0.21.1) : 7 tests doc-ia
+  rouges en `cargo test` (`test_worker` meta ×4,
+  `test_ai_classify` `worker_hook_first_extraction_only` +
+  `meta_titre_custom_not_overwritten`, `test_docia_client`
+  `post_analysis_202_returns_id`) — fixtures antérieures à la bascule
+  doc-ia v0.4 (2 appels classification + méta au 1er passage).
+
 ## [0.21.1] - 1er décembre 2026
 
 ### ⚡ Ticker ai-progress : signature anti-collision microseconde (minor #4)
