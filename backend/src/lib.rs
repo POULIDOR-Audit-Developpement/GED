@@ -12,6 +12,7 @@ pub mod ai;
 pub mod docia;
 pub mod extraction;
 pub mod meili;
+pub mod meta_defaults;
 pub mod person_cache;
 pub mod proxy_metier;
 pub mod routes;
