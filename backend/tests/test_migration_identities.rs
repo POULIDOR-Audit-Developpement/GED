@@ -2,13 +2,13 @@
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 //! Tests des migrations du plan 2026-11-22-ged-identities-ged-am :
-//! - `003_external_identities.sql` (Task 1, additive) :
-//!   - 5 colonnes `ext_*` sur `documents` (rattachement aux identités
-//!     externes Philia, sans casser le rattachement interne des fiches) ;
-//!   - CHECK `documents_ext_complete` (référence ext tout-ou-rien) et
-//!     `documents_ext_kind_check` (kind ∈ client|salarie) ;
-//!   - index partiel `idx_documents_ext` ;
-//!   - table cache `person_cache` (PK (ext_source, ext_kind, ext_id)).
+//! - `003_external_identities.sql` (Task 1, additive) : 5 colonnes `ext_*`
+//!   sur `documents` (rattachement aux identités, CHECK
+//!   `documents_ext_complete` tout-ou-rien + `documents_ext_kind_check`
+//!   kind ∈ client|salarie), index partiel `idx_documents_ext` —
+//!   ASSERTÉS À L'ÉTAT FINAL après TOUTES les migrations (ruling
+//!   2026-12-02 : la table cache `person_cache` n'existe plus depuis la
+//!   017 `persons_local`, cf. test_persons_local pour l'état 017 complet).
 //! - `004_drop_persons.sql` (Task 8, destructive — filet AVANT drop, specs
 //!   section 7) : les noms des fiches liées sont copiés en
 //!   `documents.metadata->'legacy_person'` (garde : clé déjà présente =
@@ -26,12 +26,13 @@ use hub_client::database::apply_migrations;
 use serde_json::Value;
 
 #[tokio::test]
-async fn migration_003_adds_ext_columns_and_person_cache() {
+async fn migration_003_ext_columns_state_final() {
     let Some(db) = setup_test_db().await else { return };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
 
-    // documents : 5 colonnes ext présentes.
+    // documents : 5 colonnes ext présentes (état FINAL après toutes les
+    // migrations — ruling 2026-12-02).
     for col in ["ext_source", "ext_kind", "ext_id", "ext_nom", "ext_prenom"] {
         let n: (i64,) = sqlx::query_as(&format!(
             "SELECT COUNT(*) FROM information_schema.columns \
@@ -53,16 +54,19 @@ async fn migration_003_adds_ext_columns_and_person_cache() {
     .unwrap();
     assert_eq!(n.0, 1, "index idx_documents_ext manquant");
 
-    // person_cache : PK = (ext_source, ext_kind, ext_id) → doublon rejeté.
-    sqlx::query("INSERT INTO person_cache (ext_kind, ext_id, nom) VALUES ('client','42','DUPONT')")
-        .execute(&pool)
+    // État FINAL : la table cache `person_cache` n'existe plus (drop 017),
+    // la table `persons` locale est restaurée.
+    let cache: (Option<String>,) =
+        sqlx::query_as("SELECT to_regclass('person_cache')::text")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(cache.0.is_none(), "person_cache supprimée par la 017 : {cache:?}");
+    let persons: (Option<String>,) = sqlx::query_as("SELECT to_regclass('persons')::text")
+        .fetch_one(&pool)
         .await
         .unwrap();
-    let dup =
-        sqlx::query("INSERT INTO person_cache (ext_kind, ext_id, nom) VALUES ('client','42','DUPONT')")
-            .execute(&pool)
-            .await;
-    assert!(dup.is_err(), "PK person_cache non respectée");
+    assert!(persons.0.is_some(), "persons restaurée par la 017 : {persons:?}");
 
     // CHECK documents_ext_complete : référence partielle rejetée (ext_kind
     // sans le trio source/id/nom). Les colonnes NOT NULL structurelles du

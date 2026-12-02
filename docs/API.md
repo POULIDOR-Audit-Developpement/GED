@@ -500,7 +500,7 @@ Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
 | Concept | Détail |
 |---------|--------|
 | **Domaines métier** | Chaque type de document porte `domain` ∈ `rh` \| `medicosocial` \| `both`. Habilitations par utilisateur en base (`user_domains`, table ADMIN). Le cloisonnement est **fail-closed** : aucune ligne en base (ou DB injoignable) → l'utilisateur ne voit **rien** ; les types `both` (ex. contrat) restent visibles à tout utilisateur **habilité** ; tokens service et rôles `admin` bypassent. |
-| **Identité externe** | Un document est rattaché à une **identité externe Philia** (résolue via proxy-metier : `ext_kind` ∈ `client` \| `salarie` + `ext_id` amont + snapshot `ext_nom`/`ext_prenom` **écrit serveur**, jamais lu du client) **ou** est **général** (ext_* tout NULL). Le rattachement se pose à l'**upload uniquement** (jamais modifiable par PUT). Cache local `person_cache` alimenté automatiquement à chaque lookup réussi (l'upload réutilise le cache sans l'alimenter) : si nom/prénom changent côté proxy-metier, les documents rattachés suivent + réindexation Meili. Les fiches internes (CRUD `/api/persons*`, table `persons`) sont **supprimées** — les anciens documents liés conservent leur identité en `metadata.legacy_person` (migration 004). |
+| **Identité locale** | Un document est rattaché à une **identité locale** (fiche `persons` de la GED : `ext_kind` ∈ `client` \| `salarie` + `ext_id` = id de la fiche + snapshot `ext_nom`/`ext_prenom` **écrit serveur**, jamais lu du client) **ou** est **général** (ext_* tout NULL). Le rattachement se pose à l'**upload** ou par **PUT** (`ext_kind`+`ext_id`, résolution serveur fail-closed). `ext_source` = `local` sur les nouvelles écritures (les lignes historiques `philia` restent valides) ; **plus aucune dépendance proxy-metier** (design 2026-12-02 : le rattachement est une simple lecture locale, jamais de 503 réseau). Le renommage d'une fiche propage le snapshot des documents rattachés + réindexation Meili. Les fiches se gèrent via `POST/PUT/DELETE /api/persons` (cf. section « Identités clients/salariés »). |
 | **Statuts document** | 4 états : `brouillon`, `en_attente_signature`, `actif`, `archive` (contrainte CHECK en base ; hors liste → 422). |
 | **search_status** | `pending` → `indexed` \| `failed` \| `skipped` — état d'ingestion recherche du worker (extraction texte/OCR puis sync Meilisearch). |
 | **Rétention RGPD** | `retention_until = (COALESCE(date_fin, date_debut, created_at::date) + retention_years du type)::date`. `retention_years` NULL = jamais purgée automatiquement. Recalcul automatique : upload, PUT dates/type changés, PUT type `retention_years` changé. Le manager peut prolonger via PUT `retention_until` (date future stricte). |
@@ -535,7 +535,7 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
   "retention_until": "2031-12-31",
   "metadata": {"numero": "C-2026-042"},
   "extKind": "client",
-  "extId": "philia-client-042",
+  "extId": "0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f",
   "extNom": "Martin",
   "extPrenom": "Claire",
   "personName": "Martin Claire",
@@ -564,8 +564,8 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
 > camelCase, miroir du lookup `/api/persons/lookup`) et `personName` est la
 > concaténation `extNom + " " + extPrenom` — tous `null` pour un document
 > **général** (aucune identité). Le snapshot nom/prénom est écrit par le
-> serveur lors de la résolution ; il suit les changements amont via la
-> propagation du cache.
+> serveur depuis la fiche `persons` ; il suit les renommages de la fiche
+> (propagation + réindexation Meili automatiques).
 
 ### Déposer des documents
 
@@ -582,7 +582,7 @@ POST /api/documents
 | `files` | file | ✅ (1..=10) | Fichiers (≤ `GED_MAX_FILE_SIZE_BYTES`, 50 Mo par défaut) |
 | `type_id` | string | ✅ | Type de document (404 « Type introuvable ») |
 | `ext_kind` | string | ❌ | Kind de l'identité externe : `client` \| `salarie` — **ensemble avec `ext_id` ou absent avec** (422 « ext_kind et ext_id doivent être fournis ensemble ») ; absent → document **général** (exige un type `applies_to=both`) |
-| `ext_id` | string | ❌ | Id amont de l'identité (résolution serveur, voir ci-dessous) |
+| `ext_id` | string | ❌ | Id de la fiche locale `persons` (résolution serveur, voir ci-dessous) |
 | `titre` | string | ❌ | Défaut : nom du fichier |
 | `notes` | string | ❌ | Notes libres |
 | `date_debut` | string | ❌ | Date ISO `YYYY-MM-DD` |
@@ -591,13 +591,14 @@ POST /api/documents
 | `parent_document_id` | string | ❌ | Parent de version (avenant) |
 
 > **Résolution de l'identité (serveur, fail-closed)** : quand `ext_kind`+`ext_id`
-> sont fournis, le serveur les résout **lui-même** — 1) proxy-metier
-> `resolve_by_id` → snapshot nom/prénom frais ; 2) proxy injoignable → cache
-> local `person_cache` → snapshot en cache ; 3) identité inconnue → 422 ;
-> 4) proxy injoignable **et** absente du cache → 422. Les champs client
+> sont fournis, le serveur les résout **lui-même** par une lecture LOCALE de
+> la table `persons` (design 2026-12-02, sortie de proxy-metier) : fiche
+> trouvée → snapshot nom/prénom de la fiche + `ext_source='local'` ;
+> identité inconnue → 422 « Identité inconnue ». **Plus aucun réseau** — la
+> résolution est toujours disponible. Les champs client
 > `ext_nom`/`ext_prenom`, s'ils étaient envoyés, sont **ignorés** (le snapshot
-> n'est jamais accepté du client) — jamais de document rattaché à une identité
-> non vérifiée.
+> n'est jamais accepté du client) — jamais de document rattaché à une
+> identité inconnue.
 
 **Réponse** `201 Created` — enveloppe `{items, skipped}` : les `DocumentItem`
 créés (ordre de dépôt conservé) + les fichiers **ignorés** comme doublons de
@@ -622,7 +623,7 @@ gardé). Un lot 100 % doublon → `items: []` sans erreur.
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue côté proxy-metier », « Identité non vérifiable : proxy-metier injoignable et identité absente du cache local », « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité externe), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue », « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité rattachée), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**
@@ -633,7 +634,7 @@ curl -X POST http://localhost:46903/api/documents \
   -F "files=@contrat.pdf;type=application/pdf" \
   -F "type_id=e5f6a7b8-…" \
   -F "ext_kind=client" \
-  -F "ext_id=philia-client-042" \
+  -F "ext_id=0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f" \
   -F "titre=Contrat 2026" \
   -F "date_debut=2026-01-15" \
   -F 'metadata={"numero":"C-2026-042"}'
@@ -762,26 +763,106 @@ GET /api/documents/search
 > `q` en ILIKE), `facets: {}` et
 > **`degraded: true`** — jamais de 500.
 
-### Rechercher une identité externe (lookup)
+### Identités clients/salariés (locales)
+
+Les identités clients/salariés sont des **entités locales** de la GED (table
+`persons`, migration 017 — design 2026-12-02) : créées et gérées dans la GED,
+plus aucune dépendance proxy-metier. Une fiche rattachée à des documents ne
+peut pas être supprimée (409) ; la désactivation (`PUT … actif=false`) la
+retire de la recherche sans casser l'historique. Le renommage propage le
+snapshot `ext_nom`/`ext_prenom` des documents rattachés + réindexation Meili.
+
+#### Créer une fiche
+
+```http
+POST /api/persons
+```
+
+**Rôle minimum** : `manager` — corps JSON :
+
+| Champ | Type | Requis | Description |
+|-------|------|--------|-------------|
+| `kind` | string | ✅ | `client` \| `salarie` (422 « Kind invalide : … » sinon) |
+| `nom` | string | ✅ | Nom de famille (trim, non vide — 422 « Nom requis » sinon) |
+| `prenom` | string | ✅ | Prénom (trim, non vide — 422 « Prénom requis » sinon) |
+| `dossierRef` | string | ❌ | Référence de dossier (désambiguïsation des homonymes ; alias `dossier_ref` accepté) |
+| `notes` | string | ❌ | Notes libres |
+
+**Réponse** `201 Created` — la fiche complète :
+
+```json
+{
+  "id": "0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f",
+  "kind": "client",
+  "nom": "Martin",
+  "prenom": "Claire",
+  "dossierRef": "D-2026-042",
+  "notes": null,
+  "actif": true,
+  "createdAt": "2026-12-02T09:00:00+00:00",
+  "updatedAt": "2026-12-02T09:00:00+00:00"
+}
+```
+
+#### Modifier une fiche
+
+```http
+PUT /api/persons/{id}
+```
+
+**Rôle minimum** : `manager` — même corps que la création, plus :
+
+| Champ | Type | Requis | Description |
+|-------|------|--------|-------------|
+| `actif` | bool | ❌ | Absent = inchangé ; `false` = désactivation (retirée du lookup, documents intacts) |
+
+**Réponse** `200 OK` — la fiche à jour. **Renommage** (nom/prénom changés) :
+les documents rattachés suivent (`ext_nom`/`ext_prenom`) et reçoivent chacun
+un job `sync` Meili — la recherche reste exacte.
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `404` | « Personne introuvable » |
+| `422` | « Kind invalide : … » · « Nom requis » · « Prénom requis » |
+
+#### Supprimer une fiche (dure)
+
+```http
+DELETE /api/persons/{id}
+```
+
+**Rôle minimum** : `manager` — suppression dure, REFUSÉE si des documents
+sont rattachés (désactivation recommandée sinon).
+
+**Réponse** `204 No Content` — fiche supprimée (aucun document rattaché).
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `404` | « Personne introuvable » |
+| `409` | « Impossible : N document(s) rattaché(s) à cette personne » |
+
+#### Rechercher une identité (lookup)
 
 ```http
 GET /api/persons/lookup?q=&kind=&limit=
 ```
 
-**Rôle minimum** : `manager` — recherche d'identités externes Philia via
-proxy-metier (alimente le champ de recherche du formulaire d'upload ; le CRUD
-fiches `/api/persons*` n'existe plus, ce lookup est la seule route `persons`).
+**Rôle minimum** : `manager` — recherche LOCALE (alimente le champ de
+recherche du formulaire d'upload) : ILIKE sur nom/prénom/dossier_ref, fiches
+**actives** seulement, tri nom/prénom. Toujours disponible (`degraded: false`
+constant — plus aucun repli réseau).
 
 **Paramètres de requête**
 
 | Paramètre | Type | Défaut | Description |
 |-----------|------|--------|-------------|
-| `q` | string | — | Requête (nom/prénom) — **2 caractères minimum** (422 « Recherche trop courte (2 caractères minimum) » sinon) |
+| `q` | string | — | Requête (nom/prénom/dossier_ref) — **2 caractères minimum** (422 « Recherche trop courte (2 caractères minimum) » sinon) |
 | `kind` | string | — | Filtre optionnel : `client` \| `salarie` (422 « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » sinon) |
 | `limit` | int | 15 | 1..50 — borné silencieusement (cap 50) |
 
-**Réponse** `200 OK` — proxy-metier joignable (`degraded: false`, données
-fraîches) ; **chaque lookup réussi alimente le cache** `person_cache` :
+**Réponse** `200 OK` — forme historique conservée (`degraded` + `results`,
+clés camelCase épinglées) **plus `dossierRef`** ; les clés Philia sans colonne
+locale sont à `null` (`extId` = id de la fiche locale) :
 
 ```json
 {
@@ -789,24 +870,19 @@ fraîches) ; **chaque lookup réussi alimente le cache** `person_cache` :
   "results": [
     {
       "kind": "client",
-      "extId": "philia-client-042",
+      "extId": "0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f",
       "nom": "Martin",
       "prenom": "Claire",
-      "ville": "Lyon",
-      "dateNaissance": "1954-03-02",
-      "telephone": "06 12 34 56 78",
-      "agencyId": "AGG-LYON-1",
-      "cachedAt": null
+      "ville": null,
+      "dateNaissance": null,
+      "telephone": null,
+      "agencyId": null,
+      "cachedAt": null,
+      "dossierRef": "D-2026-042"
     }
   ]
 }
 ```
-
-> **Repli dégradé** : proxy-metier injoignable → lecture seule du cache local
-> `person_cache` avec **`"degraded": true`** (jamais 500, aucune écriture) —
-> `cachedAt` renseigné (RFC3339) et `telephone` toujours `null` (pas de
-> colonne en cache : donnée trop volatile, jamais servie en dégradé).
-> Un `q` tout-chiffres interroge aussi `ext_id` en égalité exacte.
 
 **Erreurs possibles**
 
@@ -815,7 +891,7 @@ fraîches) ; **chaque lookup réussi alimente le cache** `person_cache` :
 | `401` | Token manquant/invalide (byte-exact hub-client) |
 | `403` | « Rôle insuffisant. Requis: manager, Actuel: user » (byte-exact hub-client) |
 | `422` | « Recherche trop courte (2 caractères minimum) » · « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » |
-| `500` | Erreur DB (lecture/écriture cache) — le repli dégradé ne masque jamais une panne de base |
+| `500` | Erreur DB (lecture) |
 
 **Exemple avec cURL**
 
@@ -898,7 +974,7 @@ PUT /api/documents/{id}
 |-------|------------|
 | `titre` | absent = inchangé · `null`/`""` interdit vide (422). **Task 3 (IA v2)** : présent → `aiMetaSuggested` repasse à `false` (le front n'envoie que les champs réellement modifiés) |
 | `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement. dates présentes → `aiMetaSuggested` à `false` |
-| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR fail-closed (proxy-metier puis cache local, 422 « Identité inconnue / non vérifiable »), snapshot `ext_nom`/`ext_prenom` rafraîchi. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type » |
+| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR LOCALE fail-closed (lecture `persons`, design 2026-12-02 — 422 « Identité inconnue » si id inconnu), snapshot `ext_nom`/`ext_prenom` rafraîchi + `ext_source='local'`. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type » |
 | `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL. Présent **et différent** de la valeur stockée → `aiMetaSuggested` à `false` |
 | `status` | 4 états (hors liste → 422 shape enum) |
 | `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |
@@ -1276,7 +1352,7 @@ journalise des documents, pas des fiches.)
 | `409` | Dédoublonnage SHA-256 (`existing_document_id`), habilitation déjà présente, type utilisé par des documents |
 | `422` | Validation : dates, metadata hostile, statut hors enum, `retention_until` non future, cohérence type/kind de l'identité, rattachement `ext_kind`/`ext_id` (ensemble ou résolution serveur échouée), parent/versioning, JSON `meta` invalide, lookup (`q` trop courte, `kind` invalide) |
 | `500` | Erreur serveur (Meili HS sur les routes ADMIN de recherche uniquement — `/search` utilisateur bascule en `degraded`) |
-| `503` | FileTransfert injoignable (partage) — **proxy-metier n'émet jamais de 503** : lookup et upload basculent en repli cache / 422 |
+| `503` | FileTransfert injoignable (partage) — la résolution d'identité est LOCALE : jamais de 503 pour rattacher un document (design 2026-12-02, sortie de proxy-metier) |
 
 **Exemples avec cURL**
 
@@ -1287,7 +1363,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 # Documents d'une identité externe (liste + recherche)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents?ext_kind=client&ext_id=philia-client-042"
+  "http://localhost:46903/api/documents?ext_kind=client&ext_id=0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f"
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:46903/api/documents/search?ext_kind=client"
 

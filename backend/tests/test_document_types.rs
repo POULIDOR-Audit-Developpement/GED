@@ -110,6 +110,7 @@ async fn list_document_types_seeds_ordered() {
             "applies_to",
             "code",
             "domain",
+            "has_default_meta",
             "id",
             "libelle",
             "meta_schema",
@@ -118,6 +119,7 @@ async fn list_document_types_seeds_ordered() {
         ],
         "shape DocumentType : {obj:?}"
     );
+    assert_eq!(obj.len(), 10, "set de clés épinglé (aucune extra) : {obj:?}");
     assert_eq!(items[0]["code"], "assurance", "alpha : « Assurance » en tête");
     assert_eq!(items[0]["libelle"], "Assurance");
     assert_eq!(items[0]["applies_to"], "both");

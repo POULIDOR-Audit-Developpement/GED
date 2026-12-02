@@ -9,9 +9,10 @@
 //!   `{UPLOADS_DIR}/{ext_kind|general}/{ext_id|none}/{type_code}/` (chemin
 //!   serveur) ;
 //! - Task 6 (upload typé) : ext_kind+ext_id ENSEMBLE, résolution SERVEUR
-//!   de l'identité (proxy-metier → repli cache → 422 fail-closed), snapshot
-//!   jamais pris chez le client, cohérence applies_to/kind → 422, 409
-//!   sha256 global + intra-batch inchangés ;
+//!   LOCALE de l'identité (lecture `persons` par id — design
+//!   2026-12-02-ged-identites-locales, sortie de proxy-metier ; id inconnu
+//!   → 422 fail-closed), snapshot jamais pris chez le client, cohérence
+//!   applies_to/kind → 422, 409 sha256 global + intra-batch inchangés ;
 //! - limites config : oversize (GED_MAX_FILE_SIZE_BYTES=10) → 422, 11
 //!   fichiers → 422 « Trop de fichiers » ;
 //! - filtres combinables, `q` ILIKE sur titre/filename/NOM DE L'IDENTITÉ ;
@@ -29,15 +30,13 @@ use std::sync::Arc;
 
 use common::{
     app_router_with_ged, apply_app_migrations, file_part, fresh_pool, grant_domains,
-    mount_hub_m2m,
     multipart_request, request, serve, serve_raw, setup_test_db, state_with_jwks_isolated,
     teardown_db, test_config, text_part, MpPart,
 };
 use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
 use serde_json::{json, Value};
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::MockServer;
 
 /// id du type seedé `contrat` (both) / `diplome` (salarie) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
@@ -105,8 +104,8 @@ fn list_len(list: &Value) -> usize {
 }
 
 /// Contexte de test : router + state + tokens + tempdir uploads + DB jetable.
-/// `pm` = faux proxy-metier (Task 6 : résolution serveur à l'upload) ; `hub`
-/// sert JWKS + endpoints M2M (register/token/discover → pm).
+/// `hub` sert JWKS (+ endpoints M2M conservés à la parité harness) — la
+/// résolution d'identité est LOCALE : aucun faux proxy-metier nécessaire.
 struct Ctx {
     router: axum::Router,
     state: Arc<AppState>,
@@ -115,21 +114,19 @@ struct Ctx {
     user: String,
     uploads: tempfile::TempDir,
     db_name: String,
-    /// Serveur HUB simulé — conservé vivant pour la parité harness
-    /// (miroir test_persons_lookup) ; les échanges M2M passent par state.
+    /// Serveur HUB simulé — conservé vivant pour la parité harness ;
+    /// les échanges M2M passent par state.
     #[allow(dead_code)]
     hub: MockServer,
-    pm: MockServer,
 }
 
 /// Montage complet : DB jetable + HUB simulé (JWKS + register + token +
-/// discover listant proxy-metier vers le SECOND wiremock) + UPLOADS_DIR en
-/// tempdir (surcharge config map) + router de l'app. `None` → DB absente
-/// (skip gracieux).
+/// discovery sans service — plus aucun service requis pour rattacher) +
+/// UPLOADS_DIR en tempdir (surcharge config map) + router de l'app. `None`
+/// → DB absente (skip gracieux).
 async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
     let db = setup_test_db().await?;
     let hub = MockServer::start().await;
-    let pm = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
@@ -143,7 +140,7 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
         cfg.insert(key.to_string(), value.clone());
     }
     let registry_storage = tempfile::tempdir().expect("tempdir registry").keep();
-    mount_hub_m2m(&hub, None, Some(&pm.uri())).await;
+    common::mount_hub_m2m(&hub, None, None).await;
     // Settings AVANT le move de cfg (Task 7b) : les overrides GED_*
     // (ex. GED_MAX_FILE_SIZE_BYTES du test oversize) doivent atteindre les
     // handlers via Extension, pas rester dans state.cfg (champ supprimé).
@@ -165,7 +162,6 @@ async fn mount(overrides: &[(&str, String)]) -> Option<Ctx> {
         uploads,
         db_name: db.name,
         hub,
-        pm,
     })
 }
 
@@ -182,77 +178,26 @@ impl Ctx {
 }
 
 // ---------------------------------------------------------------------------
-// Faux proxy-metier (Task 6 — résolution serveur à l'upload)
+// Fiches `persons` locales (design 2026-12-02 — sortie de proxy-metier)
 // ---------------------------------------------------------------------------
 
-/// Item conforme au contrat amont GELÉ (miroir `pm_item` de
-/// test_persons_lookup) : identité client 42, DUPONT Eve.
-fn pm_item() -> Value {
-    json!({
-        "source": "philia",
-        "kind": "client",
-        "id": "42",
-        "nom": "DUPONT",
-        "prenom": "Eve",
-        "ville": "Saint-Lô",
-        "dateNaissance": "1952-03-14",
-        "telephone": "02 33 10 20 30",
-        "agencyId": "agence-nord",
-    })
-}
-
-/// Monte le lookup PM : 200 `{"results":[…]}` (mode frais).
-async fn mock_pm_lookup(ctx: &Ctx, results: Vec<Value>) {
-    Mock::given(method("GET"))
-        .and(path("/api/persons/lookup"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": results })))
-        .mount(&ctx.pm)
-        .await;
-}
-
-/// PM en panne : 503 → `Err(503)` côté client M2M → repli cache upload.
-async fn mock_pm_down(ctx: &Ctx) {
-    Mock::given(method("GET"))
-        .and(path("/api/persons/lookup"))
-        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"detail": "panne pm"})))
-        .mount(&ctx.pm)
-        .await;
-}
-
-/// PM 404 : identité inconnue amont (« Personne introuvable »).
-async fn mock_pm_unknown(ctx: &Ctx) {
-    Mock::given(method("GET"))
-        .and(path("/api/persons/lookup"))
-        .respond_with(
-            ResponseTemplate::new(404).set_body_json(json!({"detail": "Personne introuvable"})),
-        )
-        .mount(&ctx.pm)
-        .await;
-}
-
-/// Requêtes capturées par le faux PM sur /api/persons/lookup.
-async fn pm_requests(ctx: &Ctx) -> Vec<wiremock::Request> {
-    ctx.pm
-        .received_requests()
+/// Seed direct d'une fiche locale avec id FIXE (l'id devient l'`ext_id`
+/// des uploads/PUT) — miroir des anciens helpers mock_pm/seed_cache.
+async fn seed_person(
+    ctx: &Ctx,
+    id: &str,
+    kind: &str,
+    nom: &str,
+    prenom: &str,
+) {
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(kind)
+        .bind(nom)
+        .bind(prenom)
+        .execute(&ctx.state.pool)
         .await
-        .expect("requêtes PM enregistrées")
-        .into_iter()
-        .filter(|r| r.url.path() == "/api/persons/lookup")
-        .collect()
-}
-
-/// Seed direct d'une ligne person_cache (état dégradé pré-existant) —
-/// identité client 42, DUPONT Eve (même identité que `pm_item`).
-async fn seed_cache(ctx: &Ctx) {
-    sqlx::query(
-        "INSERT INTO person_cache (ext_source, ext_kind, ext_id, nom, prenom, ville, \
-         date_naissance, agency_id) \
-         VALUES ('philia', 'client', '42', 'DUPONT', 'Eve', 'Saint-Lô', '1952-03-14', \
-         'agence-nord')",
-    )
-    .execute(&ctx.state.pool)
-    .await
-    .expect("seed person_cache");
+        .expect("seed persons");
 }
 
 /// Upload un fichier unique (contrat par défaut) et retourne (status, body).
@@ -291,8 +236,8 @@ fn expected_sha256(bytes: &[u8]) -> String {
     hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// INSERT direct d'un document rattaché à une identité externe Philia
-/// (fixtures lecture Task 5 — l'upload typé arrive Task 6) : retourne l'id.
+/// INSERT direct d'un document rattaché à une identité locale (fixtures
+/// lecture Task 5 / design 2026-12-02) : retourne l'id.
 async fn insert_ext_document(
     ctx: &Ctx,
     type_id: &str,
@@ -306,7 +251,7 @@ async fn insert_ext_document(
         "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
          size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
          VALUES ($1, $2, $3, $3, $4, 'application/pdf', 10, $5, 'tester', \
-         'philia', $6, $7, $8, $9)",
+         'local', $6, $7, $8, $9)",
     )
     .bind(&id)
     .bind(type_id)
@@ -331,7 +276,9 @@ async fn insert_ext_document(
 #[tokio::test]
 async fn upload_single_document_201() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    // Fiche locale rattachable (ext_id '42' = id de la fiche, design
+    // 2026-12-02 : la résolution est LOCALE, plus aucun appel proxy).
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     // 401 sans header Authorization (byte-exact hub-client), 403 user
     // (écriture = manager).
@@ -391,7 +338,7 @@ async fn upload_single_document_201() {
 
     assert_eq!(item["extKind"], "client");
     assert_eq!(item["extId"], "42");
-    assert_eq!(item["extNom"], "DUPONT", "snapshot du proxy-metier");
+    assert_eq!(item["extNom"], "DUPONT", "snapshot de la fiche locale");
     assert_eq!(item["extPrenom"], "Eve");
     assert_eq!(item["personName"], "DUPONT Eve");
     assert_eq!(item["type_id"], SEED_CONTRAT);
@@ -414,7 +361,7 @@ async fn upload_single_document_201() {
     chrono::DateTime::parse_from_rfc3339(item["created_at"].as_str().unwrap())
         .expect("created_at rfc3339");
 
-    // Source épinglée en base : le rattachement vient du proxy-metier.
+    // Source épinglée en base : le rattachement vient de la fiche LOCALE.
     let (ext_source, ext_kind, ext_id): (String, String, String) = sqlx::query_as(
         "SELECT ext_source, ext_kind, ext_id FROM documents WHERE id = $1",
     )
@@ -422,15 +369,8 @@ async fn upload_single_document_201() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("lecture document");
-    assert_eq!(ext_source, "philia", "source serveur, jamais le client");
+    assert_eq!(ext_source, "local", "source serveur, jamais le client");
     assert_eq!((ext_kind.as_str(), ext_id.as_str()), ("client", "42"));
-
-    // Résolution réellement passée par le proxy-metier (mode id).
-    let reqs = pm_requests(&ctx).await;
-    assert_eq!(reqs.len(), 1, "UN lookup par upload : {}", reqs.len());
-    let query = reqs[0].url.query().expect("query string présente");
-    assert!(query.contains("id=42"), "param id : {query}");
-    assert!(query.contains("kind=client"), "param kind : {query}");
 
     // Fichier réellement sous {UPLOADS_DIR}/client/{ext_id}/contrat/
     // {YYYY}/{MM}/ (arbo UUID pure spec v2 §4), nom {doc_id}.pdf.
@@ -458,15 +398,17 @@ async fn upload_single_document_201() {
 }
 
 // ---------------------------------------------------------------------------
-// Task 6 — upload typé : résolution SERVEUR de l'identité (specs D7/D8)
+// Task 6 — upload typé : résolution SERVEUR LOCALE de l'identité (design
+// 2026-12-02-ged-identites-locales : lecture `persons`, sortie proxy-metier)
 // ---------------------------------------------------------------------------
 
-/// Upload typé : le snapshot nom/prénom vient du proxy-metier — les champs
-/// client ext_nom/ext_prenom sont IGNORÉS (jamais de confiance au client).
+/// Upload typé : le snapshot nom/prénom vient de la fiche `persons` LOCALE —
+/// les champs client ext_nom/ext_prenom sont IGNORÉS (jamais de confiance au
+/// client).
 #[tokio::test]
-async fn upload_typed_resolves_snapshot_from_proxy() {
+async fn upload_typed_resolves_snapshot_from_persons() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     // Le client envoie ext_nom/ext_prenom=FAUX : la réponse porte le nom du
     // MOCK (résolution serveur, snapshot jamais pris chez le client).
@@ -499,81 +441,46 @@ async fn upload_typed_resolves_snapshot_from_proxy() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("lecture document");
-    assert_eq!(ext_source, "philia");
+    assert_eq!(ext_source, "local");
     assert_eq!((ext_nom.as_str(), ext_prenom.as_deref()), ("DUPONT", Some("Eve")));
 
-    // Le PM a bien été interrogé en mode id (jamais les champs client).
-    let reqs = pm_requests(&ctx).await;
-    assert_eq!(reqs.len(), 1, "{reqs:?}");
-    let query = reqs[0].url.query().expect("query");
-    assert!(query.contains("id=42") && query.contains("kind=client"), "{query}");
-
-    ctx.teardown().await;
-}
-
-/// Proxy KO (503) + identité en cache → 201 avec le snapshot du CACHE
-/// (repli dégradé, specs D8).
-#[tokio::test]
-async fn upload_typed_cache_fallback_when_proxy_down() {
-    let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_down(&ctx).await;
-    seed_cache(&ctx).await;
-
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "cache.pdf", b"k").await;
-    assert_eq!(status, 201, "{body}");
-    let item = &body["items"].as_array().unwrap()[0];
-    assert_eq!(item["extNom"], "DUPONT", "snapshot du cache : {body}");
-    assert_eq!(item["extPrenom"], "Eve", "{body}");
-    assert_eq!(item["personName"], "DUPONT Eve", "{body}");
-
-    // Le PM a bien été tenté AVANT le repli (1 appel, en échec).
-    assert_eq!(pm_requests(&ctx).await.len(), 1, "1 appel PM tenté");
-
-    ctx.teardown().await;
-}
-
-/// Proxy KO + identité absente du cache → 422 message exact, RIEN écrit
-/// (fail-closed : jamais de doc sans identité vérifiée).
-#[tokio::test]
-async fn upload_typed_unverifiable_is_422() {
-    let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_down(&ctx).await;
-
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "unverif.pdf", b"u").await;
+    // Id inconnu → 422 fail-closed, RIEN écrit (plus de repli réseau : la
+    // résolution est une simple lecture locale).
+    let parts = [
+        file_part("files", "inconnu.pdf", "application/pdf", b"i".to_vec()),
+        text_part("ext_kind", "client"),
+        text_part("ext_id", "9999"),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(
-        body,
-        json!({"detail": "Identité non vérifiable : proxy-metier injoignable et identité absente du cache local"}),
-        "{body}"
-    );
-
-    // Rien écrit : ni ligne, ni fichier sur le volume.
+    assert_eq!(body["detail"], json!("Identité inconnue"), "{body}");
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
-    let entries = std::fs::read_dir(ctx.uploads.path()).expect("volume uploads");
-    assert_eq!(entries.count(), 0, "aucun fichier écrit");
+    assert_eq!(list_len(&list), 1, "rien écrit pour l'id inconnu : {list}");
 
     ctx.teardown().await;
 }
 
-/// Identité inconnue côté proxy (404 amont) → 422 dédié, RIEN écrit.
+/// Identité inconnue (aucune fiche locale pour cet id) → 422 dédié, RIEN
+/// écrit (fail-closed : jamais de doc sans identité vérifiée).
 #[tokio::test]
 async fn upload_typed_unknown_id_is_422() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_unknown(&ctx).await;
 
     let (status, body) =
         upload_one(&ctx, Some(("client", "9999")), SEED_CONTRAT, "unknown.pdf", b"n").await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
         body,
-        json!({"detail": "Identité inconnue côté proxy-metier"}),
+        json!({"detail": "Identité inconnue"}),
         "{body}"
     );
 
@@ -591,7 +498,7 @@ async fn upload_typed_unknown_id_is_422() {
 }
 
 /// ext_kind et ext_id sont fournis ENSEMBLE ou absents ENSEMBLE — un seul
-/// des deux → 422 message exact, sans AUCUN appel proxy.
+/// des deux → 422 message exact, sans AUCUNE résolution d'identité.
 #[tokio::test]
 async fn upload_partial_ext_fields_is_422() {
     let Some(ctx) = mount(&[]).await else { return };
@@ -632,11 +539,14 @@ async fn upload_partial_ext_fields_is_422() {
         "{body}"
     );
 
-    // Requêtes invalides : ni appel proxy, ni écriture.
-    assert!(
-        pm_requests(&ctx).await.is_empty(),
-        "aucun appel PM pour un upload mal formé"
-    );
+    // Requêtes invalides : aucune résolution d'identité (l'upload est
+    // refusé AVANT la lecture persons — le 422 de la paire prime).
+    let (_, list) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/documents", Some(&ctx.user), None),
+    )
+    .await;
+    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
     let (_, list) = serve(
         ctx.router,
         request("GET", "/api/documents", Some(&ctx.user), None),
@@ -650,7 +560,7 @@ async fn upload_partial_ext_fields_is_422() {
 #[tokio::test]
 async fn upload_applies_to_vs_ext_kind_is_422() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     // Type « diplome » (applies_to salarie) sur identité client → 422
     // explicite (la résolution identité a réussi, la cohérence échoue).
@@ -683,7 +593,7 @@ async fn upload_applies_to_vs_ext_kind_is_422() {
 #[tokio::test]
 async fn sha256_duplicate_skipped_not_blocking() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
     let content = b"%PDF-1.4 contrat mixte".to_vec();
 
     // Premier dépôt TYPÉ → 201.
@@ -1437,7 +1347,7 @@ async fn download_roundtrip_bytes() {
 #[tokio::test]
 async fn soft_delete_hides_from_lists() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     let (_, body) = upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "keep.pdf", b"k").await;
     let keep_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
@@ -1566,7 +1476,7 @@ async fn general_document_requires_both_type_422() {
 #[tokio::test]
 async fn put_updates_metadata_and_revalidates_kind() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item()]).await;
+    seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     let (_, body) =
         upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "doc.pdf", b"d").await;
@@ -1804,7 +1714,7 @@ async fn upload_validation_errors() {
     assert_eq!(body, json!({"detail": "Date invalide : date_debut"}), "{body}");
 
     // type inconnu → 404 « Type introuvable » (contrôlé AVANT la résolution
-    // identité — aucun appel proxy).
+    // identité — aucune lecture persons).
     let parts = [
         file_part("files", "d.pdf", "application/pdf", b"d".to_vec()),
         text_part("ext_kind", "client"),
@@ -1818,10 +1728,13 @@ async fn upload_validation_errors() {
     .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, json!({"detail": "Type introuvable"}), "{body}");
-    assert!(
-        pm_requests(&ctx).await.is_empty(),
-        "type inconnu : aucun appel proxy"
-    );
+    // Aucune fiche locale semée : un ordre de validation inversé (résolution
+    // AVANT type) donnerait ici un 422 « Identité inconnue » au lieu du 404.
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM documents")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture documents");
+    assert_eq!(count, 0, "rien écrit pour un type inconnu");
 
     // type_id absent → 201 SANS type (design 2026-11-29-ged-generalisation :
     // `documents.type_id` est nullable, la shape pydantic « Field required »
@@ -2072,24 +1985,11 @@ async fn skipped_invisible_doc_redacted() {
 // Task 2 (design 2026-11-29-ged-corrections-ia-liste) — PUT ext_kind/ext_id
 // : rattachement identité modifiable après dépôt (dual_option pair —
 // absents = inchangés, les deux null = détachement, les deux fournis =
-// rattachement/changement), résolution SERVEUR fail-closed (miroir upload),
-// cohérence type/kind re-validée sur le kind EFFECTIF, réindexation Meili
-// sur tout changement d'identité (ext_id/ext_kind indexés).
+// rattachement/changement), résolution SERVEUR LOCALE fail-closed (miroir
+// upload, design 2026-12-02), cohérence type/kind re-validée sur le kind
+// EFFECTIF, réindexation Meili sur tout changement d'identité
+// (ext_id/ext_kind indexés).
 // ---------------------------------------------------------------------------
-
-fn pm_item_salarie() -> Value {
-    json!({
-        "source": "philia",
-        "kind": "salarie",
-        "id": "S1",
-        "nom": "MARTIN",
-        "prenom": "Jean",
-        "ville": "Caen",
-        "dateNaissance": "1985-06-02",
-        "telephone": "02 31 55 66 77",
-        "agencyId": "agence-est",
-    })
-}
 
 async fn seed_bulletin_id(pool: &sqlx::PgPool) -> String {
     sqlx::query_scalar("SELECT id FROM document_types WHERE code = 'bulletin_salaire'")
@@ -2101,7 +2001,8 @@ async fn seed_bulletin_id(pool: &sqlx::PgPool) -> String {
 #[tokio::test]
 async fn put_attach_identity_and_reserved_type() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_lookup(&ctx, vec![pm_item_salarie()]).await;
+    // Fiche locale salariée S1 (id fixe = ext_id, design 2026-12-02).
+    seed_person(&ctx, "S1", "salarie", "MARTIN", "Jean").await;
     let bulletin = seed_bulletin_id(&ctx.state.pool).await;
 
     // Doc GÉNÉRAL (type facture « both ») déposé sans identité.
@@ -2128,10 +2029,10 @@ async fn put_attach_identity_and_reserved_type() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["extKind"], "salarie", "{body}");
     assert_eq!(body["extId"], "S1", "{body}");
-    assert_eq!(body["extNom"], "MARTIN", "snapshot du mock : {body}");
+    assert_eq!(body["extNom"], "MARTIN", "snapshot de la fiche : {body}");
     assert_eq!(body["personName"], "MARTIN Jean", "{body}");
 
-    // ext_source épinglé en base + snapshot persisté (résolution serveur).
+    // ext_source épinglé en base + snapshot persisté (résolution locale).
     let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) = sqlx::query_as(
         "SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1",
     )
@@ -2139,7 +2040,7 @@ async fn put_attach_identity_and_reserved_type() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("lecture document");
-    assert_eq!(ext_source, "philia");
+    assert_eq!(ext_source, "local");
     assert_eq!(
         (ext_nom.as_str(), ext_prenom.as_deref()),
         ("MARTIN", Some("Jean"))
@@ -2259,9 +2160,7 @@ async fn put_detach_identity_with_both_type_200() {
 #[tokio::test]
 async fn put_identity_unknown_fail_closed() {
     let Some(ctx) = mount(&[]).await else { return };
-    // PM répond 404 (« Personne introuvable ») → resolve_by_id NotFound →
-    // 422 « inconnue ».
-    mock_pm_unknown(&ctx).await;
+    // AUCUNE fiche locale pour l'id visé → 422 « Identité inconnue ».
 
     let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
@@ -2276,7 +2175,7 @@ async fn put_identity_unknown_fail_closed() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"], "Identité inconnue côté proxy-metier", "{body}");
+    assert_eq!(body["detail"], "Identité inconnue", "{body}");
 
     // Fail-closed : l'ancienne identité est intacte.
     let ext_id: Option<String> =
@@ -2291,21 +2190,14 @@ async fn put_identity_unknown_fail_closed() {
 }
 
 #[tokio::test]
-async fn put_identity_cache_fallback_when_proxy_down() {
+async fn put_attach_identity_reads_local_persons() {
     let Some(ctx) = mount(&[]).await else { return };
-    mock_pm_down(&ctx).await;
-    // Cache local : salarié S2 (état dégradé pré-existant).
-    sqlx::query(
-        "INSERT INTO person_cache (ext_source, ext_kind, ext_id, nom, prenom, ville) \
-         VALUES ('philia', 'salarie', 'S2', 'LEMOINE', 'Ada', 'Cherbourg')",
-    )
-    .execute(&ctx.state.pool)
-    .await
-    .expect("seed person_cache salarié");
+    // Fiche locale salariée S2 (id fixe = ext_id, design 2026-12-02).
+    seed_person(&ctx, "S2", "salarie", "LEMOINE", "Ada").await;
 
     let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
-    // PM KO → repli cache → snapshot LEMOINE Ada (miroir upload).
+    // PUT → snapshot LEMOINE Ada lu dans `persons` (miroir upload).
     let (status, body) = serve(
         ctx.router.clone(),
         request(
@@ -2317,7 +2209,7 @@ async fn put_identity_cache_fallback_when_proxy_down() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["extNom"], "LEMOINE", "snapshot du cache : {body}");
+    assert_eq!(body["extNom"], "LEMOINE", "snapshot de la fiche : {body}");
     assert_eq!(body["personName"], "LEMOINE Ada", "{body}");
 
     ctx.teardown().await;

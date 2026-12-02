@@ -22,13 +22,14 @@
 //!   JSON `[string|null,…]` aligné sur l'ordre des parties `files`,
 //!   prioritaire sur `type_id` unique — rétro-compat ; aucun champ → lot
 //!   SANS type, `documents.type_id` NULL depuis la migration 006) → types
-//!   distincts existent (404) → identité externe résolue SERVEUR (422
-//!   fail-closed) → cohérence applies_to/kind (422) par type, toutes AVANT
+//!   distincts existent (404) → identité résolue SERVEUR (422 fail-closed)
+//!   → cohérence applies_to/kind (422) par type, toutes AVANT
 //!   tout déplacement de temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
-//!   ENSEMBLE, résolution 1) proxy-metier `resolve_by_id` (snapshot
-//!   ext_nom/ext_prenom frais) → 2) repli `person_cache::get` → 3) 422
-//!   « Identité inconnue » (404 amont) / « Identité non vérifiable » (proxy
-//!   KO + cache vide) ; les champs client ext_nom/ext_prenom sont IGNORÉS.
+//!   ENSEMBLE, résolution LOCALE (design 2026-12-02-ged-identites-locales :
+//!   lecture `persons` par id → snapshot ext_nom/ext_prenom de la fiche ;
+//!   id inconnu → 422 « Identité inconnue » — plus AUCUN réseau, la GED ne
+//!   dépend plus de proxy-metier) ; les champs client ext_nom/ext_prenom
+//!   sont IGNORÉS.
 //!   Enfin [`crate::storage::build_stored_path`] (chemin serveur confiné),
 //!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
 //!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
@@ -81,8 +82,7 @@ use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::docia;
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
-use crate::person_cache;
-use crate::proxy_metier::resolve_by_id;
+use crate::persons;
 use crate::settings::GedSettings;
 use crate::storage;
 
@@ -209,9 +209,10 @@ pub struct DocumentRow {
     pub search_status: String,
     pub retention_until: Option<NaiveDate>,
     pub metadata: Option<Value>,
-    /// Identité externe Philia (Task 1) : source toujours "philia", kind
-    /// client|salarie, id amont, snapshot nom/prénom — tout NULL = document
-    /// général.
+    /// Identité rattachée (Task 1, design 2026-12-02 : source "local" pour
+    /// les nouvelles écritures, "philia" sur les lignes historiques), kind
+    /// client|salarie, id de la fiche `persons`, snapshot nom/prénom — tout
+    /// NULL = document général.
     pub ext_source: Option<String>,
     pub ext_kind: Option<String>,
     pub ext_id: Option<String>,
@@ -610,9 +611,10 @@ async fn stream_field_to_temp(
     })
 }
 
-/// Identité externe RÉSOLUE CÔTÉ SERVEUR (Task 6, specs D7/D8) — le
-/// snapshot nom/prénom vient du proxy-metier ou du cache local, JAMAIS des
-/// champs client. `ext_source` est épinglé à "philia" (contrat amont gelé).
+/// Identité RÉSOLUE CÔTÉ SERVEUR (design 2026-12-02-ged-identites-locales)
+/// — le snapshot nom/prénom vient de la fiche locale `persons`, JAMAIS des
+/// champs client. `ext_source` est épinglé à "local" (nouvelles écritures ;
+/// les lignes historiques 'philia' restent valides en base).
 struct ResolvedIdentity {
     ext_kind: String,
     ext_id: String,
@@ -621,46 +623,32 @@ struct ResolvedIdentity {
 }
 
 impl ResolvedIdentity {
-    const EXT_SOURCE: &'static str = "philia";
+    const EXT_SOURCE: &'static str = "local";
 }
 
-/// Résolution d'une identité externe partagée upload + PUT (Task 2, design
-/// 2026-11-29-ged-corrections-ia-liste) — fail-closed, extrait du bloc
-/// d'upload Task 6 : 1) proxy-metier `resolve_by_id` → snapshot frais ;
-/// 2) proxy KO → repli `person_cache::get` ; 3) id inconnu → 422 « Identité
-/// inconnue » ; 4) ni l'un ni l'autre → 422 « Identité non vérifiable ».
-/// Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
+/// Résolution d'une identité LOCALE partagée upload + PUT (design
+/// 2026-12-02, ex-fail-closed proxy-metier) — lecture `persons` par id :
+/// 1) fiche trouvée → snapshot nom/prénom de la fiche ; 2) id inconnu →
+/// 422 « Identité inconnue ». Plus AUCUN réseau ni repli : la résolution
+/// est locale et toujours disponible. Les champs client ext_nom/ext_prenom
+/// ne sont JAMAIS lus.
 async fn resolve_identity_or_422(
     state: &AppState,
     ext_kind: &str,
     ext_id: &str,
 ) -> Result<ResolvedIdentity, Response> {
-    match resolve_by_id(state, ext_kind, ext_id).await {
+    match persons::get_person(&state.pool, ext_id).await {
         Ok(Some(person)) => Ok(ResolvedIdentity {
             ext_kind: ext_kind.to_string(),
             ext_id: ext_id.to_string(),
             ext_nom: person.nom,
-            ext_prenom: person.prenom,
+            ext_prenom: Some(person.prenom),
         }),
         Ok(None) => Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Identité inconnue côté proxy-metier".to_string(),
+            "Identité inconnue".to_string(),
         )),
-        Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
-            Ok(Some(rec)) => Ok(ResolvedIdentity {
-                ext_kind: ext_kind.to_string(),
-                ext_id: ext_id.to_string(),
-                ext_nom: rec.nom,
-                ext_prenom: rec.prenom,
-            }),
-            Ok(None) => Err(detail_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Identité non vérifiable : proxy-metier injoignable et identité \
-                 absente du cache local"
-                    .to_string(),
-            )),
-            Err(err) => Err(db_error("Lecture cache identité", err)),
-        },
+        Err(err) => Err(db_error("Lecture identité locale", err)),
     }
 }
 
@@ -1022,18 +1010,14 @@ async fn upload_documents(
         }
     }
 
-    // ---- 5. Identité externe (Task 6, specs D7/D8) : champs texte
+    // ---- 5. Identité LOCALE (Task 1, design 2026-12-02) : champs texte
     //         `ext_kind` + `ext_id` fournis ENSEMBLE ou absents ENSEMBLE
     //         (422 « … ensemble ») — document général sinon. La résolution
-    //         est SERVEUR (jamais de confiance au client pour le snapshot) :
-    //         1) proxy-metier `resolve_by_id` → snapshot frais
-    //         (ext_source="philia", ext_nom/ext_prenom de l'amont) ;
-    //         2) proxy KO (Err) → repli `person_cache::get` → snapshot du
-    //         cache ;
-    //         3) id inconnu (Ok(None), 404 amont) → 422 « Identité inconnue
-    //         côté proxy-metier » ;
-    //         4) ni 1 ni 2 → 422 « Identité non vérifiable … » (fail-closed :
-    //         JAMAIS de doc rattaché à une identité non vérifiée).
+    //         est SERVEUR et LOCALE (jamais de confiance au client pour le
+    //         snapshot, plus AUCUN réseau) : lecture `persons` par id →
+    //         snapshot (ext_source="local", ext_nom/ext_prenom de la fiche) ;
+    //         id inconnu → 422 « Identité inconnue » (fail-closed : JAMAIS
+    //         de doc rattaché à une identité inconnue).
     //         Les champs client ext_nom/ext_prenom, s'ils existent, sont
     //         IGNORÉS (jamais lus).
     let identity = match (
