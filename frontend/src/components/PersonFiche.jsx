@@ -306,12 +306,18 @@ export default function PersonFiche({ person, onBack }) {
               </span>
             )}
           </div>
+          {/* canCrud côté rôle/seuils seulement — tant que la fiche n'est
+              pas chargée (ou en erreur), les boutons restent INACTIFS :
+              PUT = remplacement complet et `notes` vaut null avant la
+              réponse → un PUT pendant le chargement (ou après une erreur
+              de fiche) remettrait notes à NULL (review Important #2). */}
           {canCrud && (
             <div style={{ marginLeft: 'auto', display: 'flex', gap: 'var(--hub-space-2)' }}>
               <button
                 type="button"
                 className="hub-button hub-button-secondary"
                 onClick={() => setEditing(true)}
+                disabled={ficheQuery.isPending || ficheQuery.isError}
                 title="Modifier la personne"
               >
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
@@ -323,7 +329,7 @@ export default function PersonFiche({ person, onBack }) {
                 type="button"
                 className="hub-button hub-button--danger"
                 onClick={() => setToDeactivate(true)}
-                disabled={deactivatePerson.isPending}
+                disabled={ficheQuery.isPending || ficheQuery.isError || deactivatePerson.isPending}
                 title="Désactiver la fiche (disparaît de la recherche, documents conservés)"
               >
                 Désactiver
