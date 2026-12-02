@@ -30,7 +30,7 @@
 // ['documents'] / ['document'] — un renommage propage le snapshot
 // ext_nom/ext_prenom aux documents rattachés (serveur) : listes, détail
 // et panneau métadonnées suivent sans rechargement.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Pencil, Search, Trash2 } from 'lucide-react'
 import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
 import ConfirmDialog from './ConfirmDialog.jsx'
@@ -182,6 +182,27 @@ export default function PersonsAdmin() {
   const { authFetch } = useAuth()
   const [loadError, setLoadError] = useState(null)
   const [loadingFull, setLoadingFull] = useState(false)
+  // Annulation pendant le rechargement (review round 2) : onConfirm est
+  // async (fetch des notes AVANT le PUT) — une fermeture du dialog pendant
+  // ce fetch ne doit PAS laisser partir le PUT (la désactivation est
+  // irréversible via l'UI). Ref synchronisée au set/close = guard
+  // post-await ; la fermeture est en plus BLOQUÉE pendant le chargement :
+  // ConfirmDialog ne disabled que son bouton Confirmer — backdrop, croix
+  // et Annuler passent tous par onClose (pattern PersonEditForm : backdrop
+  // inerte pendant pending).
+  const toDeactivateRef = useRef(null)
+  const openDeactivate = (row) => {
+    toDeactivateRef.current = row
+    setToDeactivate(row)
+  }
+  const closeDeactivate = () => {
+    toDeactivateRef.current = null
+    setToDeactivate(null)
+  }
+  const closeDeactivateGuarded = () => {
+    if (loadingFull) return
+    closeDeactivate()
+  }
   const loadFullPerson = async (row) => {
     setLoadError(null)
     setLoadingFull(true)
@@ -288,7 +309,7 @@ export default function PersonsAdmin() {
                         type="checkbox"
                         checked
                         disabled={deactivatePerson.isPending || loadingFull}
-                        onChange={() => setToDeactivate(person)}
+                        onChange={() => openDeactivate(person)}
                         aria-label={`Désactiver la fiche ${[person.nom, person.prenom].filter(Boolean).join(' ')}`}
                       />
                       <span className="text-muted text-xs">Oui</span>
@@ -360,33 +381,40 @@ export default function PersonsAdmin() {
         title={`Désactiver « ${toDeactivate ? [toDeactivate.prenom, toDeactivate.nom].filter(Boolean).join(' ') : ''} » ?`}
         confirmLabel="Désactiver"
         pending={deactivatePerson.isPending || loadingFull}
-        onClose={() => setToDeactivate(null)}
+        onClose={closeDeactivateGuarded}
         onConfirm={async () => {
-          if (!toDeactivate) return
+          // Cible lue depuis la ref (et plus la closure d'état) : une
+          // annulation pendant le fetch la met à null → guard post-await.
+          const target = toDeactivateRef.current
+          if (!target) return
           // Rechargement AVANT le PUT (remplacement complet, fix perte de
           // notes) : les notes de la fiche complète sont retranscrites —
           // sinon désactiver = remise à NULL silencieuse.
-          const full = await loadFullPerson(toDeactivate)
+          const full = await loadFullPerson(target)
+          // Fenêtre réseau du rechargement : une annulation (backdrop,
+          // croix, Annuler) a vidé la ref → JAMAIS de PUT malgré
+          // l'annulation explicite (review round 2).
+          if (!toDeactivateRef.current) return
           if (!full) {
             // Échec du rechargement : le banner vit en SECTION, derrière
             // l'overlay du dialog → fermer pour le rendre visible (miroir
             // onSettled des mutations, qui ferme aussi sur erreur).
-            setToDeactivate(null)
+            closeDeactivate()
             return
           }
           deactivatePerson.mutate(
             {
-              id: toDeactivate.extId,
+              id: target.extId,
               body: {
-                kind: full.kind ?? toDeactivate.kind,
-                nom: full.nom ?? toDeactivate.nom,
-                prenom: full.prenom ?? toDeactivate.prenom,
-                dossierRef: (full.dossierRef ?? toDeactivate.dossierRef) || undefined,
+                kind: full.kind ?? target.kind,
+                nom: full.nom ?? target.nom,
+                prenom: full.prenom ?? target.prenom,
+                dossierRef: (full.dossierRef ?? target.dossierRef) || undefined,
                 actif: false,
                 notes: full.notes ?? undefined,
               },
             },
-            { onSettled: () => setToDeactivate(null) },
+            { onSettled: () => closeDeactivate() },
           )
         }}
       >
