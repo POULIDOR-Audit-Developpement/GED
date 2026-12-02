@@ -81,6 +81,26 @@ Décisions utilisateur (maquette + ajustements) :
     MANAGER) — **DELETE document et analyze/reindex restent MANAGER** (hors périmètre)
   - `POST/PUT/DELETE /api/persons` : gate dynamique `persons_crud` (défaut MANAGER)
   - Habilitations domaine : **inchangées** et systématiques sur le contenu des documents.
+- **Rulings builder check (02/12, liants)** :
+  - **Dépôt sans habilitation** : un déposant non-bypass aux habilitations VIDES ne peut rien
+    déposer — 403 « Domaine non habilité » **même sans type** (garde ajoutée dans
+    `upload_documents` ; cohérent avec la philosophie fail-closed : ne voit rien → ne dépose
+    rien). Les tests `test_domain_scope.rs:404-412` et `test_documents.rs:297-311` se
+    réécrivent vers les nouveaux défauts.
+  - **PATCH status suit le seuil dynamique `documents_edit`** (marquer actif/archivé = édition
+    de document) ; DELETE document, analyze et reindex restent MANAGER fixes.
+  - **`notes` dans GET /api/persons/{id} : omises (absentes du payload) si le rôle de
+    l'appelant est < seuil `persons_crud`** (par défaut MANAGER) — texte libre potentiellement
+    sensible, cohérent avec l'arbitrage « la fiche expose identité + dossier ». Le bandeau
+    front affiche la chip notes seulement si présente.
+  - **Gate dynamique sans cache** : lecture 1-ligne PK par requête gate (négligeable), test
+    « seuil modifié → effet immédiat » trivialement déterministe. Format 403 byte-exact
+    répliqué in-handler au-dessus d'un `route_layer` VIEWER (authentification), épinglé par test.
+  - **Chips méta** : total exact via `GET /api/documents/stats` (partage `build_documents_filters`,
+    ext_id compris, habilitations appliquées) ; « dernier dépôt » = `created_at` du 1er item
+    (tri created_at DESC).
+  - Correction : le pin du gate lookup vit dans `test_persons_local.rs` (pas
+    `test_persons_lookup.rs`, qui n'existe pas sous ce nom).
 - **Frontend** : le front ne devine pas les seuils — boutons affichés selon le rôle de
   l'utilisateur comparé au seuil courant si l'info est exposée (option A : `GET /api/admin/thresholds`
   public en lecture simplifiée pour tous — arbitrage builder ; option B : le front tente et
@@ -130,9 +150,13 @@ Décisions utilisateur (maquette + ajustements) :
   habilitation, 403 sans (fail-closed préservé) ; édition reste manager par défaut ;
   seuil modifié → nouveau comportement immédiat.
 - `test_person_detail.rs` : GET fiche 200/404, gate seuil lookup.
-- Adaptation des suites existantes : `test_persons_lookup.rs` (nouveau fichier v0.23 : gate
-  dynamique), uploads tests (gate dépôt USER — les tokens manager restent ≥ seuil, peu de
-  changements attendus).
+- **Nouveau : test keyset + ext_id traversant les pages** (trou confirmé : le filtre ext_id
+  n'est exercé qu'en première page ; `test_keyset.rs` ne le combine jamais) avec intersection
+  habilitations.
+- Adaptation des suites existantes : `test_persons_local.rs` (pin gate lookup vers défauts
+  dynamiques), `test_documents.rs:297-311` et `test_domain_scope.rs:404-412` (dépôt user →
+  nouveaux défauts + garde sans-habilitation), `test_documents.rs:1646` (PATCH suit le seuil
+  edit par défaut manager — inchangé au défaut).
 - Frontend : build + lint-classes + parcours manuel controller.
 
 ## 6. Laissé au builder
