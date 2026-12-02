@@ -542,7 +542,7 @@ async fn process_job(
             // avant un passage du knob à 0 ne s'exécute pas — le job se
             // re-protège aussi via ext_id IS NULL côté run_identity_job).
             if ged.ged_identity_match {
-                identity::run_identity_job(&state.pool, state, document_id).await;
+                identity::run_identity_job(&state.pool, state, ged, document_id).await;
             } else {
                 info!("🪪 identity {document_id} : GED_IDENTITY_MATCH=0 — job sauté");
             }

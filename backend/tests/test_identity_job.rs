@@ -35,6 +35,8 @@ use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
 use hub_client::state::AppState;
 use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
@@ -58,6 +60,33 @@ async fn mount(overrides: &[(&str, &str)]) -> Option<Ctx> {
     Some(Ctx {
         state,
         ged,
+        ai: None,
+        db_name: db.name,
+    })
+}
+
+/// Montage AVEC doc-ia découvert (Task 3, miroir `test_docia_client.rs`) :
+/// hub wiremock (JWKS + Meili simulé + discovery M2M doc-ia → `ai`) + DB
+/// jetable. Les réponses doc-ia (POST 202 / GET done) sont posées par
+/// chaque test via `ctx.ai` (le Ctx POSSÈDE le faux doc-ia — MockServer
+/// n'est pas Clone).
+async fn mount_with_docia(overrides: &[(&str, &str)], ai: MockServer) -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let server = mockito_server().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let mut cfg = test_config(&server);
+    for (key, value) in overrides {
+        cfg.insert(key.to_string(), value.to_string());
+    }
+    let ged = Arc::new(GedSettings::from_map(&cfg));
+    common::mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai.uri()).await;
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    Some(Ctx {
+        state,
+        ged,
+        ai: Some(ai),
         db_name: db.name,
     })
 }
@@ -73,6 +102,9 @@ async fn mockito_server() -> wiremock::MockServer {
 struct Ctx {
     state: Arc<AppState>,
     ged: Arc<GedSettings>,
+    /// Faux doc-ia quand DÉCOUVERT par le Hub (Task 3) — assertions
+    /// d'appels HTTP (jamais appelé si GED_AI_ENABLED=0).
+    ai: Option<MockServer>,
     db_name: String,
 }
 
@@ -197,7 +229,7 @@ async fn exact_match_auto_attaches_despite_case_and_accents() {
     )
     .await;
 
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert!(
         matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
@@ -259,7 +291,7 @@ async fn homonyms_never_auto_attach() {
     )
     .await;
 
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert_eq!(
         outcome,
@@ -308,7 +340,7 @@ async fn identity_job_skips_document_already_attached() {
     seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
     let doc = insert_attached_doc(&ctx, "Contrat de dupont marie, déjà rattaché.").await;
 
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert_eq!(outcome, IdentityOutcome::Skipped, "{outcome:?}");
 
@@ -348,7 +380,7 @@ async fn applies_to_filters_candidates() {
     )
     .await;
 
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert_eq!(
         outcome,
@@ -468,7 +500,7 @@ async fn knob_off_disables_job() {
         .execute(&ctx.state.pool)
         .await
         .expect("text NULL");
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &bare).await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &bare).await;
     assert_eq!(outcome, IdentityOutcome::Skipped, "{outcome:?}");
     let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &bare).await;
     assert!(ext_source.is_none() && ext_id.is_none(), "rien modifié");
@@ -481,6 +513,314 @@ async fn knob_off_disables_job() {
             .await
             .expect("count jobs");
     assert_eq!(jobs_bare, 0, "aucun job enfilé par le no-op");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — candidat doc-ia : suggestion de création confirmée 1 clic
+// (design §5.3 étape 3 — 0 match local → appel doc-ia best-effort,
+// GED_AI_ENABLED gate, garde-fous + re-scan local avant suggestion)
+// ---------------------------------------------------------------------------
+
+/// INSERT d'un document + texte extrait posé + FICHIER RÉEL sous
+/// UPLOADS_DIR (doc-ia reçoit le fichier et fait SA propre extraction —
+/// miroir `seed_text_document_for_extract` : sans fichier sur le volume,
+/// la branche candidat n'aurait rien à envoyer).
+async fn insert_doc_for_doc_ia(ctx: &Ctx, type_id: Option<&str>, text: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let rel = format!("identity/{id}.pdf");
+    let full = Path::new(&ctx.state.cfg.uploads_dir).join(&rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir uploads");
+    }
+    std::fs::write(&full, minimal_pdf(text)).expect("écriture PDF minimal");
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, text_content, search_status) \
+         VALUES ($1, $2, 'Document doc-ia', 'test.pdf', $3, 'application/pdf', 10, $4, \
+         'tester', $5, 'indexed')",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(&rel)
+    .bind("0".repeat(64))
+    .bind(text)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT document avec fichier");
+    id
+}
+
+/// Montes doc-ia : POST → 202 id `a1`, GET a1 → `done` avec les champs
+/// nom/prenom demandés (shape `fields.{name}.value` — miroir extract_meta).
+async fn mount_docia_done(ai: &MockServer, nom: &str, prenom: &str) {
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(
+            ResponseTemplate::new(202)
+                .set_body_json(json!({"id": "a1", "status": "pending"})),
+        )
+        .mount(ai)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/a1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "a1",
+            "status": "done",
+            "result": {
+                "text": "<extraction fictive>",
+                "fields": {
+                    "nom": {"value": nom, "confidence": 0.9},
+                    "prenom": {"value": prenom, "confidence": 0.85},
+                },
+                "warnings": []
+            },
+            "error": null,
+        })))
+        .mount(ai)
+        .await;
+}
+
+#[tokio::test]
+async fn candidate_doc_ia_creates_suggestion() {
+    let ai = MockServer::start().await;
+    let Some(ctx) = mount_with_docia(
+        &[("GED_AI_ENABLED", "1"), ("GED_AI_TIMEOUT_MS", "5000")],
+        ai,
+    )
+    .await
+    else {
+        return;
+    };
+    mount_docia_done(ctx.ai.as_ref().expect("doc-ia mocké"), "  Lefevre  ", "Julien").await;
+    // Une fiche LOCALE qui ne matche pas le texte : le scan du Task 2 reste
+    // muet → c'est bien la branche candidat qui répond.
+    seed_person(&ctx, "p1", "client", "Martin", "Claire").await;
+    let doc = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Rapport de visite a domicile, dossier 2026-042, aucun nom connu.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    // Suggestion {candidate} posée — valeurs TRIMÉES, identités seules (RGPD :
+    // jamais de contenu du document dans ai_suggestions).
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Suggested,
+        "candidat plausible → Suggested : {outcome:?}"
+    );
+    let result = identity_suggestion(&ctx, &doc)
+        .await
+        .expect("suggestion candidate posée");
+    assert_eq!(result["candidate"]["nom"], json!("Lefevre"), "{result}");
+    assert_eq!(result["candidate"]["prenom"], json!("Julien"), "{result}");
+    let keys: Vec<String> = result["candidate"]
+        .as_object()
+        .expect("candidate objet")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, vec!["nom", "prenom"], "identités seules : {result}");
+
+    // Aucun UPDATE documents : la création reste confirmée par l'humain.
+    let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(
+        ext_source.is_none() && ext_id.is_none(),
+        "pas d'auto-rattachement sur un candidat"
+    );
+    // Ni event, ni job sync (rien rattaché).
+    assert_eq!(events_count(&ctx, &doc).await, 0, "aucun event");
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs sync");
+    assert_eq!(sync_jobs, 0, "aucun sync : rien à réindexer");
+
+    // Contrat du profil envoyé à doc-ia : champs nom/prenom avec les
+    // descriptions épinglées + fichier du document (miroir extract_meta).
+    let requetes = ctx
+        .ai
+        .as_ref()
+        .expect("doc-ia mocké")
+        .received_requests()
+        .await
+        .expect("requêtes doc-ia");
+    let post = requetes
+        .iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/v1/analyses")
+        .expect("POST analyse doc-ia");
+    let corps = String::from_utf8_lossy(&post.body).to_string();
+    assert!(
+        corps.contains("Nom de famille figurant dans le document"),
+        "profil : description du champ nom : {corps}"
+    );
+    assert!(
+        corps.contains("Prénom figurant dans le document"),
+        "profil : description du champ prenom : {corps}"
+    );
+    assert!(corps.contains("test.pdf"), "part file : le document est envoyé");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn candidate_who_actually_matches_local_person_attaches_instead() {
+    let ai = MockServer::start().await;
+    let Some(ctx) = mount_with_docia(
+        &[("GED_AI_ENABLED", "1"), ("GED_AI_TIMEOUT_MS", "5000")],
+        ai,
+    )
+    .await
+    else {
+        return;
+    };
+    // doc-ia « voit » Dupont Marie ; le TEXTE, lui, ne contient pas la
+    // séquence (le scan exact du Task 2 est muet — c'est le cas visé :
+    // candidat qui est en fait une fiche connue).
+    mount_docia_done(ctx.ai.as_ref().expect("doc-ia mocké"), "Dupont", "Marie").await;
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Contrat de location saisonnière, référence D-2026-042, signé le 3 juin.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    // Re-scan local du candidat → fiche connue EXACTE → comportement du
+    // cas 1 : auto-rattachement, JAMAIS de {candidate} pour un connu.
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "candidat = fiche connue unique → AutoAttached : {outcome:?}"
+    );
+    let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = ext_of(&ctx, &doc).await;
+    assert_eq!(ext_source.as_deref(), Some("local"));
+    assert_eq!(ext_kind.as_deref(), Some("client"));
+    assert_eq!(ext_id.as_deref(), Some("p1"));
+    assert_eq!(
+        (ext_nom.as_deref(), ext_prenom.as_deref()),
+        (Some("Dupont"), Some("Marie")),
+        "snapshot de la fiche"
+    );
+    assert_eq!(events_count(&ctx, &doc).await, 1, "event identity_auto");
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "aucune suggestion {{candidate}} pour une personne connue"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Le re-scan du candidat respecte AUSSI le cas 2 : deux homonymes exactes
+/// → suggestion {matches} (l'humain choisit), jamais d'auto-rattachement
+/// ni de {candidate}.
+#[tokio::test]
+async fn candidate_matching_homonyms_suggests_matches() {
+    let ai = MockServer::start().await;
+    let Some(ctx) = mount_with_docia(
+        &[("GED_AI_ENABLED", "1"), ("GED_AI_TIMEOUT_MS", "5000")],
+        ai,
+    )
+    .await
+    else {
+        return;
+    };
+    mount_docia_done(ctx.ai.as_ref().expect("doc-ia mocké"), "Dupont", "Marie").await;
+    seed_person(&ctx, "h1", "client", "Dupont", "Marie").await;
+    seed_person(&ctx, "h2", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Attestation de prise en charge, dossier 2026-77.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert_eq!(outcome, IdentityOutcome::Suggested, "{outcome:?}");
+    let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(ext_source.is_none() && ext_id.is_none(), "jamais d'auto");
+    let result = identity_suggestion(&ctx, &doc)
+        .await
+        .expect("suggestion posée");
+    let matches = result["matches"].as_array().expect("matches (pas candidate)");
+    assert_eq!(matches.len(), 2, "2 homonymes via re-scan : {result}");
+    assert!(result.get("candidate").is_none(), "{result}");
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn doc_ia_unreachable_means_nothing() {
+    // GED_AI_ENABLED actif mais doc-ia ABSENT de la découverte M2M (mount
+    // sans discovery) : best-effort total → Nothing, pas de suggestion,
+    // JAMAIS d'erreur.
+    let Some(ctx) = mount(&[("GED_AI_ENABLED", "1"), ("GED_AI_TIMEOUT_MS", "2000")]).await else {
+        return;
+    };
+    seed_person(&ctx, "p1", "client", "Martin", "Claire").await;
+    let doc = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Rapport de visite a domicile, dossier 2026-042.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert_eq!(outcome, IdentityOutcome::Nothing, "{outcome:?}");
+    assert!(identity_suggestion(&ctx, &doc).await.is_none());
+    let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(ext_source.is_none() && ext_id.is_none(), "rien modifié");
+    assert_eq!(events_count(&ctx, &doc).await, 0);
+
+    ctx.teardown().await;
+}
+
+#[tokio::test]
+async fn ai_disabled_means_no_doc_ia_call() {
+    let ai = MockServer::start().await;
+    // GED_AI_ENABLED=0 : doc-ia pourtant DÉCOUVERT (le stub répondrait) —
+    // mais le gate court AVANT tout appel : zéro requête HTTP vers doc-ia.
+    let Some(ctx) = mount_with_docia(&[("GED_AI_ENABLED", "0")], ai).await else {
+        return;
+    };
+    // Le scan LOCAL du Task 2 reste actif sans doc-ia : match exact →
+    // auto-rattachement comme d'habitude.
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Contrat remis a dupont marie le 3 juin.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "scan local actif même sans IA : {outcome:?}"
+    );
+    let requetes = ctx
+        .ai
+        .as_ref()
+        .expect("doc-ia mocké")
+        .received_requests()
+        .await
+        .expect("requêtes doc-ia");
+    assert!(
+        requetes.is_empty(),
+        "GED_AI_ENABLED=0 : AUCUN appel HTTP doc-ia : {:?}",
+        requetes.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+    );
 
     ctx.teardown().await;
 }

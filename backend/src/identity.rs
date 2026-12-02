@@ -2,7 +2,7 @@
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 //! Job `identity` — rattachement IA hybride des documents aux identités
-//! locales (design 2026-12-02-ged-identites-locales, Task 2). La GED ne
+//! locales (design 2026-12-02-ged-identites-locales, Tasks 2+3). La GED ne
 //! dépend d'aucun service externe pour rattacher : le texte extrait
 //! (`documents.text_content`, jamais persisté ailleurs — RGPD §3) est
 //! scanné pour chaque fiche `persons` ACTIVE, en mémoire, dans le worker.
@@ -26,9 +26,14 @@
 //!      `{"matches":[{id, kind, nom, prenom, dossierRef}]}` (l'humain
 //!      choisit — RGPD : identités détectées uniquement, jamais de contenu
 //!      du document).
-//!    - 0 personne → [`IdentityOutcome::Nothing`]. (Le candidat doc-ia —
-//!      suggestion de création confirmée 1 clic — arrive au Task 3 : le
-//!      point d'appel est laissé commenté plus bas.)
+//!    - 0 personne → **candidat doc-ia** (Task 3, [`doc_ia_candidate`]) :
+//!      appel best-effort profil « identité » (même mécanique que le job
+//!      `meta` — doc-ia fait SA propre extraction du fichier), gate
+//!      `GED_AI_ENABLED` (le scan local ci-dessus reste actif sans doc-ia).
+//!      Candidat plausible (non vide, ≤ 80 caractères) et INCONNU localement
+//!      → suggestion `{"candidate":{nom, prenom}}` confirmée 1 clic par
+//!      l'humain ; doc-ia KO/absent/vide → [`IdentityOutcome::Nothing`]
+//!      sans erreur, jamais bloquant.
 //! 3. La suggestion écrase la précédente du document (idempotence, même
 //!    contrat que classify/meta — DELETE+INSERT dans store_suggestion).
 //!
@@ -40,7 +45,7 @@
 //! milliers de fiches max — un simple `contains` normalisé par personne
 //! suffit en v1 (spec §6, laissé au builder).
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::PgPool;
 use tracing::{error, info, warn};
 use unicode_normalization::UnicodeNormalization;
@@ -48,7 +53,9 @@ use unicode_normalization::UnicodeNormalization;
 use hub_client::state::AppState;
 
 use crate::ai;
+use crate::docia;
 use crate::persons::{self, Person};
+use crate::settings::GedSettings;
 
 /// Issue du job identity — consommé par le worker (log) et les tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +65,8 @@ pub enum IdentityOutcome {
     /// Homonymes (≥ 2 fiches distinctes) : suggestion `{matches}` posée,
     /// l'humain choisit.
     Suggested,
-    /// Aucune fiche matchée (le candidat doc-ia prendra le relais au
-    /// Task 3).
+    /// Aucune décision posée : doc-ia KO/absent/réponse vide (branche
+    /// candidat), échec DB secondaire, ou rien détecté du tout.
     Nothing,
     /// Rien à faire : texte absent, document déjà rattaché (`ext_id` posé)
     /// ou knob désactivé (bras worker).
@@ -120,12 +127,15 @@ fn allowed_kinds(applies_to: Option<&str>) -> Option<Vec<String>> {
 }
 
 /// Exécute le job identity sur UN document (lit `text_content`, `type_id`,
-/// `ext_id` + `document_types.applies_to` — jamais le fichier). Best-effort
-/// par construction : les écritures secondaires (event, job sync) sont
-/// loggées en échec, jamais bloquantes.
+/// `ext_id` + `document_types.applies_to` — jamais le fichier… sauf la
+/// branche candidat doc-ia du Task 3, qui envoie le fichier à doc-ia comme
+/// le job `meta`). Best-effort par construction : les écritures secondaires
+/// (event, job sync) et l'appel doc-ia sont loggés en échec, jamais
+/// bloquants.
 pub async fn run_identity_job(
     pool: &PgPool,
-    _state: &AppState,
+    state: &AppState,
+    ged: &GedSettings,
     document_id: &str,
 ) -> IdentityOutcome {
     // 0. Lecture du document + du type (LEFT JOIN : type NULL = candidats
@@ -172,7 +182,9 @@ pub async fn run_identity_job(
         }
     };
     if candidates.is_empty() {
-        return IdentityOutcome::Nothing;
+        // Aucune fiche active (ou toutes hors applies_to) : le scan est
+        // trivialement muet → la branche candidat doc-ia prend le relais.
+        return doc_ia_candidate(pool, state, ged, document_id, &candidates).await;
     }
     let normalized_text = normalize(&text);
     let text_tokens: Vec<&str> = normalized_text.split_whitespace().collect();
@@ -185,6 +197,28 @@ pub async fn run_identity_job(
         }
     }
 
+    if matched.is_empty() {
+        // 0 match local → candidat doc-ia (Task 3, design §5.3 étape 3).
+        doc_ia_candidate(pool, state, ged, document_id, &candidates).await
+    } else {
+        // Exactement 1 → auto-rattachement ; ≥ 2 → suggestion {matches}
+        // (comportement du scan, partagé avec le re-scan du candidat).
+        attach_or_suggest(pool, document_id, matched).await
+    }
+}
+
+/// Suite commune des cas « ≥ 1 fiche distincte matchée » — issu du scan
+/// local (Task 2) OU du re-scan du candidat doc-ia (Task 3) :
+/// - Exactement 1 fiche → **auto-rattachement silencieux** : UPDATE gardé
+///   par `ext_id IS NULL` (anti-course — un PUT humain passé entre-temps
+///   n'est JAMAIS écrasé), event `identity_auto` + job `sync` Meili.
+/// - ≥ 2 fiches distinctes (homonymes) → suggestion `{matches}`, JAMAIS
+///   d'UPDATE (l'humain choisit).
+async fn attach_or_suggest(
+    pool: &PgPool,
+    document_id: &str,
+    matched: Vec<&Person>,
+) -> IdentityOutcome {
     match matched.len() {
         1 => {
             let person = matched[0];
@@ -269,12 +303,179 @@ pub async fn run_identity_job(
                 }
             }
         }
-        _ => {
-            // 0 match local. (Task 3 : candidat doc-ia ici — appel
-            // best-effort docia::post_analysis profil « identité », suggestion
-            // {candidate:{nom,prenom}} confirmée 1 clic par l'humain ; doc-ia
-            // KO/absent → Nothing sans erreur. Laisser ce point d'appel vide
-            // en v1.)
+        // Inatteignable (appelé avec ≥ 1 match) — filet d'exhaustivité.
+        _ => IdentityOutcome::Nothing,
+    }
+}
+
+/// Fiches (déjà filtrées par `applies_to`) dont le nom/prénom NORMALISÉ
+/// correspond au candidat doc-ia — les DEUX ordres (miroir du scan : doc-ia
+/// peut renvoyer nom/prenom inversés sur un document « nom prénom »).
+/// Distinct sur `person.id`. `pub(crate)` : épinglé par les tests du
+/// re-scan.
+fn persons_matching_candidate<'a>(
+    candidates: &'a [Person],
+    nom: &str,
+    prenom: &str,
+) -> Vec<&'a Person> {
+    let cand_nom = normalize(nom);
+    let cand_prenom = normalize(prenom);
+    if cand_nom.is_empty() || cand_prenom.is_empty() {
+        return Vec::new();
+    }
+    let mut matched: Vec<&Person> = Vec::new();
+    for person in candidates {
+        let p_nom = normalize(&person.nom);
+        let p_prenom = normalize(&person.prenom);
+        let direct = p_nom == cand_nom && p_prenom == cand_prenom;
+        let swapped = p_nom == cand_prenom && p_prenom == cand_nom;
+        if (direct || swapped) && !matched.iter().any(|m| m.id == person.id) {
+            matched.push(person);
+        }
+    }
+    matched
+}
+
+/// Branche « 0 match local » (Task 3, design §5.3 étape 3) : **candidat
+/// doc-ia** best-effort — la demande initiale (« l'IA essaie de le trouver,
+/// sinon on propose la création »).
+///
+/// - Gate `GED_AI_ENABLED` EN PREMIER (avant tout accès disque/réseau) :
+///   désactivé → Nothing sans AUCUN appel HTTP — le scan local, en amont,
+///   reste seul actif.
+/// - Profil « identité » (pattern exact de `ai::extract_meta`) : 1 catégorie
+///   neutre + champs `nom`/`prenom` texte libre ; doc-ia fait SA propre
+///   extraction du fichier (multipart, miroir classify/meta).
+/// - Garde-fous avant suggestion : valeurs non vides, ≤ 80 caractères, et
+///   RE-SCAN local du candidat ([`persons_matching_candidate`]) — s'il
+///   correspond en fait à des fiches connues → comportement du cas 1
+///   (auto-rattachement) / cas 2 (homonymes), JAMAIS de `{candidate}` pour
+///   un connu (ruling Task 3).
+/// - doc-ia KO/absent/réponse vide/hors garde-fous → Nothing sans erreur
+///   (jamais bloquant, jamais de fabrication).
+async fn doc_ia_candidate(
+    pool: &PgPool,
+    state: &AppState,
+    ged: &GedSettings,
+    document_id: &str,
+    candidates: &[Person],
+) -> IdentityOutcome {
+    if !ged.ged_ai_enabled {
+        // Détection locale seule (défaut OFF) : pas d'appel doc-ia du tout.
+        return IdentityOutcome::Nothing;
+    }
+
+    // Fichier à envoyer (doc-ia fait sa propre extraction — miroir ai.rs) :
+    // stored_path absent ou fichier illisible → rien à analyser.
+    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+        "SELECT stored_path, mime_type, filename FROM documents WHERE id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(pool)
+    .await;
+    let (stored_path, mime_type, filename) = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return IdentityOutcome::Nothing,
+        Err(err) => {
+            error!("❌ identity {document_id} : lecture fichier (candidat) : {err}");
+            return IdentityOutcome::Nothing;
+        }
+    };
+    let Some(stored_path) = stored_path else {
+        return IdentityOutcome::Nothing;
+    };
+    let chemin = std::path::Path::new(&state.cfg.uploads_dir).join(&stored_path);
+    let file_bytes = match tokio::fs::read(&chemin).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!("🪪 identity {document_id} : fichier illisible ({err}) — pas de candidat doc-ia");
+            return IdentityOutcome::Nothing;
+        }
+    };
+
+    // Profil « identité » : descriptions épinglées (épinglées par test).
+    let profile = json!({
+        "categories": [{
+            "code": "identite",
+            "label": "Identité",
+            "description": null
+        }],
+        "fields": [
+            {
+                "name": "nom",
+                "type": "text",
+                "description": "Nom de famille figurant dans le document"
+            },
+            {
+                "name": "prenom",
+                "type": "text",
+                "description": "Prénom figurant dans le document"
+            },
+        ],
+        "locale": "fra"
+    });
+    let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+    let Some(analysis_id) =
+        docia::post_analysis(state, file_bytes, filename.as_deref().unwrap_or("document"), mime, profile)
+            .await
+    else {
+        warn!("🪪 identity {document_id} : doc-ia indisponible (POST) — pas de candidat");
+        return IdentityOutcome::Nothing;
+    };
+    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
+        warn!("🪪 identity {document_id} : patience doc-ia épuisée — pas de candidat");
+        return IdentityOutcome::Nothing;
+    };
+    if corps.get("status").and_then(Value::as_str) != Some("done") {
+        warn!("🪪 identity {document_id} : doc-ia status ≠ done — pas de candidat");
+        return IdentityOutcome::Nothing;
+    }
+    let result = corps.get("result").cloned().unwrap_or(Value::Null);
+    // Shape doc-ia : fields.{name}.value (miroir extract_meta). Réponse
+    // vide/partielle → pas de fabrication (les deux champs sont requis).
+    let field_value = |name: &str| -> Option<String> {
+        result
+            .get("fields")
+            .and_then(|f| f.get(name))
+            .and_then(|v| v.get("value"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+    };
+    let (Some(nom), Some(prenom)) = (field_value("nom"), field_value("prenom")) else {
+        return IdentityOutcome::Nothing;
+    };
+
+    // Garde-fous : non vides, ≤ 80 caractères (CHARS — multibyte sûr).
+    let plausible = |s: &str| !s.is_empty() && s.chars().count() <= 80;
+    if !plausible(&nom) || !plausible(&prenom) {
+        warn!("🪪 identity {document_id} : candidat doc-ia hors garde-fous — ignoré");
+        return IdentityOutcome::Nothing;
+    }
+
+    // RE-SCAN local du candidat : connu → comportement du scan (cas 1/2),
+    // jamais de {candidate} pour un connu (ruling Task 3).
+    let matched = persons_matching_candidate(candidates, &nom, &prenom);
+    if !matched.is_empty() {
+        info!(
+            "🪪 identity {document_id} : candidat doc-ia « {prenom} {nom} » = fiche(s) \
+             locale(s) connue(s) — traitement comme scan"
+        );
+        return attach_or_suggest(pool, document_id, matched).await;
+    }
+
+    // Candidat inconnu → suggestion {candidate} (identités seules — RGPD :
+    // jamais de contenu du document), création confirmée 1 clic par l'humain.
+    let suggestion = json!({"candidate": {"nom": nom, "prenom": prenom}});
+    match ai::store_suggestion(pool, document_id, "identity", &suggestion).await {
+        Ok(()) => {
+            info!(
+                "🪪 identity {document_id} : candidat doc-ia « {prenom} {nom} » — \
+                 suggestion de création posée"
+            );
+            IdentityOutcome::Suggested
+        }
+        Err(err) => {
+            error!("❌ identity {document_id} : store suggestion : {err}");
             IdentityOutcome::Nothing
         }
     }
