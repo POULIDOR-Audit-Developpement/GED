@@ -598,9 +598,11 @@ avant tout traitement, même sans type (ne voit rien → ne dépose rien).
 > **Résolution de l'identité (serveur, fail-closed)** : quand `ext_kind`+`ext_id`
 > sont fournis, le serveur les résout **lui-même** par une lecture LOCALE de
 > la table `persons` (design 2026-12-02, sortie de proxy-metier) : fiche
-> trouvée → snapshot nom/prénom de la fiche + `ext_source='local'` ;
-> identité inconnue → 422 « Identité inconnue ». **Plus aucun réseau** — la
-> résolution est toujours disponible. Les champs client
+> trouvée **active** → snapshot nom/prénom de la fiche + `ext_source='local'` ;
+> fiche **désactivée** → 422 « Fiche désactivée » (follow-ups reviews 02/12 :
+> plus aucun rattachement sur une fiche inactive — la réactivation est la
+> voie) ; identité inconnue → 422 « Identité inconnue ». **Plus aucun réseau**
+> — la résolution est toujours disponible. Les champs client
 > `ext_nom`/`ext_prenom`, s'ils étaient envoyés, sont **ignorés** (le snapshot
 > n'est jamais accepté du client) — jamais de document rattaché à une
 > identité inconnue.
@@ -628,7 +630,7 @@ gardé). Un lot 100 % doublon → `items: []` sans erreur.
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue », « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité rattachée), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue », « Fiche désactivée » (rattachement vers une fiche inactive — follow-ups reviews 02/12), « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité rattachée), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**
@@ -824,7 +826,11 @@ PUT /api/persons/{id}
 
 **Réponse** `200 OK` — la fiche à jour. **Renommage** (nom/prénom changés) :
 les documents rattachés suivent (`ext_nom`/`ext_prenom`) et reçoivent chacun
-un job `sync` Meili — la recherche reste exacte.
+un job `sync` Meili — la recherche reste exacte ; **les suggestions `identity`
+existantes sont rafraîchies** (follow-ups reviews 02/12 : les copies
+nom/prénom des `matches` pointant vers la fiche affichent le nouveau nom —
+best-effort). `actif=false` retire la fiche du lookup par défaut (documents
+intacts) ; `actif=true` la réactive.
 
 | Code | Body (`{"detail": …}`) |
 |------|------------------------|
@@ -875,7 +881,10 @@ DELETE /api/persons/{id}
 **Rôle minimum** : seuil runtime `persons_crud` (défaut `manager`) — suppression dure, REFUSÉE si des documents
 sont rattachés (désactivation recommandée sinon).
 
-**Réponse** `204 No Content` — fiche supprimée (aucun document rattaché).
+**Réponse** `204 No Content` — fiche supprimée (aucun document rattaché) ;
+**les suggestions `identity` dont les `matches` contenaient la fiche sont
+purgées** (follow-ups reviews 02/12 : jamais de suggestion orpheline —
+best-effort).
 
 | Code | Body (`{"detail": …}`) |
 |------|------------------------|
@@ -885,15 +894,16 @@ sont rattachés (désactivation recommandée sinon).
 #### Rechercher une identité (lookup)
 
 ```http
-GET /api/persons/lookup?q=&kind=&limit=
+GET /api/persons/lookup?q=&kind=&limit=&actif=
 ```
 
 **Rôle minimum** : seuil runtime `persons_lookup` (**défaut `user`** — abaissé
 du manager historique par le design 2026-12-02 : la consultation est ouverte à
 tout utilisateur habilité) — recherche LOCALE (alimente le champ de
 recherche du formulaire d'upload) : ILIKE sur nom/prénom/dossier_ref, fiches
-**actives** seulement, tri nom/prénom. Toujours disponible (`degraded: false`
-constant — plus aucun repli réseau).
+**actives** par défaut (follow-ups reviews 02/12 : `actif=false` liste les
+**inactives uniquement** — la voie de réactivation), tri nom/prénom. Toujours
+disponible (`degraded: false` constant — plus aucun repli réseau).
 
 **Paramètres de requête**
 
@@ -902,6 +912,7 @@ constant — plus aucun repli réseau).
 | `q` | string | — | Requête (nom/prénom/dossier_ref) — **2 caractères minimum** (422 « Recherche trop courte (2 caractères minimum) » sinon) |
 | `kind` | string | — | Filtre optionnel : `client` \| `salarie` (422 « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » sinon) |
 | `limit` | int | 15 | 1..50 — borné silencieusement (cap 50) |
+| `actif` | bool | `true` | `true` (ou absent) = fiches **actives** seulement · `false` = fiches **inactives uniquement** (liste de réactivation) — suivi du toggle front « Afficher les inactives » |
 
 **Réponse** `200 OK` — forme historique conservée (`degraded` + `results`,
 clés camelCase épinglées) **plus `dossierRef`** ; les clés Philia sans colonne
@@ -1019,7 +1030,7 @@ corps JSON, **tous les champs optionnels** :
 |-------|------------|
 | `titre` | absent = inchangé · `null`/`""` interdit vide (422). **Task 3 (IA v2)** : présent → `aiMetaSuggested` repasse à `false` (le front n'envoie que les champs réellement modifiés) |
 | `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement. dates présentes → `aiMetaSuggested` à `false` |
-| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR LOCALE fail-closed (lecture `persons`, design 2026-12-02 — 422 « Identité inconnue » si id inconnu), snapshot `ext_nom`/`ext_prenom` rafraîchi + `ext_source='local'`. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type ». **Task 4 (design 2026-12-02)** : tout rattachement POSÉ (NULL→Some ou changement) purge la suggestion `identity` du document (best-effort) |
+| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR LOCALE fail-closed (lecture `persons`, design 2026-12-02 — 422 « Identité inconnue » si id inconnu, 422 « Fiche désactivée » si la fiche est inactive — follow-ups reviews 02/12), snapshot `ext_nom`/`ext_prenom` rafraîchi + `ext_source='local'`. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type ». **Task 4 (design 2026-12-02)** : tout rattachement POSÉ (NULL→Some ou changement) purge la suggestion `identity` du document (best-effort) |
 | `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL. Présent **et différent** de la valeur stockée → `aiMetaSuggested` à `false` |
 | `status` | 4 états (hors liste → 422 shape enum) |
 | `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |

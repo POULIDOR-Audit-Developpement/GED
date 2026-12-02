@@ -649,22 +649,28 @@ impl ResolvedIdentity {
 
 /// Résolution d'une identité LOCALE partagée upload + PUT (design
 /// 2026-12-02, ex-fail-closed proxy-metier) — lecture `persons` par id :
-/// 1) fiche trouvée → snapshot nom/prénom de la fiche ; 2) id inconnu →
-/// 422 « Identité inconnue ». Plus AUCUN réseau ni repli : la résolution
-/// est locale et toujours disponible. Les champs client ext_nom/ext_prenom
-/// ne sont JAMAIS lus.
+/// 1) fiche trouvée ET ACTIVE → snapshot nom/prénom de la fiche ; 2) fiche
+/// trouvée DÉSACTIVÉE → 422 « Fiche désactivée » (follow-ups reviews
+/// v0.24.0 : plus aucun rattachement sur une fiche inactive — la
+/// réactivation est la voie) ; 3) id inconnu → 422 « Identité inconnue ».
+/// Plus AUCUN réseau ni repli : la résolution est locale et toujours
+/// disponible. Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
 async fn resolve_identity_or_422(
     state: &AppState,
     ext_kind: &str,
     ext_id: &str,
 ) -> Result<ResolvedIdentity, Response> {
     match persons::get_person(&state.pool, ext_id).await {
-        Ok(Some(person)) => Ok(ResolvedIdentity {
+        Ok(Some(person)) if person.actif => Ok(ResolvedIdentity {
             ext_kind: ext_kind.to_string(),
             ext_id: ext_id.to_string(),
             ext_nom: person.nom,
             ext_prenom: Some(person.prenom),
         }),
+        Ok(Some(_)) => Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Fiche désactivée".to_string(),
+        )),
         Ok(None) => Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Identité inconnue".to_string(),
