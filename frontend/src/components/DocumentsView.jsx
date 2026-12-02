@@ -39,7 +39,7 @@ import PdfViewer from './PdfViewer.jsx'
 // supprimer, réessayer l'indexation (failed, manager+) ; partage FT Task 12.
 const NO_PROCESSING = new Map()
 
-export default function DocumentsView({ canWrite, searchSeed }) {
+export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
   const [filters, setFilters] = useState({}) // { q, type_id, sans_type, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
@@ -394,6 +394,10 @@ export default function DocumentsView({ canWrite, searchSeed }) {
           /* IA en direct : les ids des items créés alimentent la
              surveillance (polling ~2 s tant que l'IA y travaille). */
           onUploaded={handleUploaded}
+          /* Chip « Fiche » des résultats de recherche (design
+              2026-12-02-fiche-personne) : App route vers l'onglet
+              Personnes avec la fiche ouverte. */
+          onOpenFiche={onOpenFiche}
         />
       )}
 

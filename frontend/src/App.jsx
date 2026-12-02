@@ -4,6 +4,7 @@ import { LoginPrompt, MessageBanner, MessageArchive } from '@poulidor/hub-socle'
 import Header from '@poulidor/hub-socle/components/Header.jsx'
 import DashboardView from './components/DashboardView'
 import DocumentsView from './components/DocumentsView'
+import PersonsView from './components/PersonsView'
 import DeadlinesView from './components/DeadlinesView'
 import AdminView from './components/AdminView'
 
@@ -16,6 +17,14 @@ import AdminView from './components/AdminView'
 // rattachent aux identités proxy-metier à l'upload (PersonSearchField dans
 // DocumentUpload).
 //
+// Onglet « Personnes » (design 2026-12-02-fiche-personne, Task 3, spec
+// §5.2) : consultation clients/salariés, visible de tout utilisateur
+// authentifié (le serveur applique le seuil `persons_lookup` et son 403
+// s'affiche banalement). Entrée secondaire : la chip « Fiche » des
+// résultats PersonSearchField (dépôt, édition) — App route le seed
+// { person, nonce } vers la vue (fiche ouverte directe, miroir
+// documentsSeed).
+//
 // Rôles (socle useAuth.hasMinRole, hiérarchie viewer<user<manager<admin) :
 // - Admin : onglet visible ET accessible admin uniquement ;
 // - écriture (dépôt, actions documents) : manager+ ;
@@ -24,6 +33,7 @@ import AdminView from './components/AdminView'
 const TABS = [
   { id: 'dashboard', label: 'Tableau de bord' },
   { id: 'documents', label: 'Documents' },
+  { id: 'personnes', label: 'Personnes' },
   { id: 'deadlines', label: 'Échéances' },
   { id: 'admin', label: 'Admin', adminOnly: true },
 ]
@@ -38,6 +48,9 @@ function App() {
   // Seeds de recherche (recherche globale du dashboard → vue Documents) :
   // un nonce force la resynchronisation même à q identique.
   const [documentsSeed, setDocumentsSeed] = useState(null) // { filters, nonce }
+  // Seed fiche personne (chip « Fiche » de PersonSearchField → onglet
+  // Personnes, design 2026-12-02-fiche-personne) : même mécanisme de nonce.
+  const [personsSeed, setPersonsSeed] = useState(null) // { person, nonce }
 
   // Thème (contrat root.jsx du template de référence) : data-theme sur
   // <html> + persistance localStorage, bascule par le Header socle.
@@ -68,6 +81,13 @@ function App() {
   const openDocuments = (filters) => {
     setDocumentsSeed({ filters, nonce: Date.now() })
     setActiveTab('documents')
+  }
+  // Chip « Fiche » (spec §5.4) : navigation vers l'onglet Personnes avec
+  // la fiche ouverte — le seed survit au changement d'onglet (la vue le
+  // consomme au montage/effet, convention documentsSeed).
+  const openFiche = (person) => {
+    setPersonsSeed({ person, nonce: Date.now() })
+    setActiveTab('personnes')
   }
   // Lien échéance → document : bascule sur Documents pré-filtré (q = titre
   // du document — l'identité liée n'est plus un filtre, Task 9 : le filtre
@@ -126,7 +146,13 @@ function App() {
                 onOpenTab={setActiveTab}
               />
             ) : activeTab === 'documents' ? (
-              <DocumentsView canWrite={canWrite} searchSeed={documentsSeed} />
+              <DocumentsView
+                canWrite={canWrite}
+                searchSeed={documentsSeed}
+                onOpenFiche={openFiche}
+              />
+            ) : activeTab === 'personnes' ? (
+              <PersonsView seed={personsSeed} />
             ) : activeTab === 'deadlines' ? (
               <DeadlinesView onOpenDocument={openDocumentFromDeadline} />
             ) : (

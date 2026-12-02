@@ -40,6 +40,15 @@ import PersonSearchField from './PersonSearchField.jsx'
 // `type_id` disparaît de l'envoi. Les overrides devenues invalides après
 // un changement d'identité retombent sur « Type global » (sinon un type
 // hors options partirait au dépôt → 422 « Type incohérent »).
+//
+// v4 (Task 3, plan 2026-12-02-fiche-personne) : props `identity` (fiche
+// personne : {kind, extId, nom, prenom}) — « Déposer pour cette personne »
+// pré-remplit l'identité par le MÊME mécanisme que le mode version (prop →
+// état initial détachable). La prop est prioritaire APRÈS parentDocument
+// (les deux ne surviennent jamais ensemble) ; `onOpenFiche` est forwardée
+// à PersonSearchField (chip « Fiche », spec §5.4 — absente = chip non
+// rendue, rétro-compatible). L'état interne s'appelle selectedIdentity
+// (le nom `identity` est pris par la prop).
 const MAX_FILES = 1000
 const MAX_SIZE_BYTES = 50 * 1024 * 1024
 // Découpage des gros dépôts (design 2026-11-29-ged-upload-bulk) : sous-lots
@@ -50,25 +59,45 @@ const sizeLabel = `${Math.round(MAX_SIZE_BYTES / (1024 * 1024))} Mo`
 
 const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
 
-export default function DocumentUpload({ parentDocument = null, types = [], onClose, onUploaded, onViewDocument }) {
+export default function DocumentUpload({
+  parentDocument = null,
+  identity = null,
+  types = [],
+  onClose,
+  onUploaded,
+  onViewDocument,
+  onOpenFiche,
+}) {
   const [files, setFiles] = useState([])
   const [dragActive, setDragActive] = useState(false)
   const [localError, setLocalError] = useState(null)
   const inputRef = useRef(null)
 
-  // Identité choisie (lookup proxy-metier) : { kind, extId, nom, prenom }
-  // | null — document général si null. Avenant : identité du parent
-  // pré-remplie (v1 item : clés camelCase extKind/extId/extNom/extPrenom).
-  const [identity, setIdentity] = useState(() =>
-    parentDocument?.extKind && parentDocument?.extId
-      ? {
-          kind: parentDocument.extKind,
-          extId: parentDocument.extId,
-          nom: parentDocument.extNom ?? '',
-          prenom: parentDocument.extPrenom ?? '',
-        }
-      : null,
-  )
+  // Identité choisie (lookup via PersonSearchField, préremplissage
+  // parentDocument/version ou prop identity de la fiche) :
+  // { kind, extId, nom, prenom } | null — document général si null.
+  // Avenant : identité du parent pré-remplie (v1 item : clés camelCase
+  // extKind/extId/extNom/extPrenom). Fiche : prop {kind, extId, nom,
+  // prenom} (Task 3) — même mécanisme de pré-remplissage, détachable.
+  const [selectedIdentity, setSelectedIdentity] = useState(() => {
+    if (parentDocument?.extKind && parentDocument?.extId) {
+      return {
+        kind: parentDocument.extKind,
+        extId: parentDocument.extId,
+        nom: parentDocument.extNom ?? '',
+        prenom: parentDocument.extPrenom ?? '',
+      }
+    }
+    if (identity?.kind && identity?.extId) {
+      return {
+        kind: identity.kind,
+        extId: identity.extId,
+        nom: identity.nom ?? '',
+        prenom: identity.prenom ?? '',
+      }
+    }
+    return null
+  })
 
   const { upload, uploading, progress } = useDocumentUpload({
     invalidateKeys: [['documents']],
@@ -79,9 +108,11 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
       types.filter(
         (type) =>
           type.actif &&
-          (!identity || type.applies_to === 'both' || type.applies_to === identity.kind),
+          (!selectedIdentity ||
+            type.applies_to === 'both' ||
+            type.applies_to === selectedIdentity.kind),
       ),
-    [types, identity],
+    [types, selectedIdentity],
   )
 
   // Avenant/version (v2 Task 10, ruling 6) : parent prérempli → type du
@@ -154,7 +185,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
   // MIROIR v3 : les overrides par fichier suivent la même règle — toute
   // entrée devenue invalide retombe sur « Type global » ('').
   const changeIdentity = (next) => {
-    setIdentity(next)
+    setSelectedIdentity(next)
     const stillAllowed = (id) => {
       const type = types.find((item) => item.id === id)
       return Boolean(type && (type.applies_to === 'both' || type.applies_to === next?.kind))
@@ -226,7 +257,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
             ...(batch.length === 1 && titre.trim() ? { titre: titre.trim() } : {}),
             // Identité : ENSEMBLE ou absents (422 serveur sinon) — le snapshot
             // ext_nom/ext_prenom est résolu côté serveur, jamais transmis.
-            ...(identity ? { ext_kind: identity.kind, ext_id: identity.extId } : {}),
+            ...(selectedIdentity ? { ext_kind: selectedIdentity.kind, ext_id: selectedIdentity.extId } : {}),
             date_debut: dateDebut,
             date_fin: dateFin,
             notes: notes.trim(),
@@ -388,7 +419,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
 
           <div className="hub-field">
             <span className="hub-label">Identité liée (optionnel)</span>
-            {identity ? (
+            {selectedIdentity ? (
               <div
                 style={{
                   display: 'flex',
@@ -412,10 +443,10 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
                 >
                   <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
                   <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
-                    {[identity.nom, identity.prenom].filter(Boolean).join(' ')}
+                    {[selectedIdentity.nom, selectedIdentity.prenom].filter(Boolean).join(' ')}
                   </span>
                   <span className="hub-badge hub-badge--pill">
-                    {KIND_LABELS[identity.kind] ?? identity.kind}
+                    {KIND_LABELS[selectedIdentity.kind] ?? selectedIdentity.kind}
                   </span>
                 </span>
                 <button
@@ -431,7 +462,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
               </div>
             ) : (
               <>
-                <PersonSearchField onSelected={changeIdentity} />
+                <PersonSearchField onSelected={changeIdentity} onOpenFiche={onOpenFiche} />
                 <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
                   Sans identité liée, seuls les types « tous » sont acceptés (document général).
                 </p>
@@ -450,7 +481,7 @@ export default function DocumentUpload({ parentDocument = null, types = [], onCl
               {allowedTypes.map((type) => (
                 <option key={type.id} value={type.id}>
                   {type.libelle}
-                  {!identity &&
+                  {!selectedIdentity &&
                     (type.applies_to !== 'both'
                       ? ` (identité ${type.applies_to === 'client' ? 'cliente' : 'salarié'} requise)`
                       : '')}

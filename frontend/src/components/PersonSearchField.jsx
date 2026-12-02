@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Search, UserPlus } from 'lucide-react'
+import { Contact, Search, UserPlus } from 'lucide-react'
 import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
 import { formatDate } from '../lib/format.js'
 
@@ -27,6 +27,12 @@ import { formatDate } from '../lib/format.js'
 // préremplis depuis q, dossier_ref) → POST /api/persons → onSelected(fiche
 // créée) + invalidation ['persons'] (admin Personnes, Task 7). Aucun emoji :
 // icônes Lucide.
+//
+// Chip « Fiche » (design 2026-12-02-fiche-personne, Task 3, spec §5.4) :
+// chaque résultat gagne un bouton « Fiche » → callback optionnelle
+// `onOpenFiche(person)` — App route vers l'onglet Personnes avec la fiche
+// ouverte. Rétro-compatible : sans la prop, aucune chip rendue (les
+// appelants qui ne l'implémentent pas gardent leur comportement).
 
 const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
 
@@ -45,7 +51,7 @@ const splitQuery = (q) => {
   return { prenom: '', nom: q.trim() }
 }
 
-export default function PersonSearchField({ onSelected }) {
+export default function PersonSearchField({ onSelected, onOpenFiche }) {
   const [qInput, setQInput] = useState('')
   const [kind, setKind] = useState('')
   // Mini-formulaire de création inline (0 résultat) : null = fermé.
@@ -160,11 +166,14 @@ export default function PersonSearchField({ onSelected }) {
       {results.length > 0 && (
         <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
           {results.map((result) => (
-            <li key={`${result.kind}:${result.extId}`}>
+            <li
+              key={`${result.kind}:${result.extId}`}
+              style={{ display: 'flex', gap: 'var(--hub-space-2)', alignItems: 'center' }}
+            >
               <button
                 type="button"
                 className="hub-button hub-button-secondary"
-                style={{ width: '100%', justifyContent: 'flex-start', textAlign: 'left' }}
+                style={{ flex: 1, justifyContent: 'flex-start', textAlign: 'left' }}
                 onClick={() =>
                   onSelected({
                     kind: result.kind,
@@ -221,6 +230,28 @@ export default function PersonSearchField({ onSelected }) {
                   )}
                 </span>
               </button>
+              {onOpenFiche && (
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() =>
+                    onOpenFiche({
+                      kind: result.kind,
+                      extId: result.extId,
+                      nom: result.nom,
+                      prenom: result.prenom,
+                      dossierRef: result.dossierRef ?? null,
+                    })
+                  }
+                  title="Ouvrir la fiche de la personne"
+                  aria-label={`Ouvrir la fiche de ${[result.nom, result.prenom].filter(Boolean).join(' ')}`}
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                    <Contact size={14} className="hub-icon" aria-hidden="true" />
+                    Fiche
+                  </span>
+                </button>
+              )}
             </li>
           ))}
         </ul>
