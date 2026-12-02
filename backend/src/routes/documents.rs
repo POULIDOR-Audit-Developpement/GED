@@ -65,7 +65,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::CONTENT_DISPOSITION;
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
@@ -146,7 +146,8 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
     // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
     // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
     // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
-    // sur `/{id}`), détail, download.
+    // sur `/{id}`), détail, versions, suggestions IA (Task 4, design
+    // 2026-12-02 : lecture = consultation), download.
     let read = Router::new()
         .route("/api/documents", get(list_documents))
         .route("/api/documents/stats", get(documents_stats))
@@ -154,9 +155,11 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         .route("/api/documents/search", get(search_documents))
         .route("/api/documents/{id}", get(document_detail))
         .route("/api/documents/{id}/versions", get(document_versions))
+        .route("/api/documents/{id}/suggestions", get(document_suggestions))
         .route("/api/documents/{id}/download", get(download_document))
         .route_layer(Extension(require_role(RoleLevel::USER)));
-    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire.
+    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire +
+    // « ignorer » une suggestion IA (Task 4, design 2026-12-02).
     let write = Router::new()
         .route("/api/documents", post(upload_documents))
         .route(
@@ -166,6 +169,10 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         .route("/api/documents/{id}/reindex", post(reindex_document))
         .route("/api/documents/{id}/analyze", post(analyze_document))
         .route("/api/documents/{id}/status", patch(patch_status))
+        .route(
+            "/api/documents/{id}/suggestions/{kind}",
+            delete(delete_document_suggestion),
+        )
         .route_layer(Extension(require_role(RoleLevel::MANAGER)))
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
@@ -2482,6 +2489,26 @@ async fn update_document(
         return db_error("Mise à jour document", err);
     }
 
+    // Purge de la suggestion identity (Task 4, design 2026-12-02 §5.2 —
+    // Review Focus 4) : tout rattachement qui POSE une identité (`Some(Some)
+    // — ext_id NULL→Some OU changement) rend la suggestion obsolète, la
+    // carte ne doit plus proposer un choix déjà tranché. Un détachement
+    // (`Some(None)`) ne purge PAS : le document redevient rattachable, la
+    // suggestion y retrouve son usage. Best-effort : un échec est loggé et
+    // le rattachement RÉUSSIT quand même (le rattachement reste la source de
+    // vérité ; la ligne est en CASCADE sur le document).
+    if matches!(&new_ext, Some(Some(_))) {
+        if let Err(err) = sqlx::query(
+            "DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'",
+        )
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            warn!("⚠️ Purge suggestion identity ({doc_id}) : {err}");
+        }
+    }
+
     // Events IA (design 2026-11-29-ged-ia-dashboard) : tracé UNIQUEMENT si
     // le doc portait une suggestion active ET que le PUT touche le type
     // (dual_option : absent = inchangé = aucun event). accepted = même type
@@ -3002,6 +3029,129 @@ async fn document_detail(
         };
     item["text_content"] = json!(preview);
     Json(item).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Suggestions IA d'un document (Task 4, design 2026-12-02-ged-identites-
+// locales §5.2) — GET (user, consultation) / DELETE {kind} (manager,
+// « ignorer ») : la carte UI identité lit `ai_suggestions`, aucune route ne
+// le faisait (builder check). RGPD : `result` ne contient que des identités
+// détectées (nom/prénom), jamais de contenu du document — contrat d'écriture
+// des jobs IA (migration 012 + 017).
+// ---------------------------------------------------------------------------
+
+/// Kinds de suggestion (CHECK `ai_suggestions_kind_check`, migration 017).
+const SUGGESTION_KINDS: [&str; 3] = ["classify", "meta", "identity"];
+
+/// GET /api/documents/{id}/suggestions — TOUTES les suggestions du document
+/// (tous kinds confondus), `created_at DESC` (la plus récente d'abord — un
+/// document n'a normalement qu'une suggestion identity, l'écrasement étant
+/// fait par store_suggestion). Shape `[{kind, result, createdAt(RFC3339)}]`
+/// (tableau nu, camelCase épinglé). Miroir `document_detail` : 404
+/// absent/soft-deleted puis 403 hors habilitations.
+async fn document_suggestions(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let found = sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let type_id = match found {
+        Ok(Some((type_id,))) => type_id,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document (suggestions)", err),
+    };
+    // Cloisonnement (miroir document_detail : GET direct hors domaine → 403).
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        type_id.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
+
+    let rows = sqlx::query_as::<_, (String, Value, chrono::DateTime<Utc>)>(
+        "SELECT kind, result, created_at FROM ai_suggestions \
+         WHERE document_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(&doc_id)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => Json(json!(rows
+            .iter()
+            .map(|(kind, result, created_at)| json!({
+                "kind": kind,
+                "result": result,
+                "createdAt": created_at.to_rfc3339(),
+            }))
+            .collect::<Vec<_>>()))
+        .into_response(),
+        Err(err) => db_error("Lecture suggestions", err),
+    }
+}
+
+/// DELETE /api/documents/{id}/suggestions/{kind} — « Ignorer » une
+/// suggestion : supprime la ligne `ai_suggestions` (document, kind). kind
+/// hors enum → 422 (validation AVANT tout accès DB, miroir patch_status) ;
+/// document inconnu → 404 ; aucune suggestion de ce kind → 404. 204 sans
+/// corps.
+async fn delete_document_suggestion(
+    State(state): State<Arc<AppState>>,
+    Path((doc_id, kind)): Path<(String, String)>,
+    guard: RoleGuard,
+) -> Response {
+    if !SUGGESTION_KINDS.contains(&kind.as_str()) {
+        return detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Kind invalide : classify, meta ou identity attendu".to_string(),
+        );
+    }
+    // Miroir download/PUT/PATCH : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) avant toute écriture.
+    let found = sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let type_id = match found {
+        Ok(Some((type_id,))) => type_id,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document (suggestion)", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        type_id.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
+
+    let deleted =
+        sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
+            .bind(&doc_id)
+            .bind(&kind)
+            .execute(&state.pool)
+            .await;
+    match deleted {
+        Ok(result) if result.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => detail_response(
+            StatusCode::NOT_FOUND,
+            "Suggestion introuvable".to_string(),
+        ),
+        Err(err) => db_error("Suppression suggestion", err),
+    }
 }
 
 // ---------------------------------------------------------------------------

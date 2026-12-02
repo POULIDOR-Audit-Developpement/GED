@@ -975,7 +975,7 @@ PUT /api/documents/{id}
 |-------|------------|
 | `titre` | absent = inchangé · `null`/`""` interdit vide (422). **Task 3 (IA v2)** : présent → `aiMetaSuggested` repasse à `false` (le front n'envoie que les champs réellement modifiés) |
 | `date_debut`, `date_fin`, `notes`, `type_id` | absent = inchangé · `null` = remis à NULL · valeur = remplacement. dates présentes → `aiMetaSuggested` à `false` |
-| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR LOCALE fail-closed (lecture `persons`, design 2026-12-02 — 422 « Identité inconnue » si id inconnu), snapshot `ext_nom`/`ext_prenom` rafraîchi + `ext_source='local'`. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type » |
+| `ext_kind` + `ext_id` | **Task 2 (design 2026-11-29)** : rattachement identité MODIFIABLE — absents = inchangé · les deux `null` = détachement (document général, CHECK tout-ou-rien) · les deux fournis = rattachement/changement, résolution SERVEUR LOCALE fail-closed (lecture `persons`, design 2026-12-02 — 422 « Identité inconnue » si id inconnu), snapshot `ext_nom`/`ext_prenom` rafraîchi + `ext_source='local'`. **Un seul des deux → 422 « ensemble »**. La cohérence `applies_to`/kind est re-validée sur le kind EFFECTIF : type existant devenu incohérent sans `type_id` fourni → 422 « Type incohérent avec la nouvelle identité — changez aussi le type ». **Task 4 (design 2026-12-02)** : tout rattachement POSÉ (NULL→Some ou changement) purge la suggestion `identity` du document (best-effort) |
 | `metadata` | objet JSON **revalidé** (profondeur/clés/taille → 422) ; `null` remet à NULL. Présent **et différent** de la valeur stockée → `aiMetaSuggested` à `false` |
 | `status` | 4 états (hors liste → 422 shape enum) |
 | `retention_until` | date **future stricte** (aujourd'hui ou passé → 422 « retention_until doit être une date future ») ; `null` retire la prolongation |
@@ -1080,6 +1080,56 @@ découverte M2M → `409` immédiat, aucun job classify/meta planifié (le job
 planifiée"` en mode `meta`.)
 
 **Erreurs possibles** : `404` · `403` · `409`.
+
+### Suggestions IA d'un document
+
+```http
+GET /api/documents/{id}/suggestions
+```
+
+**Rôle minimum** : `user` — toutes les suggestions IA du document (tous kinds
+confondus), triées `created_at` DESC (la plus récente d'abord). La carte UI
+identité s'en sert (design 2026-12-02 : aucune route ne lisait `ai_suggestions`).
+
+**Réponse** `200 OK` : tableau nu — vide si aucune suggestion.
+
+```json
+[
+  {
+    "kind": "identity",
+    "result": { "candidate": { "nom": "Lefevre", "prenom": "Julien" } },
+    "createdAt": "2026-12-02T10:30:00+00:00"
+  }
+]
+```
+
+> `result` est le JSON posé par le job IA : identités détectées UNIQUEMENT
+> (RGPD — jamais de contenu du document). `kind: "identity"` porte soit
+> `{matches:[…]}` (homonymes — l'humain choisit), soit `{candidate:{nom,
+> prenom}}` (identité inconnue détectée par doc-ia — l'UI propose « Créer »,
+> confirmation humaine obligatoire).
+
+**Erreurs possibles** : `404` document introuvable/supprimé · `403` hors
+domaine (miroir détail/download).
+
+```http
+DELETE /api/documents/{id}/suggestions/{kind}
+```
+
+**Rôle minimum** : `manager` — « Ignorer » une suggestion : supprime la ligne
+`ai_suggestions` (document, kind). `kind` ∈ `classify` | `meta` | `identity`
+(422 « Kind invalide : classify, meta ou identity attendu » sinon).
+
+**Réponse** `204 No Content` (corps vide).
+
+**Erreurs possibles** : `404` document introuvable **ou** aucune suggestion de
+ce kind · `403` hors domaine · `422` kind hors enum.
+
+> **Purge au rattachement** : un PUT qui **pose** une identité (`ext_kind`+
+> `ext_id` fournis — NULL→Some ou changement) supprime la suggestion
+> `identity` du document (best-effort — Review Focus 4 : jamais de suggestion
+> fantôme après un choix tranché). Un détachement (`ext_*` à `null`) ne purge
+> pas.
 
 ### Échéances de contrats
 
