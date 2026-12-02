@@ -1,3 +1,26 @@
+## [0.26.0] - 3 décembre 2026
+
+### ⚡ Modale de dépôt : file d'attente lisible + raccourcis de dates
+
+- **Badges par fichier dans la file d'attente** (design 2026-12-02-modale-depot-ergonomie) :
+  badge d'extension par famille (PDF, DOC/DOCX/ODT/RTF, XLS/XLSX/CSV/ODS, images, inconnu =
+  neutre) + badge « Non typé » quand aucun type effectif ne s'applique au fichier — miroir
+  exact de la règle d'envoi `type_ids` (override par fichier, sinon type global) ; les
+  dotfiles (`.DS_Store`, `.env`) n'affichent aucun badge (point initial ≠ extension,
+  convention `path.extname`). Helpers purs dans `lib/format.js` (`extensionFamily`,
+  `extensionLabel`) couverts par assertions node
+- **En-tête de file d'attente** : compteur « N fichiers · volume total » (formatBytes fr-FR)
+  + bouton « Tout vider » (vide la liste ET les overrides de type, immuable, désactivé
+  pendant l'envoi)
+- **Raccourcis de dates** : « Aujourd'hui » sur Date de début ; « +1 an » sur Échéance
+  (base = date de début si renseignée, sinon aujourd'hui ; clamp 29/02 → 28/02 via
+  `plusOneYearISO` dans `lib/format.js`) ; boutons hors des `<label>` (a11y : `htmlFor` +
+  `id`), désactivés pendant l'envoi
+- **CSS tokens uniquement** : variants `--hub-color-*-soft` (dark mode automatique), classes
+  `ged-file-badge--{pdf,doc,xls,image}`, `ged-upload-queue-head`, `ged-upload-file-line`,
+  `ged-date-shortcuts` ; hook d'upload et contrat FormData inchangés (front only, revue de
+  branche : miroir `type_ids` vérifié identique à la ligne d'envoi)
+
 ## [0.25.0] - 2 décembre 2026
 
 ### ⚡ Follow-ups reviews : réactivation des fiches + IA sur documents scannés
