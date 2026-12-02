@@ -7,6 +7,7 @@ import {
   registerUploaded,
 } from '../lib/aiLive.js'
 import { isRetentionWarning } from '../lib/format.js'
+import useThresholds, { atLeast } from '../hooks/useThresholds.js'
 import { useAiProgress } from '../hooks/useAiProgress.js'
 import { useDocumentActions } from '../hooks/useDocumentActions.js'
 import BadgeFilter from './BadgeFilter.jsx'
@@ -40,6 +41,15 @@ import PdfViewer from './PdfViewer.jsx'
 const NO_PROCESSING = new Map()
 
 export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
+  const { getAppRole } = useAuth()
+  const thresholds = useThresholds()
+  // Dépôt général : gate sur le seuil RUNTIME `documents_upload` (défaut
+  // user — design 2026-12-02-fiche-personne), miroir PersonFiche : sans
+  // ça, un user n'avait AUCUN bouton Déposer ici alors que la fiche lui
+  // en offre un (review wave finale #1). `canWrite` (manager) reste la
+  // gate des actions de LIGNE (édition/archivage/suppression — seuil
+  // `documents_edit`/fixes manager, hors périmètre).
+  const canUpload = atLeast(getAppRole(), thresholds?.documents_upload)
   const [filters, setFilters] = useState({}) // { q, type_id, sans_type, domain, status, ext_kind, retention_warning }
   const [qInput, setQInput] = useState('')
   const [page, setPage] = useState(1)
@@ -294,7 +304,7 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
               Recherche dégradée
             </span>
           )}
-          {canWrite && (
+          {canUpload && (
             <button type="button" className="hub-button" onClick={() => setUploadOpen(true)}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
                 <UploadCloud size={16} /> Déposer
