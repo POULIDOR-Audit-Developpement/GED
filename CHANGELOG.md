@@ -1,3 +1,33 @@
+## [0.25.0] - 2 décembre 2026
+
+### ⚡ Follow-ups reviews : réactivation des fiches + IA sur documents scannés
+
+- **Réactivation des fiches désactivées** (gap produit v0.24) : lookup `?actif=false` →
+  inactives uniquement ; Admin → Personnes : toggle « Afficher les inactives » (badge gris,
+  éditer/supprimer conservés) + bouton **Activer** (réactivation directe, payload complet
+  retranscrit via le rechargement notes-safe) ; attach sur fiche désactivée → 422 « Fiche
+  désactivée » (upload et PUT)
+- **IA sur documents scannés** (OCR raté/vide) : le job `identity` ne saute plus
+  silencieusement — le **candidat doc-ia est tenté** (le service lit le fichier lui-même,
+  mêmes garde-fous/gate, best-effort total) ; wording du 409 analyze conditionnel sur les
+  DEUX branches (désactivé **et** indisponible : « rattachement local planifié si applicable »
+  quand le job identity est enfilé)
+- **Suggestions IA cohérentes** : purge au DELETE d'une fiche (plus de match orphelin),
+  rafraîchissement des copies nom/prénom au renommage (plus de carte à l'ancien nom)
+- **Sécurité/robustesse** : bypass service account dans `check_threshold` (miroir
+  `allowed_domains`) ; suppression de fiche transactionnelle (plus de fenêtre TOCTOU) ;
+  `DefaultBodyLimit` explicite sur `write_manager`
+- **UX front** : isPending par ligne (plus de gel global), soumission Entrée dans le dialog
+  d'édition, chip Documents avec état d'erreur, ordre nom/prénom aligné, `hub-icon` sur les
+  icônes d'action, docstring useThresholds à jour, invalidation `['persons-lookup']` +
+  reset du formulaire inline
+- **Complète la v0.24.0** : ramène la vague finale manquante au merge (Déponer gouverné par
+  le seuil `documents_upload`, `GET /api/thresholds` ouvert au viewer, trace des écritures de
+  seuils + invalidation `['person']`)
+- Tests : garde-fous candidat (vide, >80, status≠done), pin « 1re extraction », pin 401,
+  keyset×ext_id 3 pages, réactivation/scanned/suggestions épinglés ; libellés « inactives
+  uniquement (liste de réactivation) » fidèles au contrat
+
 ## [0.24.0] - 2 décembre 2026
 
 ### ⚡ Fiche personne (consultation) + seuils de rôles configurables
