@@ -196,21 +196,27 @@ pub async fn active_persons(pool: &PgPool, kind: Option<&str>) -> Result<Vec<Per
 /// valeur stockée diffère sont touchés), et CHACUN reçoit un job `sync`
 /// Meili (INSERT brut, best-effort loggé — le nom est déjà en base, l'échec
 /// ne fait que retarder le push). Retourne le NOMBRE de documents touchés.
+///
+/// Filtre sur `ext_id` SEUL (review fix 1) : ext_id est l'id de la fiche
+/// `persons` (VARCHAR(36) uuid4, PRIMARY KEY — unique à travers les kinds),
+/// et le kind n'est PAS propagé aux documents : un PUT qui change le kind
+/// laisse les documents sur leur `ext_kind` d'origine, et un filtre
+/// `AND ext_kind = …` (avec le kind de la fiche) muetterait — ni
+/// renommage propagé, ni job sync. Même muet dans un PUT ULTÉRIEUR de
+/// renommage seul (ext_kind document ≠ kind fiche depuis le premier PUT).
 pub async fn propagate_rename(
     pool: &PgPool,
     id: &str,
-    kind: &str,
     nom: &str,
     prenom: &str,
 ) -> Result<u64, sqlx::Error> {
     let document_ids: Vec<String> = sqlx::query_scalar(
-        "UPDATE documents SET ext_nom = $3, ext_prenom = $4, updated_at = NOW() \
-         WHERE ext_id = $1 AND ext_kind = $2 AND deleted_at IS NULL \
-         AND (ext_nom IS DISTINCT FROM $3 OR ext_prenom IS DISTINCT FROM $4) \
+        "UPDATE documents SET ext_nom = $2, ext_prenom = $3, updated_at = NOW() \
+         WHERE ext_id = $1 AND deleted_at IS NULL \
+         AND (ext_nom IS DISTINCT FROM $2 OR ext_prenom IS DISTINCT FROM $3) \
          RETURNING id",
     )
     .bind(id)
-    .bind(kind)
     .bind(nom)
     .bind(prenom)
     .fetch_all(pool)

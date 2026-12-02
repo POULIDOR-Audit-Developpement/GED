@@ -293,18 +293,15 @@ async fn persons_update(
         }
         Err(err) => return db_error("Modification fiche identité", err),
     };
-    // Renommage → propagation (snapshot documents + jobs sync). L'échec est
-    // une 500 : la fiche est déjà renommée (source de vérité), le client
-    // doit savoir que les documents n'ont pas suivi.
+    // Renommage → propagation (snapshot documents + jobs sync). Le filtre
+    // est ext_id seul : le kind n'est pas propagé aux documents (voir
+    // persons::propagate_rename). L'échec est une 500 : la fiche est déjà
+    // renommée (source de vérité), le client doit savoir que les documents
+    // n'ont pas suivi.
     if updated.nom != existing.nom || updated.prenom != existing.prenom {
-        if let Err(err) = persons::propagate_rename(
-            &state.pool,
-            &updated.id,
-            &updated.kind,
-            &updated.nom,
-            &updated.prenom,
-        )
-        .await
+        if let Err(err) =
+            persons::propagate_rename(&state.pool, &updated.id, &updated.nom, &updated.prenom)
+                .await
         {
             return db_error("Propagation renommage identité", err);
         }

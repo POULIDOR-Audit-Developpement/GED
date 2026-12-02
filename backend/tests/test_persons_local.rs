@@ -457,6 +457,112 @@ async fn renaming_person_propagates_and_schedules_sync() {
     ctx.teardown().await;
 }
 
+/// Review fix 1 (round 1) : un PUT qui change LE KIND ET le nom doit
+/// quand même propager le renommage aux documents rattachés. Les documents
+/// gardent leur `ext_kind` d'origine (le kind n'est PAS propagé) — une
+/// propagation filtrée sur `ext_kind` muetterait : le filtre correct est
+/// `ext_id` seul (id uuid4, PK de persons : unique à travers les kinds).
+#[tokio::test]
+async fn renaming_with_kind_change_still_propagates() {
+    let Some(ctx) = mount().await else { return };
+
+    // Fiche cliente + document rattaché SOUS LE KIND CLIENT.
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "MARTIN", "prenom": "Claire"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let person_id = body["id"].as_str().expect("id").to_string();
+    let doc_id = upload_attached(&ctx, "client", &person_id).await;
+
+    // PUT #1 : kind client→salarie ET correction du nom DANS LE MÊME PUT.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/persons/{person_id}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "kind": "salarie",
+                "nom": "MARTIN-Laure",
+                "prenom": "Claire",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT kind+nom : {body}");
+    assert_eq!(body["kind"], "salarie", "{body}");
+
+    // Le document suit (ext_nom/ext_prenom) même si son ext_kind reste
+    // 'client' (le kind n'est pas propagé — sémantique assumée).
+    let (ext_kind, ext_nom, ext_prenom): (Option<String>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT ext_kind, ext_nom, ext_prenom FROM documents WHERE id = $1",
+        )
+        .bind(&doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture document");
+    assert_eq!(ext_kind.as_deref(), Some("client"), "kind du document inchangé");
+    assert_eq!(
+        (ext_nom.as_deref(), ext_prenom.as_deref()),
+        (Some("MARTIN-Laure"), Some("Claire")),
+        "propagation du renommage malgré le changement de kind"
+    );
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture jobs");
+    assert!(sync_jobs >= 1, "≥ 1 job sync après le PUT kind+nom : {sync_jobs}");
+
+    // PUT #2 (SUIVANT, sans changement de kind) : un second renommage
+    // propage ENCORE — les documents portent toujours ext_kind='client'
+    // alors que la fiche est désormais 'salarie' : un filtre ext_kind
+    // muetterait aussi dans ce cas cross-PUT.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/persons/{person_id}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "kind": "salarie",
+                "nom": "MARTIN-Roche",
+                "prenom": "Claire",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "PUT renommage suivant : {body}");
+    let (ext_nom, ext_prenom): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT ext_nom, ext_prenom FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture document");
+    assert_eq!(
+        (ext_nom.as_deref(), ext_prenom.as_deref()),
+        (Some("MARTIN-Roche"), Some("Claire")),
+        "propagation cross-PUT (ext_kind document ≠ kind fiche)"
+    );
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture jobs");
+    assert!(sync_jobs >= 2, "≥ 2 jobs sync après les deux renommages : {sync_jobs}");
+
+    ctx.teardown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Migration 017 — état FINAL après toutes les migrations
 // ---------------------------------------------------------------------------
