@@ -5,13 +5,14 @@
 // gestion des identités locales clients/salariés, miroir de l'onglet
 // Habilitations (AdminView) : recherche lookup debouncée (300 ms, min
 // 2 caractères — le backend 422 en dessous, miroir PersonSearchField),
-// tableau hub-table (nom/prénom, badge kind, dossier_ref, toggle actif,
-// éditer, supprimer via ConfirmDialog).
+// tableau hub-table (nom/prénom, badge kind, dossier_ref, toggle actif via
+// ConfirmDialog, éditer, supprimer via ConfirmDialog).
 //
 // Contrats (backend stable, routes/persons.rs) :
-// - lookup → fiches ACTIVES seulement : désactiver une fiche la fait
-//   disparaître de cette liste ET de toutes les recherches (comportement
-//   voulu, spec §5.4) ; la réactivation n'est pas exposée dans l'UI v1
+// - lookup → fiches ACTIVES seulement : désactiver une fiche (ConfirmDialog
+//   préalable — irréversible via l'UI) la fait disparaître de cette liste ET
+//   de toutes les recherches (comportement voulu, spec §5.4) ; la
+//   réactivation n'est pas exposée dans l'UI v1
 //   (aucune route de liste des inactives) ;
 // - PUT = remplacement complet {kind, nom, prenom, dossierRef?, notes?,
 //   actif?} : `notes` n'est pas exposé par le lookup (clés épinglées) —
@@ -161,6 +162,9 @@ export default function PersonsAdmin() {
 
   const [editing, setEditing] = useState(null)
   const [toDelete, setToDelete] = useState(null)
+  // Désactivation : confirmation préalable — irréversible via l'UI (lookup =
+  // actives only, aucune liste des inactives), on ne décoche pas à l'aveugle.
+  const [toDeactivate, setToDeactivate] = useState(null)
 
   return (
     <section className="hub-panel hub-panel--padded">
@@ -240,26 +244,15 @@ export default function PersonsAdmin() {
                   <td>{person.dossierRef || <span style={{ color: 'var(--hub-color-muted)' }}>—</span>}</td>
                   <td>
                     {/* Toggle actif : le lookup ne liste QUE les actives —
-                        décocher désactive (disparaît de la liste et des
-                        recherches, documents rattachés conservés). Un seul
-                        sens possible depuis cette vue. */}
+                        décocher ouvre la confirmation de désactivation (la
+                        fiche disparaît ensuite de la liste et des
+                        recherches, documents rattachés conservés). */}
                     <label className="hub-switch">
                       <input
                         type="checkbox"
                         checked
                         disabled={deactivatePerson.isPending}
-                        onChange={() =>
-                          deactivatePerson.mutate({
-                            id: person.extId,
-                            body: {
-                              kind: person.kind,
-                              nom: person.nom,
-                              prenom: person.prenom,
-                              dossierRef: person.dossierRef || undefined,
-                              actif: false,
-                            },
-                          })
-                        }
+                        onChange={() => setToDeactivate(person)}
                         aria-label={`Désactiver la fiche ${[person.nom, person.prenom].filter(Boolean).join(' ')}`}
                       />
                       <span className="text-muted text-xs">Oui</span>
@@ -314,6 +307,35 @@ export default function PersonsAdmin() {
           Suppression définitive de la fiche. Si des documents y sont rattachés, le serveur la
           refusera (« Impossible : N document(s) rattaché(s) à cette personne ») — désactivez-la
           alors plutôt (toggle ci-dessus).
+        </p>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={Boolean(toDeactivate)}
+        title={`Désactiver « ${toDeactivate ? [toDeactivate.prenom, toDeactivate.nom].filter(Boolean).join(' ') : ''} » ?`}
+        confirmLabel="Désactiver"
+        pending={deactivatePerson.isPending}
+        onClose={() => setToDeactivate(null)}
+        onConfirm={() => {
+          if (!toDeactivate) return
+          deactivatePerson.mutate(
+            {
+              id: toDeactivate.extId,
+              body: {
+                kind: toDeactivate.kind,
+                nom: toDeactivate.nom,
+                prenom: toDeactivate.prenom,
+                dossierRef: toDeactivate.dossierRef || undefined,
+                actif: false,
+              },
+            },
+            { onSettled: () => setToDeactivate(null) },
+          )
+        }}
+      >
+        <p>
+          Les documents rattachés conservent leur rattachement, mais la personne n'apparaîtra plus
+          dans la recherche.
         </p>
       </ConfirmDialog>
     </section>
