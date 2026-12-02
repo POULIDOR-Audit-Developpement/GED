@@ -362,6 +362,15 @@ export default function PersonFiche({ person, onBack }) {
             Impossible de charger la fiche : {ficheQuery.error.message}
           </div>
         )}
+        {/* Erreur de désactivation AFFICHÉE HORS dialog : onSettled ferme
+            le ConfirmDialog même en échec et ConfirmDialog démonte ses
+            children à open=false — un banner in-dialog serait avalé
+            (review Important #1, miroir PersonsAdmin). */}
+        {deactivatePerson.error && (
+          <div className="hub-alert hub-alert-danger" role="alert">
+            {deactivatePerson.error.message}
+          </div>
+        )}
       </section>
 
       {/* Documents rattachés */}
@@ -490,11 +499,6 @@ export default function PersonFiche({ person, onBack }) {
           Les documents rattachés conservent leur rattachement, mais la personne n'apparaîtra plus
           dans la recherche.
         </p>
-        {deactivatePerson.error && (
-          <div className="hub-alert hub-alert-danger" role="alert">
-            {deactivatePerson.error.message}
-          </div>
-        )}
       </ConfirmDialog>
     </div>
   )
