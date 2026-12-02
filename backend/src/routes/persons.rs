@@ -39,7 +39,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -69,7 +69,10 @@ pub fn persons_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/persons/lookup", get(persons_lookup))
         .route("/api/persons", axum::routing::post(persons_create))
-        .route("/api/persons/{id}", put(persons_update).delete(persons_delete))
+        .route(
+            "/api/persons/{id}",
+            get(persons_detail).put(persons_update).delete(persons_delete),
+        )
         .route_layer(Extension(require_role(RoleLevel::VIEWER)))
         .with_state(state)
 }
@@ -285,6 +288,56 @@ async fn persons_create(
         Ok(person) => (StatusCode::CREATED, Json(person_item(&person))).into_response(),
         Err(err) => db_error("Création fiche identité", err),
     }
+}
+
+/// GET /api/persons/{id} — FICHE complète (design 2026-12-02-fiche-personne,
+/// Task 2) : même payload camelCase que POST/PUT MOINS `notes` si le rôle de
+/// l'appelant est < seuil `persons_crud` (défaut manager) — la clé est
+/// ABSENTE du payload (pas `null`), ruling 02/12 : texte libre
+/// potentiellement sensible, la consultation (seuil `persons_lookup`) n'est
+/// pas la gestion (seuil `persons_crud`). 404 « Personne introuvable ».
+async fn persons_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Gate dynamique (seuil persons_lookup, défaut user) — la même porte
+    // que la recherche : consultation ouverte à tout utilisateur habilité.
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_LOOKUP,
+    )
+    .await
+    {
+        return response;
+    }
+    let person = match persons::get_person(&state.pool, &id).await {
+        Ok(Some(person)) => person,
+        Ok(None) => {
+            return detail_response(
+                StatusCode::NOT_FOUND,
+                "Personne introuvable".to_string(),
+            )
+        }
+        Err(err) => return db_error("Lecture fiche identité", err),
+    };
+    // Filtre notes : rôle appelant ≥ seuil EFFECTIF persons_crud (dynamique
+    // — un abaissement du seuil ouvre les notes au même titre que le CRUD).
+    let crud_min = match thresholds::min_role(&state.pool, thresholds::TH_CRUD).await {
+        Ok(min) => min,
+        Err(err) => return db_error("Lecture seuil persons_crud", err),
+    };
+    let show_notes =
+        guard.payload().get_app_role_level(&state.cfg.app_slug) >= crud_min.level();
+    let mut item = person_item(&person);
+    if !show_notes {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("notes");
+        }
+    }
+    Json(item).into_response()
 }
 
 /// PUT /api/persons/{id} — modification (kind/nom/prénom/dossierRef/notes +

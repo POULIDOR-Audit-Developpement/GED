@@ -831,6 +831,41 @@ un job `sync` Meili — la recherche reste exacte.
 | `404` | « Personne introuvable » |
 | `422` | « Kind invalide : … » · « Nom requis » · « Prénom requis » |
 
+#### Consulter une fiche
+
+```http
+GET /api/persons/{id}
+```
+
+**Rôle minimum** : seuil runtime `persons_lookup` (**défaut `user`** — même
+porte que la recherche : la consultation est ouverte à tout utilisateur
+habilité).
+
+**Réponse** `200 OK` — la fiche complète (clés camelCase, miroir POST/PUT).
+**`notes` est OMISE du payload** (clé absente, pas `null`) si le rôle de
+l'appelant est **< seuil `persons_crud`** (défaut `manager`) — texte libre
+potentiellement sensible : la consultation n'est pas la gestion.
+
+```json
+{
+  "id": "0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f",
+  "kind": "client",
+  "nom": "Martin",
+  "prenom": "Claire",
+  "dossierRef": "D-2026-042",
+  "actif": true,
+  "createdAt": "2026-12-02T09:00:00+00:00",
+  "updatedAt": "2026-12-02T09:00:00+00:00"
+}
+```
+
+(le payload du manager porte en plus `"notes": "…"` — 9 clés.)
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `403` | « Rôle insuffisant. Requis: {seuil}, Actuel: {rôle} » (byte-exact hub-client — seuil courant `persons_lookup`) |
+| `404` | « Personne introuvable » |
+
 #### Supprimer une fiche (dure)
 
 ```http
