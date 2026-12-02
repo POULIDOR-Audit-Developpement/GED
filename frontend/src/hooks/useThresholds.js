@@ -2,8 +2,10 @@
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 // Seuils de rôles RUNTIME (design 2026-12-02-fiche-personne, Task 3) —
-// lecture des valeurs effectives `GET /api/thresholds` (route authentifiée
-// USER, option A pinnée côté backend). Le front ne devine JAMAIS un seuil
+// lecture des valeurs effectives `GET /api/thresholds` (route
+// authentifiée VIEWER depuis b6c66ca — lisible même sous seuils abaissés :
+// un viewer doit voir les bons boutons si `persons_lookup` passe sous son
+// rôle ; option A pinnée côté backend). Le front ne devine JAMAIS un seuil
 // (anti-goal spec §2) : les actions gated (Modifier/Désactiver une fiche,
 // Déposer pour cette personne) ne s'affichent que si le rôle de
 // l'utilisateur passe le seuil courant ; tant que les valeurs ne sont pas

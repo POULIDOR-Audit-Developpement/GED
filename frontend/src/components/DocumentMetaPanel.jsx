@@ -92,7 +92,7 @@ function IdentitySuggestionCard({ docId }) {
         {matches.length > 0
           ? 'Plusieurs personnes correspondent'
           : candidate
-            ? `Identité détectée : ${[candidate.prenom, candidate.nom].filter(Boolean).join(' ')}`
+            ? `Identité détectée : ${[candidate.nom, candidate.prenom].filter(Boolean).join(' ')}`
             : 'Suggestion d’identité'}
       </span>
 
@@ -124,7 +124,7 @@ function IdentitySuggestionCard({ docId }) {
                 <span className="hub-badge hub-badge--pill">
                   {KIND_LABELS[match.kind] ?? match.kind}
                 </span>
-                <span>{[match.prenom, match.nom].filter(Boolean).join(' ')}</span>
+                <span>{[match.nom, match.prenom].filter(Boolean).join(' ')}</span>
                 {match.dossierRef && (
                   <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
                     Dossier {match.dossierRef}

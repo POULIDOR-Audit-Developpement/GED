@@ -118,6 +118,26 @@ async fn insert_doc(pool: &PgPool, type_id: Option<&str>) -> String {
     id
 }
 
+/// INSERT d'un document DÉJÀ rattaché (ext_* complets — CHECK 003) : le
+/// garde identity de l'analyze s'applique différemment (déjà tranché).
+async fn insert_attached_doc(pool: &PgPool, type_id: Option<&str>) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, date_debut, \
+         ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
+         VALUES ($1, $2, 'Doc IA rattaché', 'doc.pdf', $1 || '.pdf', 'application/pdf', 10, $3, \
+         'tester', '2026-01-15', 'local', 'client', 'zz', 'AUTRE', 'Nom')",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind("0".repeat(64))
+    .execute(pool)
+    .await
+    .expect("INSERT doc IA rattaché");
+    id
+}
+
 /// POST /api/v1/analyses → 202 {id, pending} — premier pas doc-ia.
 async fn mount_docia_post(server: &MockServer, id: &str) {
     Mock::given(method("POST"))
@@ -305,9 +325,11 @@ async fn analyze_404_inconnu() {
     ctx.teardown().await;
 }
 
-/// IA désactivée (GED_AI_ENABLED absent) → 409 immédiat, AUCUN job enfilé
-/// (le worker serait best-effort muet : l'utilisateur doit savoir tout de
-/// suite, miroir ai_status up:false sans 5xx).
+/// IA désactivée (GED_AI_ENABLED absent) → 409 immédiat. Follow-ups reviews
+/// 02/12 : QUAND un job identity a été enfilé (knob actif + document non
+/// rattaché), le message ne dit plus « aucun document analysé » (FAUX — le
+/// rattachement local part) mais reflète le lancement local ; wording
+/// épinglé byte-exact.
 #[tokio::test]
 async fn analyze_ia_desactivee_409() {
     let Some(ctx) = mount(false, true).await else { return };
@@ -323,12 +345,10 @@ async fn analyze_ia_desactivee_409() {
     )
     .await;
     assert_eq!(status, 409);
-    assert!(
-        body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("désactivé"),
-        "message : {body}"
+    assert_eq!(
+        body["message"],
+        json!("Service IA désactivé — rattachement local planifié si applicable"),
+        "wording épinglé (follow-ups reviews 02/12) : {body}"
     );
     // IA désactivée : AUCUN job classify/meta (409 avant l'enfilement) —
     // mais le job `identity` EST enfilé avant le garde (design 2026-12-02 :
@@ -336,6 +356,36 @@ async fn analyze_ia_desactivee_409() {
     // document non rattaché).
     let types = job_types(&ctx.state.pool, &doc_id).await;
     assert_eq!(types, vec!["identity"], "identity seul : {types:?}");
+    ctx.teardown().await;
+}
+
+/// IA désactivée + document DÉJÀ rattaché (ext_id posé) : AUCUN job enfilé
+/// (ni identity — déjà tranché, ni classify/meta) → le 409 garde le wording
+/// historique « aucun document analysé » (rien n'a effectivement été lancé).
+#[tokio::test]
+async fn analyze_ia_desactivee_doc_attache_wording_historique() {
+    let Some(ctx) = mount(false, true).await else { return };
+    let doc_id = insert_attached_doc(&ctx.state.pool, None).await;
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            &format!("/api/documents/{doc_id}/analyze"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(
+        body["message"],
+        json!("Service IA désactivé — aucun document analysé"),
+        "wording historique conservé sans job identity : {body}"
+    );
+    assert!(
+        job_types(&ctx.state.pool, &doc_id).await.is_empty(),
+        "0 job : déjà rattaché (identity se re-protège à l'enfilement)"
+    );
     ctx.teardown().await;
 }
 

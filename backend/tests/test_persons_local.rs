@@ -19,7 +19,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::{
@@ -576,6 +575,497 @@ async fn renaming_with_kind_change_still_propagates() {
     assert!(sync_jobs >= 2, "≥ 2 jobs sync après les deux renommages : {sync_jobs}");
 
     ctx.teardown().await;
+}
+
+/// Désactive une fiche (PUT actif=false) — pin du corps minimal accepté.
+async fn deactivate_person(ctx: &Ctx, id: &str, kind: &str, nom: &str, prenom: &str) {
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/persons/{id}"),
+            Some(&ctx.manager),
+            Some(json!({"kind": kind, "nom": nom, "prenom": prenom, "actif": false})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "désactivation : {body}");
+    assert_eq!(body["actif"], json!(false), "fiche désactivée : {body}");
+}
+
+/// Dépose UN document SANS identité rattachée (document général).
+async fn upload_unattached(ctx: &Ctx) -> String {
+    let parts = [
+        file_part("files", "general.pdf", "application/pdf", b"g".to_vec()),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 201, "prérequis upload général : {body}");
+    body["items"][0]["id"]
+        .as_str()
+        .expect("id du document créé")
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Réactivation (follow-ups reviews v0.24.0) — lookup `actif` + attach refusé
+// ---------------------------------------------------------------------------
+
+/// `?actif=false` → inactives UNIQUEMENT (défaut : actives seulement). La
+/// réactivation (Task 3 front) passe par ce filtre pour lister les fiches
+/// désactivées — une fiche désactivée disparaît du lookup par défaut mais
+/// reste listable explicitement.
+#[tokio::test]
+async fn lookup_actif_false_lists_inactive_only() {
+    let Some(ctx) = mount().await else { return };
+
+    // 2 fiches homonymes : l'une reste active, l'autre est désactivée.
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "MARTIN", "prenom": "Eve"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let active_id = body["id"].as_str().expect("id").to_string();
+
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "salarie", "nom": "MARTIN", "prenom": "Leo"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let inactive_id = body["id"].as_str().expect("id").to_string();
+    deactivate_person(&ctx, &inactive_id, "salarie", "MARTIN", "Leo").await;
+
+    // Défaut (pas de param) : actives SEULEMENT.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/persons/lookup?q=martin",
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "défaut : actives seulement : {body}");
+    assert_eq!(results[0]["extId"], active_id);
+
+    // `actif=true` explicite : identique au défaut.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/persons/lookup?q=martin&actif=true",
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "actif=true explicite : {body}");
+    assert_eq!(results[0]["extId"], active_id);
+
+    // `actif=false` : inactives UNIQUEMENT (l'active disparaît).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/persons/lookup?q=martin&actif=false",
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "actif=false : inactives seulement : {body}");
+    assert_eq!(results[0]["extId"], inactive_id, "{body}");
+    assert_eq!(results[0]["nom"], "MARTIN");
+
+    // La désactivation ne casse pas la recherche par dossier_ref : une
+    // inactive est trouvée par `actif=false` sur son dossier aussi.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/persons/{inactive_id}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "kind": "salarie", "nom": "MARTIN", "prenom": "Leo",
+                "dossierRef": "D-2026-099", "actif": false,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/persons/lookup?q=2026-09&actif=false",
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "inactive trouvée par dossierRef : {body}");
+    assert_eq!(results[0]["extId"], inactive_id);
+
+    ctx.teardown().await;
+}
+
+/// Review follow-up : une fiche DÉSACTIVÉE ne peut plus recevoir de
+/// rattachement — 422 « Fiche désactivée » à l'upload ET au PUT (les deux
+/// passent par `resolve_identity_or_422`). Rien n'est écrit.
+#[tokio::test]
+async fn attach_refuses_deactivated_person() {
+    let Some(ctx) = mount().await else { return };
+
+    // Fiche désactivée.
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "DUPONT", "prenom": "Eve"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let person_id = body["id"].as_str().expect("id").to_string();
+    deactivate_person(&ctx, &person_id, "client", "DUPONT", "Eve").await;
+
+    // Upload rattaché → 422 « Fiche désactivée ».
+    let parts = [
+        file_part("files", "contrat.pdf", "application/pdf", b"c".to_vec()),
+        text_part("ext_kind", "client"),
+        text_part("ext_id", &person_id),
+        text_part("type_id", SEED_CONTRAT),
+    ];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request("/api/documents", Some(&ctx.manager), &parts),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Fiche désactivée"}),
+        "message épinglé : {body}"
+    );
+
+    // PUT d'un document existant vers la fiche désactivée → même 422.
+    let doc_id = upload_unattached(&ctx).await;
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            Some(json!({"ext_kind": "client", "ext_id": person_id})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Fiche désactivée"}),
+        "PUT : message épinglé : {body}"
+    );
+
+    // Rien n'est écrit : aucun document rattaché à la fiche désactivée.
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM documents WHERE ext_id = $1")
+            .bind(&person_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture documents");
+    assert_eq!(count, 0, "aucun rattachement : {count}");
+
+    ctx.teardown().await;
+}
+
+/// Sème une suggestion `identity` (état laissé par une analyse antérieure
+/// — INSERT direct, miroir test_identity_job).
+async fn seed_identity_suggestion(ctx: &Ctx, doc_id: &str, result: Value) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO ai_suggestions (id, document_id, kind, result) \
+         VALUES ($1, $2, 'identity', $3)",
+    )
+    .bind(&id)
+    .bind(doc_id)
+    .bind(result)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT ai_suggestions identity");
+    id
+}
+
+/// Review follow-up (round v0.23) : supprimer une fiche PURGE les
+/// suggestions `identity` dont les `matches` contiennent son id — jamais de
+/// suggestion orpheline pointant vers une fiche disparue (l'humain ne doit
+/// pas « choisir » une identité qui n'existe plus). Les suggestions SANS
+/// l'id restent intactes.
+#[tokio::test]
+async fn delete_person_purges_identity_suggestions() {
+    let Some(ctx) = mount().await else { return };
+
+    // p1 rattachée au doc (donc non supprimable), p2 homonyme libre.
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "DUPONT", "prenom": "Eve"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let p1 = body["id"].as_str().expect("id").to_string();
+    let doc_id = upload_attached(&ctx, "client", &p1).await;
+
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "DUPONT", "prenom": "Marie"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let p2 = body["id"].as_str().expect("id").to_string();
+
+    // Suggestion {matches} contenant p1 ET p2 (homonymes d'une analyse
+    // antérieure) + une suggestion SANS p2 sur un autre document.
+    let tainted = seed_identity_suggestion(
+        &ctx,
+        &doc_id,
+        json!({"matches": [
+            {"id": p1, "kind": "client", "nom": "DUPONT", "prenom": "Eve", "dossierRef": null},
+            {"id": p2, "kind": "client", "nom": "DUPONT", "prenom": "Marie", "dossierRef": null}
+        ]}),
+    )
+    .await;
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "salarie", "nom": "MARTIN", "prenom": "Leo"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let p3 = body["id"].as_str().expect("id").to_string();
+    let other_doc = upload_unattached(&ctx).await;
+    let untouched = seed_identity_suggestion(
+        &ctx,
+        &other_doc,
+        json!({"matches": [
+            {"id": p1, "kind": "client", "nom": "DUPONT", "prenom": "Eve", "dossierRef": null},
+            {"id": p3, "kind": "salarie", "nom": "MARTIN", "prenom": "Leo", "dossierRef": null}
+        ]}),
+    )
+    .await;
+
+    // DELETE p2 (aucun document rattaché) → 204 + purge de la suggestion
+    // « entachée ».
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("DELETE", &format!("/api/persons/{p2}"), Some(&ctx.manager), None),
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE id = $1")
+            .bind(&tainted)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture ai_suggestions");
+    assert_eq!(count, 0, "suggestion contenant p2 : purgée");
+
+    // La suggestion SANS p2 reste intacte (p1 ET p3 toujours présents).
+    let (result,): (Value,) = sqlx::query_as(
+        "SELECT result FROM ai_suggestions WHERE id = $1",
+    )
+    .bind(&untouched)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture suggestion intacte");
+    let matches = result["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 2, "suggestion sans p2 : intacte : {result}");
+    assert_eq!(matches[0]["id"], json!(p1));
+    assert_eq!(matches[1]["id"], json!(p3));
+
+    // p1 reste non supprimable (documents rattachés) : 409 inchangé.
+    let (status, _) = serve(
+        ctx.router.clone(),
+        request("DELETE", &format!("/api/persons/{p1}"), Some(&ctx.manager), None),
+    )
+    .await;
+    assert_eq!(status, 409, "p1 rattachée : 409 inchangé");
+
+    ctx.teardown().await;
+}
+
+/// Review follow-up (round v0.23) : renommer une fiche RAFRAÎCHIT les
+/// copies nom/prénom dans les suggestions `identity` existantes — la carte
+/// de choix affiche le nom À JOUR (read-modify-write Rust ; dossierRef et
+/// kind intacts ; les matches d'AUTRES fiches ne bougent pas).
+#[tokio::test]
+async fn rename_refreshes_identity_suggestion() {
+    let Some(ctx) = mount().await else { return };
+
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "client", "nom": "DUPONT", "prenom": "Eve", "dossierRef": "D-1"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let p1 = body["id"].as_str().expect("id").to_string();
+    let doc_id = upload_attached(&ctx, "client", &p1).await;
+    let (status, body) = create_person(
+        &ctx,
+        Some(&ctx.manager),
+        json!({"kind": "salarie", "nom": "MARTIN", "prenom": "Leo"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let p3 = body["id"].as_str().expect("id").to_string();
+
+    // Suggestion d'homonymes posée AVANT le renommage.
+    let suggestion = seed_identity_suggestion(
+        &ctx,
+        &doc_id,
+        json!({"matches": [
+            {"id": p1, "kind": "client", "nom": "DUPONT", "prenom": "Eve", "dossierRef": "D-1"},
+            {"id": p3, "kind": "salarie", "nom": "MARTIN", "prenom": "Leo", "dossierRef": null}
+        ]}),
+    )
+    .await;
+
+    // Renommage (nom ET prénom changés) → la suggestion suit.
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "PUT",
+            &format!("/api/persons/{p1}"),
+            Some(&ctx.manager),
+            Some(json!({
+                "kind": "client", "nom": "DUPONT-Roche", "prenom": "Hélène",
+                "dossierRef": "D-1",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (result,): (Value,) = sqlx::query_as(
+        "SELECT result FROM ai_suggestions WHERE id = $1",
+    )
+    .bind(&suggestion)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture suggestion rafraîchie");
+    let matches = result["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 2, "aucun match ajouté/retiré : {result}");
+    let (first, second) = (matches.iter().find(|m| m["id"] == json!(p1)).expect("match p1"),
+                           matches.iter().find(|m| m["id"] == json!(p3)).expect("match p3"));
+    assert_eq!(first["nom"], json!("DUPONT-Roche"), "copie nom rafraîchie : {result}");
+    assert_eq!(first["prenom"], json!("Hélène"), "copie prénom rafraîchie : {result}");
+    assert_eq!(first["kind"], json!("client"), "kind intact : {result}");
+    assert_eq!(first["dossierRef"], json!("D-1"), "dossierRef intact : {result}");
+    assert_eq!(second["nom"], json!("MARTIN"), "match d'une autre fiche : intact : {result}");
+    assert_eq!(second["prenom"], json!("Leo"), "{result}");
+
+    ctx.teardown().await;
+}
+
+/// Pin 401 byte-exact sur le sous-router persons (follow-ups reviews v0.24)
+/// : sans token, la gate hub-client du `route_layer` répond 401
+/// `{"detail":"Token d'authentification requis"}` — JAMAIS réécrit ici.
+#[tokio::test]
+async fn persons_router_pin_401_without_token() {
+    let Some(ctx) = mount().await else { return };
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/persons/lookup?q=martin", None, None),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Token d'authentification requis"}),
+        "401 byte-exact hub-client : {body}"
+    );
+    ctx.teardown().await;
+}
+
+/// Fix TOCTOU (follow-ups reviews v0.24) : `deactivate_delete` est passé
+/// single-statement (`DELETE … WHERE NOT EXISTS (…)` — la garde documents
+/// est évaluée DANS le DELETE, plus de fenêtre count-then-delete). Contrat
+/// INCHANGÉ, épinglé en appel direct : `Blocked(n)` si des documents vivants
+/// sont rattachés (rien supprimé), `Deleted` sinon (ligne supprimée).
+#[tokio::test]
+async fn deactivate_delete_outcomes_unchanged() {
+    let Some(db) = setup_test_db().await else { return };
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')")
+        .execute(&pool)
+        .await
+        .expect("INSERT p1");
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'client', 'MARTIN', 'Leo')")
+        .execute(&pool)
+        .await
+        .expect("INSERT p2");
+    // p1 rattachée à un document VIVANT ; un document SOFT-DELETED (p2) ne
+    // bloque PAS (deleted_at IS NULL dans la garde).
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
+         VALUES ('d1', NULL, 't', 'f.pdf', '/tmp/f.pdf', 1, '00', 'tester', \
+         'local', 'client', 'p1', 'DUPONT', 'Eve')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT document vivant rattaché à p1");
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
+         deleted_at) \
+         VALUES ('d2', NULL, 't', 'g.pdf', '/tmp/g.pdf', 1, '01', 'tester', \
+         'local', 'client', 'p2', 'MARTIN', 'Leo', NOW())",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT document soft-deleted rattaché à p2");
+
+    // p1 : documents vivants → Blocked(1), ligne INTACTE.
+    use ged_am::persons::{deactivate_delete, DeleteOutcome};
+    let outcome = deactivate_delete(&pool, "p1").await.expect("deactivate_delete p1");
+    assert_eq!(outcome, DeleteOutcome::Blocked(1), "vivants → Blocked(n) : {outcome:?}");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p1'")
+        .fetch_one(&pool)
+        .await
+        .expect("lecture persons");
+    assert_eq!(count, 1, "Blocked : rien supprimé");
+
+    // p2 : SEUL document soft-deleted → Deleted, ligne supprimée.
+    let outcome = deactivate_delete(&pool, "p2").await.expect("deactivate_delete p2");
+    assert_eq!(outcome, DeleteOutcome::Deleted, "soft-deleted seul → Deleted : {outcome:?}");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p2'")
+        .fetch_one(&pool)
+        .await
+        .expect("lecture persons");
+    assert_eq!(count, 0, "Deleted : ligne supprimée");
+
+    teardown_db(&db.name).await;
 }
 
 // ---------------------------------------------------------------------------

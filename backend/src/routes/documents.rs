@@ -143,12 +143,22 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 // Routeur — GET/download gated USER, écritures gated MANAGER (sous-router)
 // ---------------------------------------------------------------------------
 
+/// Limite de corps des SOUS-ROUTEURS d'écriture (follow-ups reviews v0.24 :
+/// partagée write_threshold/write_manager — une seule formule canonique) :
+/// taille max × nb fichiers + marge multipart (en-têtes, boundaries) — le
+/// défaut axum (2 Mo) est insuffisant pour 10 × 50 Mo.
+fn write_body_limit(ged: &GedSettings) -> usize {
+    (ged
+        .ged_max_file_size_bytes
+        .saturating_mul(ged.ged_max_files_per_upload as u64) as usize)
+        .saturating_add(1_048_576)
+}
+
 /// Routeur documents — fusionné dans [`super::ged_router`]. Settings
 /// explicites (Task 7b) : la limite de corps multipart est calculée AU
 /// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
 /// upload` + marge).
-pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
-    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
+pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
     // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
     // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
     // sur `/{id}`), détail, versions, suggestions IA (Task 4, design
@@ -176,12 +186,7 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
         // multipart (en-têtes, boundaries).
-        .layer(DefaultBodyLimit::max(
-            (ged.ged_max_file_size_bytes.saturating_mul(
-                ged.ged_max_files_per_upload as u64,
-            ) as usize)
-                .saturating_add(1_048_576),
-        ));
+        .layer(DefaultBodyLimit::max(write_body_limit(ged)));
     // Écriture MANAGER FIXE (hors périmètre des seuils — ruling 02/12 :
     // « un choix humain/manager n'est pas contournable via seuil ») :
     // soft delete, reindex unitaire, analyse IA, « ignorer » une suggestion
@@ -194,7 +199,13 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
             "/api/documents/{id}/suggestions/{kind}",
             delete(delete_document_suggestion),
         )
-        .route_layer(Extension(require_role(RoleLevel::MANAGER)));
+        .route_layer(Extension(require_role(RoleLevel::MANAGER)))
+        // Limite de corps EXPLICITE (follow-ups reviews v0.24 — miroir
+        // write_threshold, même formule) : aucune de ces routes n'accepte de
+        // gros multipart, mais laisser le défaut axum (2 Mo) s'appliquer
+        // serait un comportement accidentel — la borne suit la même config
+        // GED pour tout le sous-routeur d'écriture.
+        .layer(DefaultBodyLimit::max(write_body_limit(ged)));
     read.merge(write_threshold)
         .merge(write_manager)
         .with_state(state)
@@ -649,22 +660,28 @@ impl ResolvedIdentity {
 
 /// Résolution d'une identité LOCALE partagée upload + PUT (design
 /// 2026-12-02, ex-fail-closed proxy-metier) — lecture `persons` par id :
-/// 1) fiche trouvée → snapshot nom/prénom de la fiche ; 2) id inconnu →
-/// 422 « Identité inconnue ». Plus AUCUN réseau ni repli : la résolution
-/// est locale et toujours disponible. Les champs client ext_nom/ext_prenom
-/// ne sont JAMAIS lus.
+/// 1) fiche trouvée ET ACTIVE → snapshot nom/prénom de la fiche ; 2) fiche
+/// trouvée DÉSACTIVÉE → 422 « Fiche désactivée » (follow-ups reviews
+/// v0.24.0 : plus aucun rattachement sur une fiche inactive — la
+/// réactivation est la voie) ; 3) id inconnu → 422 « Identité inconnue ».
+/// Plus AUCUN réseau ni repli : la résolution est locale et toujours
+/// disponible. Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
 async fn resolve_identity_or_422(
     state: &AppState,
     ext_kind: &str,
     ext_id: &str,
 ) -> Result<ResolvedIdentity, Response> {
     match persons::get_person(&state.pool, ext_id).await {
-        Ok(Some(person)) => Ok(ResolvedIdentity {
+        Ok(Some(person)) if person.actif => Ok(ResolvedIdentity {
             ext_kind: ext_kind.to_string(),
             ext_id: ext_id.to_string(),
             ext_nom: person.nom,
             ext_prenom: Some(person.prenom),
         }),
+        Ok(Some(_)) => Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Fiche désactivée".to_string(),
+        )),
         Ok(None) => Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Identité inconnue".to_string(),
@@ -3454,7 +3471,11 @@ async fn analyze_document(
     // actif + document PAS déjà rattaché (le job se re-protège lui-même :
     // ext_id posé → Skipped, jamais d'écrasement d'un choix humain). Écriture
     // contrôlée (miroir enqueue ci-dessous) : une panne DB remonte 500.
-    if ged.ged_identity_match && row.ext_id.is_none() {
+    // On MÉMORISE l'enfilement : le 409 du garde IA l'annonce (follow-ups
+    // reviews 02/12 — « aucun document analysé » serait faux quand le
+    // rattachement local part).
+    let identity_enqueued = ged.ged_identity_match && row.ext_id.is_none();
+    if identity_enqueued {
         let identity_job_id = uuid::Uuid::new_v4().to_string();
         let enqueued = sqlx::query(
             "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
@@ -3472,9 +3493,15 @@ async fn analyze_document(
     // découverte M2M → 409 immédiat. Résolution LOCALE en cache (aucun
     // réseau lent ici — miroir ai_status) : l'utilisateur sait AVANT
     // d'attendre un job qui n'enrichirait jamais (le worker est best-effort,
-    // aucun signal d'échec IA ne remonte au front).
+    // aucun signal d'échec IA ne remonte au front). Wording ajusté si un job
+    // identity a été enfilé (follow-ups reviews 02/12) : le rattachement
+    // local EST parti — « aucun document analysé » serait mensonger.
     if !ged.ged_ai_enabled {
-        return ai_unavailable("Service IA désactivé — aucun document analysé");
+        return ai_unavailable(if identity_enqueued {
+            "Service IA désactivé — rattachement local planifié si applicable"
+        } else {
+            "Service IA désactivé — aucun document analysé"
+        });
     }
     if docia::resolve_docia(&state).await.is_err() {
         return ai_unavailable("Service IA indisponible — aucun document analysé");

@@ -8,15 +8,15 @@
 //! scanné pour chaque fiche `persons` ACTIVE, en mémoire, dans le worker.
 //!
 //! Flux ([`run_identity_job`], dans l'ordre — spec §5.3) :
-//! 1. **Déjà tranché ?** `text_content` NULL ou `ext_id` posé →
-//!    [`IdentityOutcome::Skipped`] (jamais d'écrasement d'un choix humain,
-//!    manuel ou auto antérieur).
-//! 2. **Scan local exact** : pour chaque fiche active filtrée par
-//!    `document_types.applies_to` (type `salarie` → candidates `salarie` ;
-//!    `both`/type absent → les deux kinds), recherche word-boundary des
-//!    séquences normalisées « prenom nom » ET « nom prenom » dans le texte
-//!    normalisé ([`normalize`] : casse/accents ignorés). **Distinct sur
-//!    `person.id`** — deux fiches homonymes = deux candidats.
+//! 1. **Déjà tranché ?** `ext_id` posé → [`IdentityOutcome::Skipped`]
+//!    (jamais d'écrasement d'un choix humain, manuel ou auto antérieur).
+//! 2. **Scan local exact** (texte extrait présent) : pour chaque fiche
+//!    active filtrée par `document_types.applies_to` (type `salarie` →
+//!    candidates `salarie` ; `both`/type absent → les deux kinds),
+//!    recherche word-boundary des séquences normalisées « prenom nom » ET
+//!    « nom prenom » dans le texte normalisé ([`normalize`] : casse/accents
+//!    ignorés). **Distinct sur `person.id`** — deux fiches homonymes = deux
+//!    candidats.
 //!    - Exactement 1 personne distincte → **auto-rattachement silencieux** :
 //!      UPDATE `documents.ext_*` (`ext_source='local'`) gardé par
 //!      `ext_id IS NULL` (anti-course), event [`crate::ai::record_event`]
@@ -34,6 +34,10 @@
 //!      → suggestion `{"candidate":{nom, prenom}}` confirmée 1 clic par
 //!      l'humain ; doc-ia KO/absent/vide → [`IdentityOutcome::Nothing`]
 //!      sans erreur, jamais bloquant.
+//! 2 bis. **Texte ABSENT** (document scanné, OCR raté — follow-ups reviews
+//!    v0.24) : pas de scan local (impossible sans texte, pas de NER) MAIS le
+//!    candidat doc-ia est TENTÉ — il lit le fichier lui-même, mêmes
+//!    garde-fous et même gate.
 //! 3. La suggestion écrase la précédente du document (idempotence, même
 //!    contrat que classify/meta — DELETE+INSERT dans store_suggestion).
 //!
@@ -65,11 +69,11 @@ pub enum IdentityOutcome {
     /// Homonymes (≥ 2 fiches distinctes) : suggestion `{matches}` posée,
     /// l'humain choisit.
     Suggested,
-    /// Aucune décision posée : doc-ia KO/absent/réponse vide (branche
-    /// candidat), échec DB secondaire, ou rien détecté du tout.
+    /// Aucune décision posée : doc-ia KO/absent/réponse vide/hors garde-fous
+    /// (branche candidat), échec DB secondaire, ou rien détecté du tout.
     Nothing,
-    /// Rien à faire : texte absent, document déjà rattaché (`ext_id` posé)
-    /// ou knob désactivé (bras worker).
+    /// Rien à faire : document déjà rattaché (`ext_id` posé) ou knob
+    /// désactivé (bras worker).
     Skipped,
 }
 
@@ -145,12 +149,36 @@ fn allowed_kinds(applies_to: Option<&str>) -> Option<Vec<String>> {
     }
 }
 
+/// Fiches ACTIVES candidates du document (filtrées par `applies_to`) —
+/// partagé par le scan local ET la branche sans texte. `None` = échec DB
+/// (loggé) : l'appelant répond [`IdentityOutcome::Nothing`] sans tenter
+/// doc-ia (jamais d'appel réseau sur une lecture locale en échec).
+async fn active_candidates(
+    pool: &PgPool,
+    document_id: &str,
+    applies_to: Option<&str>,
+) -> Option<Vec<Person>> {
+    let kinds = allowed_kinds(applies_to);
+    match persons::active_persons(pool, None).await {
+        Ok(list) => Some(
+            list.into_iter()
+                .filter(|p| kinds.as_ref().map(|k| k.contains(&p.kind)).unwrap_or(true))
+                .collect::<Vec<_>>(),
+        ),
+        Err(err) => {
+            error!("❌ identity {document_id} : lecture persons : {err}");
+            None
+        }
+    }
+}
+
 /// Exécute le job identity sur UN document (lit `text_content`, `type_id`,
 /// `ext_id` + `document_types.applies_to` — jamais le fichier… sauf la
 /// branche candidat doc-ia du Task 3, qui envoie le fichier à doc-ia comme
 /// le job `meta`). Best-effort par construction : les écritures secondaires
 /// (event, job sync) et l'appel doc-ia sont loggés en échec, jamais
-/// bloquants.
+/// bloquants. Un document SANS texte (scanné, OCR raté) saute le scan local
+/// mais tente QUAND MÊME le candidat doc-ia (follow-ups reviews v0.24).
 pub async fn run_identity_job(
     pool: &PgPool,
     state: &AppState,
@@ -181,25 +209,30 @@ pub async fn run_identity_job(
 
     // 1. Déjà tranché ? (jamais d'écrasement d'un choix humain, manuel ou
     //    auto antérieur — Review Focus 2.)
-    let Some(text) = text_content else {
-        return IdentityOutcome::Skipped;
-    };
     if ext_id.is_some() {
         return IdentityOutcome::Skipped;
     }
 
-    // 2. Scan local exact : fiches ACTIVES filtrées par applies_to.
-    let kinds = allowed_kinds(applies_to.as_deref());
-    let candidates = match persons::active_persons(pool, None).await {
-        Ok(list) => list
-            .into_iter()
-            .filter(|p| kinds.as_ref().map(|k| k.contains(&p.kind)).unwrap_or(true))
-            .collect::<Vec<_>>(),
-        Err(err) => {
-            error!("❌ identity {document_id} : lecture persons : {err}");
-            return IdentityOutcome::Nothing;
-        }
+    // 2. Fiches ACTIVES candidates, filtrées par applies_to (commun au scan
+    //    local et à la branche sans texte).
+    let Some(candidates) = active_candidates(pool, document_id, applies_to.as_deref()).await else {
+        return IdentityOutcome::Nothing;
     };
+
+    // 2 bis. Texte ABSENT (document scanné, OCR raté — follow-ups reviews
+    //    v0.24) : le scan local est impossible (pas de NER) MAIS le candidat
+    //    doc-ia est TENTÉ — il fait SA propre extraction du fichier, mêmes
+    //    garde-fous, même gate (Nothing si l'IA est absente : jamais
+    //    bloquant).
+    let Some(text) = text_content else {
+        info!(
+            "🪪 identity {document_id} : sans texte extrait — scan local sauté, \
+             candidat doc-ia tenté"
+        );
+        return doc_ia_candidate(pool, state, ged, document_id, &candidates).await;
+    };
+
+    // 3. Scan local exact.
     if candidates.is_empty() {
         // Aucune fiche active (ou toutes hors applies_to) : le scan est
         // trivialement muet → la branche candidat doc-ia prend le relais.
@@ -374,9 +407,10 @@ fn persons_matching_candidate<'a>(
     matched
 }
 
-/// Branche « 0 match local » (Task 3, design §5.3 étape 3) : **candidat
-/// doc-ia** best-effort — la demande initiale (« l'IA essaie de le trouver,
-/// sinon on propose la création »).
+/// Branche « 0 match local » OU « sans texte extrait » (Task 3, design §5.3
+/// étape 3 + follow-ups reviews v0.24) : **candidat doc-ia** best-effort —
+/// la demande initiale (« l'IA essaie de le trouver, sinon on propose la
+/// création »), désormais accessible aux documents scannés (OCR raté).
 ///
 /// - Gate `GED_AI_ENABLED` EN PREMIER (avant tout accès disque/réseau) :
 ///   désactivé → Nothing sans AUCUN appel HTTP — le scan local, en amont,

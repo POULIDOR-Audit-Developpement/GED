@@ -9,10 +9,10 @@
 --   004) : fiches créées et gérées DANS la GED. Aucune unicité nom/prénom
 --   (homonymes possibles, comme en v0.1-0.3) — la désambiguïsation passe
 --   par `dossier_ref`. Ids VARCHAR(36) uuid4 : ils deviennent les
---   `documents.ext_id` (socle ext_* inchangé).
--- - `documents.ext_source` DEFAULT 'local' : nouvelles écritures épinglées
---   à la source locale (les lignes historiques 'philia' restent valides —
---   CHECK documents_ext_complete inchangé).
+--   `documents.ext_id` (socle ext_* inchangé — l'ABSENCE VOLONTAIRE du
+--   DEFAULT 'local' sur `documents.ext_source` est expliquée sous la table,
+--   le « nouvelles écritures : ext_source = 'local' » étant porté PAR LE
+--   CODE, follow-ups reviews 02/12 : header aligné sur la réalité du SQL).
 -- - CHECK `ai_suggestions_kind_check` élargi au kind 'identity'
 --   (suggestions du job identity, Task 2) — pattern migration 009.
 -- - CHECK `ai_events_event_check` élargi à 'identity_auto' (rattachement

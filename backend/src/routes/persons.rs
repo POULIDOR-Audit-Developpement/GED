@@ -12,8 +12,10 @@
 //!   `persons_crud` (défaut manager). Messages 401/403 byte-exact
 //!   hub-client (« Token d'authentification requis » / « Rôle insuffisant.
 //!   Requis: {seuil}, Actuel: {rôle} »), jamais réécrits ici.
-//! - `GET /api/persons/lookup?q=&kind=&limit=` : ILIKE nom/prénom/
-//!   dossier_ref sur `persons` actives ([`crate::persons::lookup_persons`]).
+//! - `GET /api/persons/lookup?q=&kind=&limit=&actif=` : ILIKE nom/prénom/
+//!   dossier_ref sur `persons` (actives par défaut, `actif=false` =
+//!   inactives uniquement — réactivation, follow-ups reviews v0.24.0,
+//!   [`crate::persons::lookup_persons`]).
 //!   Réponse : forme actuelle CONSERVÉE `{degraded, results}` aux clés
 //!   camelCase épinglées (kind/extId/nom/prenom/ville/dateNaissance/
 //!   telephone/agencyId/cachedAt — les clés sans colonne locale à null)
@@ -27,8 +29,11 @@
 //!   lookup). 422 kind/nom/prénom invalides.
 //! - `PUT /api/persons/{id}` : modification (même body + `{actif}`) → 200
 //!   fiche ; 404 inconnue. Renommage → [`crate::persons::propagate_rename`]
-//!   (documents rattachés suivent + job `sync` Meili par document).
-//! - `DELETE /api/persons/{id}` : suppression dure → 204 ; **409**
+//!   (documents rattachés suivent + job `sync` Meili par document) ET
+//!   refresh des copies nom/prénom dans les suggestions `identity`
+//!   ([`crate::persons::refresh_identity_suggestions`], best-effort).
+//! - `DELETE /api/persons/{id}` : suppression dure → 204 (suggestions
+//!   `identity` contenant la fiche purgées, best-effort) ; **409**
 //!   « Impossible : N document(s) rattaché(s) à cette personne » si des
 //!   documents sont rattachés (jamais de document orphelin) ; 404 inconnue.
 //! - commit explicite : chaque écriture est un statement sqlx unique
@@ -126,6 +131,12 @@ struct LookupQuery {
     q: Option<String>,
     kind: Option<String>,
     limit: Option<i64>,
+    /// Réactivation (follow-ups reviews v0.24.0) : `false` = inactives
+    /// UNIQUEMENT ; absent/`true` = actives seulement (défaut inchangé).
+    /// `Option<bool>` : la désérialisation bool de serde répond déjà 422
+    /// (rejection axum) sur une valeur non booléenne — aucune validation
+    /// enum manuelle à ajouter.
+    actif: Option<bool>,
 }
 
 /// Item d'un résultat LOCAL — clés épinglées camelCase IDENTIQUES à
@@ -163,8 +174,9 @@ fn person_item(person: &Person) -> Value {
     })
 }
 
-/// GET /api/persons/lookup?q=&kind=&limit= — identités locales `persons`.
-/// Recherche ILIKE nom/prénom/dossier_ref, fiches actives seulement ;
+/// GET /api/persons/lookup?q=&kind=&limit=&actif= — identités locales
+/// `persons`. Recherche ILIKE nom/prénom/dossier_ref, fiches ACTIVES par
+/// défaut (`actif=false` = inactives uniquement — liste de réactivation) ;
 /// `degraded:false` TOUJOURS (aucun réseau : la recherche est locale et
 /// toujours disponible). Validations 422 : q < 2 caractères, kind invalide.
 async fn persons_lookup(
@@ -205,8 +217,9 @@ async fn persons_lookup(
         .filter(|l| *l >= 1)
         .unwrap_or(LOOKUP_LIMIT_DEFAULT)
         .min(LOOKUP_LIMIT_CAP);
+    let actif = query.actif.unwrap_or(true);
 
-    match persons::lookup_persons(&state.pool, &q, kind, limit).await {
+    match persons::lookup_persons(&state.pool, &q, kind, limit, actif).await {
         Ok(records) => Json(json!({
             "degraded": false,
             "results": records.iter().map(lookup_item).collect::<Vec<_>>(),
@@ -401,6 +414,22 @@ async fn persons_update(
         {
             return db_error("Propagation renommage identité", err);
         }
+        // Suggestions `identity` existantes : refresh des copies nom/prénom
+        // (follow-ups reviews v0.23) — best-effort (warn) : l'échec ne fait
+        // qu'afficher un nom périmé sur une carte de choix, jamais bloquant.
+        if let Err(err) = persons::refresh_identity_suggestions(
+            &state.pool,
+            &updated.id,
+            &updated.nom,
+            &updated.prenom,
+        )
+        .await
+        {
+            tracing::warn!(
+                "⚠️ Refresh suggestions identity ({}) : {err}",
+                updated.id
+            );
+        }
     }
     Json(person_item(&updated)).into_response()
 }
@@ -436,7 +465,16 @@ async fn persons_delete(
         Err(err) => return db_error("Lecture fiche identité", err),
     }
     match persons::deactivate_delete(&state.pool, &id).await {
-        Ok(DeleteOutcome::Deleted) => StatusCode::NO_CONTENT.into_response(),
+        Ok(DeleteOutcome::Deleted) => {
+            // Suggestions `identity` contenant la fiche : purgées (follow-ups
+            // reviews v0.23 — jamais de suggestion orpheline). Best-effort
+            // (warn) : la suppression a réussi, l'échec de purge ne la
+            // remet pas en cause.
+            if let Err(err) = persons::purge_identity_suggestions(&state.pool, &id).await {
+                tracing::warn!("⚠️ Purge suggestions identity ({id}) : {err}");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(DeleteOutcome::Blocked(count)) => detail_response(
             StatusCode::CONFLICT,
             format!("Impossible : {count} document(s) rattaché(s) à cette personne"),

@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Contact, Search, UserPlus } from 'lucide-react'
-import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
+import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
 import { formatDate } from '../lib/format.js'
+import useThresholds, { atLeast } from '../hooks/useThresholds.js'
 
 // Recherche d'identité LOCALE (design 2026-12-02-ged-identites-locales,
 // Task 5) : GET /api/persons/lookup interroge la table `persons` de la GED
@@ -25,8 +26,18 @@ import { formatDate } from '../lib/format.js'
 // Création inline (Task 5) : recherche valide sans résultat → ligne
 // terminale « Créer « {q} » » ouvrant un mini-formulaire (kind, nom, prénom
 // préremplis depuis q, dossier_ref) → POST /api/persons → onSelected(fiche
-// créée) + invalidation ['persons'] (admin Personnes, Task 7). Aucun emoji :
-// icônes Lucide.
+// créée) + invalidation ['persons'] (admin Personnes) + ['persons-lookup']
+// (review : le cache lookup doit reflêter la nouvelle fiche — une création
+// doit la faire apparaître dans les AUTRES recherches en cours, et la
+// re-création d'un homonyme ne doit pas servir du cache périmé).
+// RESET du formulaire inline (review) : il se ferme quand `q` change ou
+// qu'un résultat est sélectionné — son préremplissage vient de q et devient
+// obsolète dès que la recherche bouge ; réouverture = préremplissage frais.
+// La ligne « Créer » n'est affichée que si le rôle passe le seuil courant
+// `persons_crud` (défaut manager — sinon 403 au submit, review wave
+// finale M2) : composant partagé (DocumentUpload ET DocumentEditDialog),
+// le gate vit dans le composant (useThresholds + useAuth), aucune prop.
+// Aucun emoji : icônes Lucide.
 //
 // Chip « Fiche » (design 2026-12-02-fiche-personne, Task 3, spec §5.4) :
 // chaque résultat gagne un bouton « Fiche » → callback optionnelle
@@ -64,6 +75,15 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
     return () => clearTimeout(timer)
   }, [qInput])
 
+  // Reset du formulaire inline (review) : une nouvelle saisie ferme le
+  // mini-formulaire — son préremplissage (splitQuery) vient de q et serait
+  // périmé ; une réouverture repart du q courant. (La sélection d'un
+  // résultat et le succès de la création ferment aussi, voir onClick /
+  // onSuccess.)
+  useEffect(() => {
+    setCreateForm(null)
+  }, [qInput])
+
   const queryable = debouncedQ.length >= 2
   const lookupQuery = useApiQuery({
     queryKey: ['persons-lookup', { q: debouncedQ, kind }],
@@ -75,10 +95,21 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
 
   const results = Array.isArray(lookupQuery.data?.results) ? lookupQuery.data.results : []
 
+  // Seuil `persons_crud` (création inline = POST /api/persons) : cachée
+  // sous le seuil, affichée seulement quand les valeurs effectives sont
+  // chargées (fail-closed — le front ne devine pas, review wave finale M2).
+  const { getAppRole } = useAuth()
+  const thresholds = useThresholds()
+  const canCreate = atLeast(getAppRole(), thresholds?.persons_crud)
+
   const createPerson = useApiMutation({
     endpoint: '/api/persons',
     method: 'POST',
-    invalidateKeys: [['persons']],
+    // ['persons'] (admin Personnes) + ['persons-lookup'] (review) : les
+    // caches de recherche — y compris CELUI-CI — doivent reflêter la fiche
+    // créée (sinon une nouvelle fiche n'apparaît pas dans la recherche
+    // suivante et un POST répété semble « ne rien faire »).
+    invalidateKeys: [['persons'], ['persons-lookup']],
     mutationOptions: {
       onSuccess: (created) => {
         setCreateForm(null)
@@ -174,7 +205,10 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
                 type="button"
                 className="hub-button hub-button-secondary"
                 style={{ flex: 1, justifyContent: 'flex-start', textAlign: 'left' }}
-                onClick={() =>
+                onClick={() => {
+                  // Sélection = le formulaire inline n'a plus de raison
+                  // d'être ouvert (review) : fermé avant la remontée.
+                  setCreateForm(null)
                   onSelected({
                     kind: result.kind,
                     extId: result.extId,
@@ -182,7 +216,7 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
                     prenom: result.prenom,
                     dossierRef: result.dossierRef ?? null,
                   })
-                }
+                }}
               >
                 <span
                   style={{
@@ -262,7 +296,7 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
           <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
             Aucune identité trouvée.
           </p>
-          {!createForm && (
+          {!createForm && canCreate && (
             <button
               type="button"
               className="hub-button hub-button-secondary"

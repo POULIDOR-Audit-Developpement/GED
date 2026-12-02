@@ -128,12 +128,23 @@ pub async fn min_role(pool: &PgPool, key: &str) -> Result<RoleLevel, sqlx::Error
 /// Requis: {gate_name}, Actuel: {role_name} », role_name = rôle littéral du
 /// token, « aucun » si absent). L'échec DB est une 500 (le gate ne peut pas
 /// ouvrir par défaut — miroir fail-closed `allowed_domains`).
+///
+/// **Bypass service/admin** (follow-ups reviews v0.24 — miroir exact de
+/// `allowed_domains`, routes/domain.rs) : un token SERVICE (M2M) ou un rôle
+/// app ≥ admin traverse AVANT la comparaison de rôle — les seuils gouvernent
+/// les humains, pas les services (les apps du parc s'appellent en M2M sans
+/// rôle humain ; les seuils ne doivent jamais casser ces flux).
 pub async fn check_threshold(
     pool: &PgPool,
     app_slug: &str,
     token: &TokenPayload,
     key: &str,
 ) -> Result<(), Response> {
+    if token.is_service_account()
+        || token.get_app_role_level(app_slug) >= RoleLevel::ADMIN.level()
+    {
+        return Ok(());
+    }
     let min = match min_role(pool, key).await {
         Ok(min) => min,
         Err(err) => {
