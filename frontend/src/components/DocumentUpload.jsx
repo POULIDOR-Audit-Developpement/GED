@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react'
 import { Eye, FileUp, Unlink, UserRound, X } from 'lucide-react'
-import { extensionFamily, extensionLabel, formatBytes } from '../lib/format.js'
+import { extensionFamily, extensionLabel, formatBytes, plusOneYearISO, todayISO } from '../lib/format.js'
 import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 import PersonSearchField from './PersonSearchField.jsx'
 
@@ -541,24 +541,54 @@ export default function DocumentUpload({
           </label>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
-            <label className="hub-field">
-              <span className="hub-label">Date de début</span>
+            {/* Raccourcis de dates (design 2026-12-02-modale-depot-ergonomie) :
+                bouton HORS du <label> (a11y — label/htmlFor + input[id]), +1 an
+                basé sur la date de début si renseignée, sinon aujourd'hui. */}
+            <div className="hub-field">
+              <label className="hub-label" htmlFor="depot-date-debut">
+                Date de début
+              </label>
               <input
+                id="depot-date-debut"
                 type="date"
                 className="hub-input"
                 value={dateDebut}
                 onChange={(event) => setDateDebut(event.target.value)}
               />
-            </label>
-            <label className="hub-field">
-              <span className="hub-label">Date de fin (échéance)</span>
+              <div className="ged-date-shortcuts">
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() => setDateDebut(todayISO())}
+                  disabled={uploading}
+                >
+                  Aujourd'hui
+                </button>
+              </div>
+            </div>
+            <div className="hub-field">
+              <label className="hub-label" htmlFor="depot-date-fin">
+                Date de fin (échéance)
+              </label>
               <input
+                id="depot-date-fin"
                 type="date"
                 className="hub-input"
                 value={dateFin}
                 onChange={(event) => setDateFin(event.target.value)}
               />
-            </label>
+              <div className="ged-date-shortcuts">
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() => setDateFin(plusOneYearISO(dateDebut || null))}
+                  disabled={uploading}
+                  title={dateDebut ? 'À partir de la date de début' : "À partir d'aujourd'hui"}
+                >
+                  +1 an
+                </button>
+              </div>
+            </div>
           </div>
 
           <label className="hub-field">
