@@ -607,7 +607,7 @@ export default function DocumentsTable({
                         aria-label={`Modifier ${doc.titre}`}
                         {...actionProps(onEdit ? () => onEdit(doc) : undefined, 'Modifier')}
                       >
-                        <Pencil size={14} />
+                        <Pencil size={14} className="hub-icon" aria-hidden="true" />
                       </button>
                     )}
                     {(canWrite || compact) && (

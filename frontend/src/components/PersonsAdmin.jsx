@@ -90,41 +90,49 @@ function PersonEditForm({ person, onClose }) {
         <div className="hub-modal-header">
           <h2 className="hub-modal-title">Modifier « {[person.nom, person.prenom].filter(Boolean).join(' ')} »</h2>
         </div>
+        {/* Entrée = soumission native (review) : les champs vivent dans un
+            <form>. ≥ 2 champs texte → l'Entrée seule ne soumet pas sans
+            bouton submit ; le bouton Enregistrer reste dans le footer HORS
+            form — layout flex hub-modal préservé (body/footer enfants
+            directs) — et y est associé via l'attribut `form` (id unique :
+            miroir PersonFiche, jamais deux dialogs montés en même temps). */}
         <div className="hub-modal-body">
-          {updatePerson.error && (
-            <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
-              {updatePerson.error.message}
-            </div>
-          )}
-          <label className="hub-field">
-            <span className="hub-label">Nom *</span>
-            <input className="hub-input" value={nom} onChange={(event) => setNom(event.target.value)} autoFocus />
-          </label>
-          <label className="hub-field">
-            <span className="hub-label">Prénom *</span>
-            <input className="hub-input" value={prenom} onChange={(event) => setPrenom(event.target.value)} />
-          </label>
-          <label className="hub-field">
-            <span className="hub-label">Référence dossier (optionnel)</span>
-            <input
-              className="hub-input"
-              value={dossierRef}
-              onChange={(event) => setDossierRef(event.target.value)}
-              placeholder="Désambiguïsation des homonymes"
-            />
-            <span className="text-muted text-xs">
-              Propagée aux documents rattachés (snapshot nom/prénom) et à la recherche Meili.
-            </span>
-          </label>
+          <form id="person-edit-form-admin" onSubmit={submit}>
+            {updatePerson.error && (
+              <div className="hub-alert hub-alert-danger" role="alert" style={{ marginBottom: 'var(--hub-space-3)' }}>
+                {updatePerson.error.message}
+              </div>
+            )}
+            <label className="hub-field">
+              <span className="hub-label">Nom *</span>
+              <input className="hub-input" value={nom} onChange={(event) => setNom(event.target.value)} autoFocus />
+            </label>
+            <label className="hub-field">
+              <span className="hub-label">Prénom *</span>
+              <input className="hub-input" value={prenom} onChange={(event) => setPrenom(event.target.value)} />
+            </label>
+            <label className="hub-field">
+              <span className="hub-label">Référence dossier (optionnel)</span>
+              <input
+                className="hub-input"
+                value={dossierRef}
+                onChange={(event) => setDossierRef(event.target.value)}
+                placeholder="Désambiguïsation des homonymes"
+              />
+              <span className="text-muted text-xs">
+                Propagée aux documents rattachés (snapshot nom/prénom) et à la recherche Meili.
+              </span>
+            </label>
+          </form>
         </div>
         <div className="hub-modal-footer">
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={updatePerson.isPending}>
             Annuler
           </button>
           <button
-            type="button"
+            type="submit"
+            form="person-edit-form-admin"
             className="hub-button"
-            onClick={submit}
             disabled={updatePerson.isPending || !nom.trim() || !prenom.trim()}
           >
             {updatePerson.isPending ? 'Enregistrement…' : 'Enregistrer'}
@@ -214,8 +222,9 @@ export default function PersonsAdmin() {
   const [loadingFull, setLoadingFull] = useState(false)
   // Annulation pendant le rechargement (review round 2) : onConfirm est
   // async (fetch des notes AVANT le PUT) — une fermeture du dialog pendant
-  // ce fetch ne doit PAS laisser partir le PUT (la désactivation est
-  // irréversible via l'UI). Ref synchronisée au set/close = guard
+  // ce fetch ne doit PAS laisser partir le PUT (une désactivation non
+  // voulue, même réversible via le toggle, ne part jamais sans validation).
+  // Ref synchronisée au set/close = guard
   // post-await ; la fermeture est en plus BLOQUÉE pendant le chargement :
   // ConfirmDialog ne disabled que son bouton Confirmer — backdrop, croix
   // et Annuler passent tous par onClose (pattern PersonEditForm : backdrop
@@ -438,7 +447,7 @@ export default function PersonsAdmin() {
                         disabled={busyId === person.extId}
                         title="Modifier la personne"
                       >
-                        <Pencil size={14} />
+                        <Pencil size={14} className="hub-icon" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -447,7 +456,7 @@ export default function PersonsAdmin() {
                         disabled={busyId === person.extId}
                         title="Supprimer définitivement (refusée si des documents sont rattachés)"
                       >
-                        <Trash2 size={14} />
+                        <Trash2 size={14} className="hub-icon" aria-hidden="true" />
                       </button>
                     </div>
                   </td>
