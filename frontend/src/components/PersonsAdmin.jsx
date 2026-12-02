@@ -15,9 +15,12 @@
 //   réactivation n'est pas exposée dans l'UI v1
 //   (aucune route de liste des inactives) ;
 // - PUT = remplacement complet {kind, nom, prenom, dossierRef?, notes?,
-//   actif?} : `notes` n'est pas exposé par le lookup (clés épinglées) —
-//   l'édition ne le transmet pas (remis à NULL). Champ API-only en v1 :
-//   aucune voie d'écriture UI n'a jamais alimenté notes ;
+//   actif?} : `notes` n'est PAS exposé par le lookup (clés épinglées) —
+//   avant d'éditer ou de désactiver, la fiche complète est rechargée
+//   (GET /api/persons/{id}, notes incluses pour les appelants ≥ seuil
+//   crud — les seuls qui éditent ici) et le PUT RETRANSCrit les notes :
+//   sans ce rechargement, toute écriture depuis l'admin remettait notes
+//   à NULL en silence (fix perte de notes, arbitrage controller G2) ;
 // - DELETE → 204, ou 409 si des documents sont rattachés : le `detail`
 //   serveur (« Impossible : N document(s) rattaché(s) à cette personne »)
 //   est affiché tel quel dans le banner (formatApiError du socle).
@@ -29,7 +32,7 @@
 // et panneau métadonnées suivent sans rechargement.
 import { useEffect, useState } from 'react'
 import { Pencil, Search, Trash2 } from 'lucide-react'
-import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
+import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
 import ConfirmDialog from './ConfirmDialog.jsx'
 
 const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
@@ -64,6 +67,10 @@ function PersonEditForm({ person, onClose }) {
         prenom: prenom.trim(),
         // Chaîne vide → clé omise → remise à NULL côté serveur.
         dossierRef: dossierRef.trim() || undefined,
+        // Remplacement complet : `notes` (chargée via GET /api/persons/{id}
+        // avant l'ouverture du dialog, voir loadFullPerson) est
+        // RETRANSMISE telle quelle — l'omettre la remettrait à NULL.
+        notes: person.notes ?? undefined,
       },
     })
   }
@@ -166,6 +173,31 @@ export default function PersonsAdmin() {
   // actives only, aucune liste des inactives), on ne décoche pas à l'aveugle.
   const [toDeactivate, setToDeactivate] = useState(null)
 
+  // Fix perte de notes (arbitrage controller G2) : le lookup n'expose PAS
+  // `notes` et le PUT est un remplacement complet — avant d'ouvrir
+  // l'édition ou de désactiver, recharger la fiche complète (gate seuil
+  // `persons_lookup`, notes incluses pour les appelants ≥ seuil crud —
+  // les seuls qui éditent ici). Échec → banner en section (le front ne
+  // devine pas les notes : pas d'écriture sans payload complet).
+  const { authFetch } = useAuth()
+  const [loadError, setLoadError] = useState(null)
+  const [loadingFull, setLoadingFull] = useState(false)
+  const loadFullPerson = async (row) => {
+    setLoadError(null)
+    setLoadingFull(true)
+    try {
+      const response = await authFetch(`/api/persons/${row.extId}`)
+      const body = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(body?.detail || `Erreur ${response.status}`)
+      return body
+    } catch (error) {
+      setLoadError(error)
+      return null
+    } finally {
+      setLoadingFull(false)
+    }
+  }
+
   return (
     <section className="hub-panel hub-panel--padded">
       <div className="hub-toolbar">
@@ -201,9 +233,13 @@ export default function PersonsAdmin() {
         </div>
       )}
 
-      {(deactivatePerson.error || deletePerson.error) && (
+      {(loadError || deactivatePerson.error || deletePerson.error) && (
         <div className="hub-alert hub-alert-danger" role="alert">
-          {deactivatePerson.error ? deactivatePerson.error.message : deletePerson.error.message}
+          {loadError
+            ? loadError.message
+            : deactivatePerson.error
+              ? deactivatePerson.error.message
+              : deletePerson.error.message}
         </div>
       )}
 
@@ -251,7 +287,7 @@ export default function PersonsAdmin() {
                       <input
                         type="checkbox"
                         checked
-                        disabled={deactivatePerson.isPending}
+                        disabled={deactivatePerson.isPending || loadingFull}
                         onChange={() => setToDeactivate(person)}
                         aria-label={`Désactiver la fiche ${[person.nom, person.prenom].filter(Boolean).join(' ')}`}
                       />
@@ -263,7 +299,16 @@ export default function PersonsAdmin() {
                       <button
                         type="button"
                         className="hub-button hub-button-secondary hub-button--sm"
-                        onClick={() => setEditing(person)}
+                        onClick={async () => {
+                          // Rechargement AVANT d'ouvrir le dialog (fix
+                          // perte de notes) : le formulaire part de la
+                          // fiche complète. La fiche répond `id` (clés
+                          // épinglées du détail) — normalisé en `extId`
+                          // pour le PUT du formulaire.
+                          const full = await loadFullPerson(person)
+                          if (full) setEditing({ ...full, extId: full.id ?? person.extId })
+                        }}
+                        disabled={loadingFull}
                         title="Modifier la personne"
                       >
                         <Pencil size={14} />
@@ -314,19 +359,31 @@ export default function PersonsAdmin() {
         open={Boolean(toDeactivate)}
         title={`Désactiver « ${toDeactivate ? [toDeactivate.prenom, toDeactivate.nom].filter(Boolean).join(' ') : ''} » ?`}
         confirmLabel="Désactiver"
-        pending={deactivatePerson.isPending}
+        pending={deactivatePerson.isPending || loadingFull}
         onClose={() => setToDeactivate(null)}
-        onConfirm={() => {
+        onConfirm={async () => {
           if (!toDeactivate) return
+          // Rechargement AVANT le PUT (remplacement complet, fix perte de
+          // notes) : les notes de la fiche complète sont retranscrites —
+          // sinon désactiver = remise à NULL silencieuse.
+          const full = await loadFullPerson(toDeactivate)
+          if (!full) {
+            // Échec du rechargement : le banner vit en SECTION, derrière
+            // l'overlay du dialog → fermer pour le rendre visible (miroir
+            // onSettled des mutations, qui ferme aussi sur erreur).
+            setToDeactivate(null)
+            return
+          }
           deactivatePerson.mutate(
             {
               id: toDeactivate.extId,
               body: {
-                kind: toDeactivate.kind,
-                nom: toDeactivate.nom,
-                prenom: toDeactivate.prenom,
-                dossierRef: toDeactivate.dossierRef || undefined,
+                kind: full.kind ?? toDeactivate.kind,
+                nom: full.nom ?? toDeactivate.nom,
+                prenom: full.prenom ?? toDeactivate.prenom,
+                dossierRef: (full.dossierRef ?? toDeactivate.dossierRef) || undefined,
                 actif: false,
+                notes: full.notes ?? undefined,
               },
             },
             { onSettled: () => setToDeactivate(null) },
