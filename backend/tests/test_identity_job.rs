@@ -788,27 +788,56 @@ async fn doc_ia_unreachable_means_nothing() {
 #[tokio::test]
 async fn ai_disabled_means_no_doc_ia_call() {
     let ai = MockServer::start().await;
-    // GED_AI_ENABLED=0 : doc-ia pourtant DÉCOUVERT (le stub répondrait) —
-    // mais le gate court AVANT tout appel : zéro requête HTTP vers doc-ia.
+    // GED_AI_ENABLED=0 : doc-ia pourtant DÉCOUVERT (les mocks répondraient
+    // s'ils étaient montés) — le gate court AVANT tout appel. Deux documents
+    // dans ce test :
+    // 1. texte NE matchant AUCUNE fiche → la branche candidat doc-ia est
+    //    ATTEINTE et doit être court-circuitée par le gate : Nothing +
+    //    ZÉRO appel HTTP (assertion DISCRIMINANTE : sans le gate, le POST
+    //    partirait vers le mock et received_requests() ne serait plus vide) ;
+    // 2. texte matchant UNE fiche exacte → le scan LOCAL du Task 2 reste
+    //    actif malgré GED_AI_ENABLED=0 (auto-rattachement).
     let Some(ctx) = mount_with_docia(&[("GED_AI_ENABLED", "0")], ai).await else {
         return;
     };
-    // Le scan LOCAL du Task 2 reste actif sans doc-ia : match exact →
-    // auto-rattachement comme d'habitude.
-    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
-    let doc = insert_doc_for_doc_ia(
+
+    // 1. Gate OFF + 0 match local : la branche candidat est atteinte mais
+    //    bloquée AVANT tout accès disque/réseau.
+    seed_person(&ctx, "p1", "client", "Martin", "Claire").await;
+    let sans_match = insert_doc_for_doc_ia(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Rapport de visite a domicile, dossier 2026-042.",
+    )
+    .await;
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &sans_match).await;
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "gate OFF + 0 match : Nothing : {outcome:?}"
+    );
+    assert!(
+        identity_suggestion(&ctx, &sans_match).await.is_none(),
+        "aucune suggestion candidate quand l'IA est désactivée"
+    );
+
+    // 2. Scan local toujours actif sans IA : match exact → auto-rattachement.
+    seed_person(&ctx, "p2", "client", "Dupont", "Marie").await;
+    let avec_match = insert_doc_for_doc_ia(
         &ctx,
         Some(SEED_CONTRAT),
         "Contrat remis a dupont marie le 3 juin.",
     )
     .await;
-
-    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
-
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &avec_match).await;
     assert!(
-        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p2"),
         "scan local actif même sans IA : {outcome:?}"
     );
+
+    // Les DEUX documents confondus : AUCUN appel HTTP doc-ia (miroir du pin
+    // Review I3 : l'invariant est épinglé sur l'endpoint VIVANT — un stub
+    // sur un endpoint mort passerait trivialement).
     let requetes = ctx
         .ai
         .as_ref()
