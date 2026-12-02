@@ -199,6 +199,86 @@ async fn defaults_seeded() {
 }
 
 // ---------------------------------------------------------------------------
+// Bypass service account (follow-ups reviews v0.24 — miroir `allowed_domains`
+// de routes/domain.rs : un token service (M2M) ou un rôle app admin traverse
+// AVANT la comparaison de rôle — les seuils gouvernent les humains, pas les
+// services)
+// ---------------------------------------------------------------------------
+
+/// JWT Hub de test TYPE SERVICE (M2M) — `type: "service"` + rôle app
+/// « service » (les deux signaux `is_service_account` hub-client ; miroir
+/// `token_for` harness sinon).
+fn service_token_for(ctx: &Ctx, sub: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    common::encode_token(
+        &ctx.key,
+        "kid-test",
+        json!({
+            "sub": sub,
+            "apps": {"mon-app": "service"},
+            "type": "service",
+            "exp": now + 600,
+            "iat": now,
+            "jti": "svc1",
+            "roles": [],
+        }),
+    )
+}
+
+/// Un token SERVICE traverse les seuils, même relevés au-dessus de son rôle
+/// effectif : seuil `persons_lookup` relevé à `admin` → un manager humain
+/// est 403, le service account passe (200 lookup + 201 création, seuil
+/// `persons_crud`). SANS le bypass, le service (niveau 3) serait refusé par
+/// le seuil admin (niveau 4) — le test est discriminant.
+#[tokio::test]
+async fn service_account_bypasses_thresholds() {
+    let Some(ctx) = mount().await else { return };
+    let service = service_token_for(&ctx, "svc-ged");
+
+    // Seuil relevé à admin : les humains sous admin sont refusés.
+    let (status, body) = set_threshold(&ctx, "persons_lookup", "admin").await;
+    assert_eq!(status, 200, "{body}");
+
+    // Manager humain → 403 (le seuil s'applique bien).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "GET",
+            "/api/persons/lookup?q=martin",
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "manager sous seuil admin : {body}");
+
+    // Service account → 200 (bypass AVANT la comparaison de rôle).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/persons/lookup?q=martin", Some(&service), None),
+    )
+    .await;
+    assert_eq!(status, 200, "service traverse le seuil admin : {body}");
+    assert_eq!(body["degraded"], json!(false), "{body}");
+
+    // Idem côté CRUD : création de fiche par le service (seuil persons_crud
+    // manager > service niveau 3 en apparence — le bypass s'applique).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            "/api/persons",
+            Some(&service),
+            Some(json!({"kind": "client", "nom": "SERVICE", "prenom": "Bot"})),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "service traverse persons_crud : {body}");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // threshold_change_applies_immediately — PUT admin puis re-appel SANS
 // redémarrage (lecture 1-ligne PK par requête, sans cache)
 // ---------------------------------------------------------------------------

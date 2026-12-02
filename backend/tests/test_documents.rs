@@ -542,12 +542,6 @@ async fn upload_partial_ext_fields_is_422() {
     // Requêtes invalides : aucune résolution d'identité (l'upload est
     // refusé AVANT la lecture persons — le 422 de la paire prime).
     let (_, list) = serve(
-        ctx.router.clone(),
-        request("GET", "/api/documents", Some(&ctx.user), None),
-    )
-    .await;
-    assert_eq!(list_len(&list), 0, "rien écrit : {list}");
-    let (_, list) = serve(
         ctx.router,
         request("GET", "/api/documents", Some(&ctx.user), None),
     )

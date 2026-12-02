@@ -985,6 +985,89 @@ async fn rename_refreshes_identity_suggestion() {
     ctx.teardown().await;
 }
 
+/// Pin 401 byte-exact sur le sous-router persons (follow-ups reviews v0.24)
+/// : sans token, la gate hub-client du `route_layer` répond 401
+/// `{"detail":"Token d'authentification requis"}` — JAMAIS réécrit ici.
+#[tokio::test]
+async fn persons_router_pin_401_without_token() {
+    let Some(ctx) = mount().await else { return };
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/persons/lookup?q=martin", None, None),
+    )
+    .await;
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Token d'authentification requis"}),
+        "401 byte-exact hub-client : {body}"
+    );
+    ctx.teardown().await;
+}
+
+/// Fix TOCTOU (follow-ups reviews v0.24) : `deactivate_delete` est passé
+/// single-statement (`DELETE … WHERE NOT EXISTS (…)` — la garde documents
+/// est évaluée DANS le DELETE, plus de fenêtre count-then-delete). Contrat
+/// INCHANGÉ, épinglé en appel direct : `Blocked(n)` si des documents vivants
+/// sont rattachés (rien supprimé), `Deleted` sinon (ligne supprimée).
+#[tokio::test]
+async fn deactivate_delete_outcomes_unchanged() {
+    let Some(db) = setup_test_db().await else { return };
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')")
+        .execute(&pool)
+        .await
+        .expect("INSERT p1");
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'client', 'MARTIN', 'Leo')")
+        .execute(&pool)
+        .await
+        .expect("INSERT p2");
+    // p1 rattachée à un document VIVANT ; un document SOFT-DELETED (p2) ne
+    // bloque PAS (deleted_at IS NULL dans la garde).
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
+         VALUES ('d1', NULL, 't', 'f.pdf', '/tmp/f.pdf', 1, '00', 'tester', \
+         'local', 'client', 'p1', 'DUPONT', 'Eve')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT document vivant rattaché à p1");
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, \
+         size_bytes, sha256, uploaded_by, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
+         deleted_at) \
+         VALUES ('d2', NULL, 't', 'g.pdf', '/tmp/g.pdf', 1, '01', 'tester', \
+         'local', 'client', 'p2', 'MARTIN', 'Leo', NOW())",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT document soft-deleted rattaché à p2");
+
+    // p1 : documents vivants → Blocked(1), ligne INTACTE.
+    use ged_am::persons::{deactivate_delete, DeleteOutcome};
+    let outcome = deactivate_delete(&pool, "p1").await.expect("deactivate_delete p1");
+    assert_eq!(outcome, DeleteOutcome::Blocked(1), "vivants → Blocked(n) : {outcome:?}");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p1'")
+        .fetch_one(&pool)
+        .await
+        .expect("lecture persons");
+    assert_eq!(count, 1, "Blocked : rien supprimé");
+
+    // p2 : SEUL document soft-deleted → Deleted, ligne supprimée.
+    let outcome = deactivate_delete(&pool, "p2").await.expect("deactivate_delete p2");
+    assert_eq!(outcome, DeleteOutcome::Deleted, "soft-deleted seul → Deleted : {outcome:?}");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p2'")
+        .fetch_one(&pool)
+        .await
+        .expect("lecture persons");
+    assert_eq!(count, 0, "Deleted : ligne supprimée");
+
+    teardown_db(&db.name).await;
+}
+
 // ---------------------------------------------------------------------------
 // Migration 017 — état FINAL après toutes les migrations
 // ---------------------------------------------------------------------------

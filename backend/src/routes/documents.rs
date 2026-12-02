@@ -143,12 +143,22 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 // Routeur — GET/download gated USER, écritures gated MANAGER (sous-router)
 // ---------------------------------------------------------------------------
 
+/// Limite de corps des SOUS-ROUTEURS d'écriture (follow-ups reviews v0.24 :
+/// partagée write_threshold/write_manager — une seule formule canonique) :
+/// taille max × nb fichiers + marge multipart (en-têtes, boundaries) — le
+/// défaut axum (2 Mo) est insuffisant pour 10 × 50 Mo.
+fn write_body_limit(ged: &GedSettings) -> usize {
+    (ged
+        .ged_max_file_size_bytes
+        .saturating_mul(ged.ged_max_files_per_upload as u64) as usize)
+        .saturating_add(1_048_576)
+}
+
 /// Routeur documents — fusionné dans [`super::ged_router`]. Settings
 /// explicites (Task 7b) : la limite de corps multipart est calculée AU
 /// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
 /// upload` + marge).
-pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
-    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
+pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
     // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
     // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
     // sur `/{id}`), détail, versions, suggestions IA (Task 4, design
@@ -176,12 +186,7 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
         // multipart (en-têtes, boundaries).
-        .layer(DefaultBodyLimit::max(
-            (ged.ged_max_file_size_bytes.saturating_mul(
-                ged.ged_max_files_per_upload as u64,
-            ) as usize)
-                .saturating_add(1_048_576),
-        ));
+        .layer(DefaultBodyLimit::max(write_body_limit(ged)));
     // Écriture MANAGER FIXE (hors périmètre des seuils — ruling 02/12 :
     // « un choix humain/manager n'est pas contournable via seuil ») :
     // soft delete, reindex unitaire, analyse IA, « ignorer » une suggestion
@@ -194,7 +199,13 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
             "/api/documents/{id}/suggestions/{kind}",
             delete(delete_document_suggestion),
         )
-        .route_layer(Extension(require_role(RoleLevel::MANAGER)));
+        .route_layer(Extension(require_role(RoleLevel::MANAGER)))
+        // Limite de corps EXPLICITE (follow-ups reviews v0.24 — miroir
+        // write_threshold, même formule) : aucune de ces routes n'accepte de
+        // gros multipart, mais laisser le défaut axum (2 Mo) s'appliquer
+        // serait un comportement accidentel — la borne suit la même config
+        // GED pour tout le sous-routeur d'écriture.
+        .layer(DefaultBodyLimit::max(write_body_limit(ged)));
     read.merge(write_threshold)
         .merge(write_manager)
         .with_state(state)

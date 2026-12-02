@@ -168,7 +168,27 @@ pub async fn update_person(
 /// VIVANTS sont rattachés (ext_id = id de la fiche), sinon la ligne est
 /// supprimée ([`DeleteOutcome::Deleted`]). La désactivation (PUT
 /// actif=false) reste la voie recommandée pour une fiche historique.
+///
+/// Fix TOCTOU (follow-ups reviews v0.24) : la garde est évaluée DANS le
+/// DELETE (`NOT EXISTS`, même snapshot + verrou de ligne) — plus de fenêtre
+/// count-then-delete où un rattachement concurrent faisait sauter la
+/// suppression entre le comptage et le DELETE. `Blocked` recompte ensuite
+/// pour le message 409 (chemin refusé uniquement ; la route répond 404 en
+/// amont pour un id inconnu — ici `Blocked(0)` signifierait « disparue
+/// entre-temps »).
 pub async fn deactivate_delete(pool: &PgPool, id: &str) -> Result<DeleteOutcome, sqlx::Error> {
+    let deleted = sqlx::query(
+        "DELETE FROM persons WHERE id = $1 \
+         AND NOT EXISTS (SELECT 1 FROM documents WHERE ext_id = $1 AND deleted_at IS NULL)",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    if deleted.rows_affected() == 1 {
+        return Ok(DeleteOutcome::Deleted);
+    }
+    // Bloqué : documents vivants rattachés (recompte pour le 409 — la
+    // requête ci-dessus n'a RIEN supprimé, garde NOT EXISTS).
     let (count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM documents \
          WHERE ext_id = $1 AND deleted_at IS NULL",
@@ -176,14 +196,7 @@ pub async fn deactivate_delete(pool: &PgPool, id: &str) -> Result<DeleteOutcome,
     .bind(id)
     .fetch_one(pool)
     .await?;
-    if count > 0 {
-        return Ok(DeleteOutcome::Blocked(count));
-    }
-    sqlx::query("DELETE FROM persons WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(DeleteOutcome::Deleted)
+    Ok(DeleteOutcome::Blocked(count))
 }
 
 /// Fiches ACTIVES (tous kinds ou filtrées) — consommé par le job `identity`

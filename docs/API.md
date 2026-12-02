@@ -1367,7 +1367,9 @@ Quatre opérations sont gated par des **seuils de rôles configurables en base**
 les ajuste depuis l'UI des Paramètres et l'effet est **immédiat, sans
 redémarrage** (lecture DB par requête, sans cache). La hiérarchie hub-client
 reste la base : un rôle ≥ seuil passe (`viewer` < `user` < `manager` <
-`admin`).
+`admin`). **Bypass** (follow-ups reviews 02/12, miroir du cloisonnement
+domaine) : un token **service account** (M2M inter-apps) ou un rôle app
+`admin` traverse les seuils — ils gouvernent les humains, pas les services.
 
 | Clé | Opération | Défaut seedé |
 |-----|-----------|--------------|
