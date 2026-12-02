@@ -5,7 +5,8 @@
 //! Task 1) — table `role_thresholds` (migration 018) + gates dynamiques :
 //! - 4 défauts seedés (`persons_lookup=user`, `documents_upload=user`,
 //!   `documents_edit=manager`, `persons_crud=manager`) visibles via
-//!   `GET /api/thresholds` (authentifié USER, lecture seule) et
+//!   `GET /api/thresholds` (authentifiée VIEWER — tout token valide,
+//!   lecture seule pour le front, lisible même sous seuils abaissés) et
 //!   `GET /api/admin/thresholds` (ADMIN, avec `default` + `description`) ;
 //! - `PUT /api/admin/thresholds/{key}` applique IMMÉDIATEMENT (sans
 //!   redémarrage — lecture DB par requête, sans cache) ;
@@ -143,8 +144,10 @@ async fn set_threshold(ctx: &Ctx, key: &str, min_role: &str) -> (axum::http::Sta
 async fn defaults_seeded() {
     let Some(ctx) = mount().await else { return };
 
-    // GET /api/thresholds (authentifié USER — lecture seule pour le front) :
-    // les 4 valeurs effectives = défauts seedés.
+    // GET /api/thresholds (authentifiée VIEWER — tout token valide, lecture
+    // seule pour le front ; route_layer VIEWER, pas USER : lisible même
+    // sous seuils abaissés à viewer, review G1f-2) : les 4 valeurs
+    // effectives = défauts seedés.
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/thresholds", Some(&ctx.user), None),
@@ -152,6 +155,16 @@ async fn defaults_seeded() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, defaults_json(), "défauts seedés : {body}");
+
+    // Pin route_layer VIEWER : le token le plus faible lit aussi les
+    // seuils (le front en a besoin pour afficher les bonnes actions).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/thresholds", Some(&ctx.viewer), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, defaults_json(), "seuils lisibles au viewer : {body}");
 
     // Shape exacte : 4 clés, aucune extra.
     let obj = body.as_object().expect("objet");

@@ -7,10 +7,13 @@
 //! - `PUT /api/admin/thresholds/{key}` body `{"min_role": "user"}` (ADMIN) :
 //!   upsert immédiat (effet au prochain appel, sans redémarrage) — 404 clé
 //!   inconnue, 422 rôle inconnu (jamais d'élévation silencieuse) ;
-//! - `GET /api/thresholds` (authentifié USER, lecture seule) : les 4
-//!   valeurs effectives `{persons_lookup: "user", …}` — option A PINNÉE
-//!   (arbitrage builder) : le front reflète ce que le serveur décide, il ne
-//!   devine aucun seuil.
+//! - `GET /api/thresholds` (route read authentifiée VIEWER, lecture seule) :
+//!   les 4 valeurs effectives `{persons_lookup: "user", …}` — option A
+//!   PINNÉE (arbitrage builder) : le front reflète ce que le serveur
+//!   décide, il ne devine aucun seuil. VIEWER (pas USER) : si l'admin
+//!   abaisse un seuil à viewer, le viewer doit pouvoir lire les seuils
+//!   pour que le front lui montre les bons boutons (l'authentification
+//!   reste la gate — review wave finale G1f-2).
 //!
 //! 401/403 des gates hub-client (route_layer ADMIN / USER) inchangés
 //! byte-exact ; les 404/422 métier suivent le pattern `detail_response`.
@@ -32,8 +35,9 @@ use super::detail_response;
 use crate::thresholds::{self, THRESHOLDS};
 
 /// Routeur des seuils — fusionné dans [`super::ged_router`]. Deux gates :
-/// ADMIN sur `/api/admin/*` (écriture + lecture enrichie), USER sur
-/// `GET /api/thresholds` (lecture seule, option A).
+/// ADMIN sur `/api/admin/*` (écriture + lecture enrichie), VIEWER (i.e.
+/// tout token valide) sur `GET /api/thresholds` (lecture seule, option A —
+/// lisible même sous seuils abaissés à viewer).
 pub fn thresholds_admin_router(state: Arc<AppState>) -> Router {
     let admin = Router::new()
         .route("/api/admin/thresholds", get(list_thresholds))
@@ -41,7 +45,12 @@ pub fn thresholds_admin_router(state: Arc<AppState>) -> Router {
         .route_layer(Extension(require_role(RoleLevel::ADMIN)));
     let read = Router::new()
         .route("/api/thresholds", get(effective_thresholds))
-        .route_layer(Extension(require_role(RoleLevel::USER)));
+        // VIEWER, pas USER : la route ne sert QU'À lire les seuils (option
+        // A) — si l'admin abaisse un seuil (ex. persons_lookup=viewer), un
+        // viewer doit encore pouvoir lire les valeurs pour que le front
+        // lui montre les bonnes actions ; l'authentification reste la gate
+        // (review wave finale G1f-2).
+        .route_layer(Extension(require_role(RoleLevel::VIEWER)));
     admin.merge(read).with_state(state)
 }
 
