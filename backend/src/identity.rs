@@ -74,17 +74,36 @@ pub enum IdentityOutcome {
 }
 
 /// Normalisation d'appariement (casse + accents ignorés) : lowercase puis
-/// décomposition NFD, diacritiques supprimés, TOUT séparateur (ponctuation,
-/// tiret, apostrophe, espace multiple) réduit à un espace — « DÚPONT »,
-/// « dupont », « Dupont » → « dupont » ; « Marie-Claire » → « marie
-/// claire ». Le matching compare ensuite des TOKENS entiers (word-boundary
-/// exact par égalité : « dupont » ne matche jamais « duplex »).
+/// décomposition NFKD, **combining marks filtrés** (diacritiques portés par
+/// la lettre décomposée — « Émilie » → « emilie », « DÚPONT » → « dupont »,
+/// « Lefèvre » → « lefevre ») puis TOUT autre caractère (ponctuation, tiret,
+/// apostrophe, espace multiple) réduit à un espace — « Marie-Claire » →
+/// « marie claire ». Le matching compare ensuite des TOKENS entiers
+/// (word-boundary exact par égalité : « dupont » ne matche jamais « duplex »,
+/// et « d u pont » jamais « dupont » — les espaces restent des séparateurs).
 /// `pub(crate)` : épinglé par les tests du matching.
 pub(crate) fn normalize(s: &str) -> String {
     s.to_lowercase()
         .nfkd()
+        // Diacritiques d'abord FILTRÉS (sinon ils deviendraient des espaces
+        // et scinderaient le mot : « Émilie » → e/le/ve).
+        .filter(|c| !is_combining_mark(*c))
         .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
         .collect()
+}
+
+/// Combining marks (catégorie Unicode Mn) déposés par la décomposition NFKD —
+/// plages usuelles : diacritical marks de base + les trois rangées
+/// supplémentaires. Sans dépendance nouvelle (pas de general-category) : les
+/// lettres latines accentuées tombent dans U+0300..U+036F, les rangées
+/// étendues couvrent les cas exotiques.
+fn is_combining_mark(c: char) -> bool {
+    matches!(c,
+        '\u{0300}'..='\u{036F}' // combining diacritical marks
+        | '\u{1AB0}'..='\u{1AFF}' // combining diacritical marks extended
+        | '\u{1DC0}'..='\u{1DFF}' // combining diacritical marks supplement
+        | '\u{20D0}'..='\u{20F0}' // combining marks for symbols
+    )
 }
 
 /// Le texte normalisé contient-il les tokens du nom dans l'ordre direct

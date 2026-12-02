@@ -276,6 +276,90 @@ async fn exact_match_auto_attaches_despite_case_and_accents() {
 }
 
 // ---------------------------------------------------------------------------
+// Accents : tolérance RÉELLE (NFKD + filtrage des combining marks) — wave
+// finale. Le bug historique : après NFKD, TOUT non-alnum-ASCII (donc les
+// combining marks U+0301…) devenait un espace → « Émilie » se scindait en
+// tokens e/le/ve et ne matchait jamais « emilie ».
+// ---------------------------------------------------------------------------
+
+/// Fiche accentuée vs texte OCR sans accents : « Émilie Martin » (fiche) doit
+/// rattraper « emilie martin » (texte).
+#[tokio::test]
+async fn accented_person_matches_unaccented_text() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "p1", "client", "Martin", "Émilie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "contrat remis a emilie martin le 3 juin",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "fiche accentuée vs texte sans accents → AutoAttached(p1) : {outcome:?}"
+    );
+    let (ext_source, _, ext_id, ext_nom, ext_prenom) = ext_of(&ctx, &doc).await;
+    assert_eq!(ext_source.as_deref(), Some("local"));
+    assert_eq!(ext_id.as_deref(), Some("p1"));
+    assert_eq!(
+        (ext_nom.as_deref(), ext_prenom.as_deref()),
+        (Some("Martin"), Some("Émilie")),
+        "snapshot de la fiche (accents d'origine conservés)"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Inverse : fiche sans accents vs texte accentué (miroir du scan OCR).
+#[tokio::test]
+async fn unaccented_person_matches_accented_text() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "p1", "client", "Martin", "Emilie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Rapport pour ÉMILIE MARTIN",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "fiche sans accents vs texte accentué → AutoAttached(p1) : {outcome:?}"
+    );
+
+    ctx.teardown().await;
+}
+
+/// Non-régression : les espaces restent des séparateurs de tokens — une fois
+/// les combining marks filtrés, « D ú pont » donne les tokens d/u/pont et ne
+/// doit JAMAIS matcher « Dupont » (interdit de compacter les séparateurs).
+#[tokio::test]
+async fn spaced_out_name_never_matches() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Mention D ú pont dans la marge, sans identité complète.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    assert_eq!(
+        outcome, IdentityOutcome::Nothing,
+        "espaces = séparateurs : pas de faux positif : {outcome:?}"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
 // Homonymes → suggestion {matches}, JAMAIS d'UPDATE (Review Focus 3)
 // ---------------------------------------------------------------------------
 
