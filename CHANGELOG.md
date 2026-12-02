@@ -1,3 +1,40 @@
+## [0.23.0] - 2 décembre 2026
+
+### ⚡ Identités clients/salariés locales + rattachement IA hybride — sortie de proxy-metier
+
+- **Sortie de la dépendance PhiliaNG** : suppression des modules `proxy_metier`/`person_cache`
+  et de l'entrée `proxy-metier` de `depends.yaml` — plus aucun 503 réseau pour rattacher un
+  document, la résolution d'identité est 100 % locale
+- **Migration 017** : table `persons` restaurée (kind, nom, prénom, dossier_ref, notes, actif),
+  `person_cache` supprimée, CHECK élargies (`ai_suggestions_kind_check` → `identity`,
+  `ai_events_event_check` → `identity_auto`, `jobs_job_type_check` → `identity`) ; PAS de DEFAULT
+  sur `documents.ext_source` (la CHECK tout-ou-rien l'interdit) — `ext_source='local'` porté par
+  le code sur toutes les nouvelles écritures
+- **CRUD `/api/persons`** (POST/PUT/DELETE + lookup local, MANAGER) : contrat de réponse lookup
+  inchangé `{degraded, results}` camelCase (clés Philia à null) + champ `dossierRef` ;
+  renommage → propagation aux snapshots `ext_nom/ext_prenom` des documents rattachés + job sync
+  Meili ; suppression dure refusée 409 si documents rattachés
+- **Job worker `identity`** (knob `GED_IDENTITY_MATCH`, défaut ON, indépendant de
+  `GED_AI_ENABLED`) : scan local exact normalisé du texte extrait (NFKD + filtrage combining
+  marks, word-boundary, « prénom nom » et « nom prénom ») — 1 match → auto-rattachement (garde
+  anti-course `ext_id IS NULL`) + event `identity_auto` + sync ; homonymes → suggestion
+  `{matches}` ; aucun match → candidat doc-ia best-effort → suggestion `{candidate}` de
+  création ; job sauté si identité déjà posée ; enfilé à la 1re extraction et par la
+  ré-analyse manuelle (avant la garde 409 IA — le corpus existant est traitable à la demande)
+- **API suggestions** : `GET /api/documents/{id}/suggestions` (USER) et
+  `DELETE /api/documents/{id}/suggestions/{kind}` (MANAGER) ; purge `identity` au rattachement
+  PUT et à l'auto-rattachement (jamais de carte fantôme)
+- **Frontend** : PersonSearchField local (badge dégradé/cache retiré, `dossierRef` affiché,
+  création inline « Créer « q » » depuis le champ identité), carte suggestion IA dans le
+  panneau méta (choix homonymes / Créer et rattacher / Ignorer), onglet Admin « Personnes »
+  (recherche, édition, désactivation avec confirmation, suppression gardée 409)
+- Filtrage des candidats respectant `document_types.applies_to` ; knob documenté dans
+  `.env.example` ; `docs/API.md` réécrite (lookup local, CRUD persons, suggestions, job)
+- Tests : 271 verts — nouvelles suites `test_persons_local`, `test_identity_job`,
+  `test_persons_suggestions_api` ; sorties `test_proxy_metier`/`test_person_cache`/
+  `test_persons_lookup` (sémantique supprimée) ; validé en atelier sur clone DB
+  (auto-attach, homonymes, purge, propagation de renommage, 409)
+
 ## [0.22.2] - 1er décembre 2026
 
 ### ⚡ Badge IA en direct réduit aux 3 points animés
