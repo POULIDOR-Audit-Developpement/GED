@@ -724,6 +724,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "wiremock",
 ]

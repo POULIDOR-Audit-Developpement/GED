@@ -11,6 +11,7 @@
 pub mod ai;
 pub mod docia;
 pub mod extraction;
+pub mod identity;
 pub mod meili;
 pub mod meta_defaults;
 pub mod persons;

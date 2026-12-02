@@ -3232,6 +3232,26 @@ async fn analyze_document(
         return response;
     }
 
+    // Job `identity` (Task 2, design 2026-12-02) : enfilé AVANT le garde
+    // service IA — la détection locale ne dépend pas de doc-ia (le corpus
+    // existant est couvert par la ré-analyse manuelle). Uniquement knob
+    // actif + document PAS déjà rattaché (le job se re-protège lui-même :
+    // ext_id posé → Skipped, jamais d'écrasement d'un choix humain). Écriture
+    // contrôlée (miroir enqueue ci-dessous) : une panne DB remonte 500.
+    if ged.ged_identity_match && row.ext_id.is_none() {
+        let identity_job_id = uuid::Uuid::new_v4().to_string();
+        let enqueued = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+        )
+        .bind(&identity_job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await;
+        if let Err(err) = enqueued {
+            return db_error("Enqueue détection identité", err);
+        }
+    }
+
     // Garde service IA : désactivé (settings) ou doc-ia absent de la
     // découverte M2M → 409 immédiat. Résolution LOCALE en cache (aucun
     // réseau lent ici — miroir ai_status) : l'utilisateur sait AVANT

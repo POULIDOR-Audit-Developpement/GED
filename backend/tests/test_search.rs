@@ -663,6 +663,11 @@ async fn sync_pushes_meili_doc() {
         "texte extrait en base"
     );
 
+    // Run manuel #1bis : le job `identity` (enfilé par l'extract AVANT le
+    // sync, design 2026-12-02) tourne — aucune fiche `persons` semée →
+    // Nothing, aucun job supplémentaire (le push reste unique).
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job identity claimé (no-op)");
+
     // Run manuel #2 : le job `sync` → push Meili du document complet.
     assert!(run_once(&ctx.state, &ctx.ged).await, "job sync claimé");
     let pushes = received_json(&ctx.server, "POST", DOCS_ROUTE).await;
@@ -695,12 +700,14 @@ async fn sync_pushes_meili_doc() {
         "text_content poussé : {pushed}"
     );
 
-    // Les DEUX jobs sont 'done'.
+    // Les TROIS jobs sont 'done' : extract (design 2026-12-02 : + job
+    // `identity` enfilé par l'extract — aucune fiche semée → Nothing) +
+    // sync.
     let (states): Vec<(String,)> = sqlx::query_as("SELECT state FROM jobs ORDER BY created_at")
         .fetch_all(&ctx.state.pool)
         .await
         .expect("lecture jobs");
-    assert_eq!(states.len(), 2, "extract + sync");
+    assert_eq!(states.len(), 3, "extract + identity + sync");
     assert!(states.iter().all(|(s,)| s == "done"), "{states:?}");
 
     ctx.teardown().await;

@@ -1,0 +1,486 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
+
+//! Tests du job `identity` (design 2026-12-02-ged-identites-locales, Task 2)
+//! — rattachement IA hybride, scan local exact du `text_content` :
+//! - match exact NORMALISÉ (casse/accents ignorés, word-boundary, ordre
+//!   « prénom nom » ET « nom prénom ») → auto-rattachement silencieux :
+//!   UPDATE documents.ext_* (ext_source='local') + event `identity_auto` +
+//!   job `sync` Meili ;
+//! - homonymes (≥ 2 fiches distinctes) → JAMAIS d'UPDATE : suggestion
+//!   `ai_suggestions` kind `identity` `{matches: [...]}` ;
+//! - document déjà rattaché (ext_id posé) → job sauté (jamais d'écrasement
+//!   d'un choix humain) ;
+//! - `document_types.applies_to` filtre les candidats (pas d'auto
+//!   cross-kind) ;
+//! - knob `GED_IDENTITY_MATCH` : défaut actif — enfilé à l'ingestion MÊME
+//!   sans IA (GED_AI_ENABLED=0, la détection locale ne dépend pas de
+//!   doc-ia) ; `=0` → plus aucun job identity enfilé.
+//!
+//! Mirroir `test_worker` : PostgreSQL réel jetable, skip gracieux sans DB,
+//! extraction réelle pdftotext (skip si absent de l'hôte — rejeu
+//! in-container via verify-feature).
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use common::{
+    apply_app_migrations, fresh_pool, has_bin, minimal_pdf, mount_meili, setup_test_db,
+    state_with_jwks, teardown_db, test_config,
+};
+use ged_am::identity::{run_identity_job, IdentityOutcome};
+use ged_am::settings::GedSettings;
+use ged_am::worker::run_once;
+use hub_client::state::AppState;
+use serde_json::{json, Value};
+
+/// id du type seedé `contrat` (both) — migration 001.
+const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
+/// id du type seedé `bulletin_salaire` (applies_to salarie) — migration 006.
+const SEED_BULLETIN: &str = "20765de9-8f07-4dc3-b91e-90a311edf334";
+
+/// Contexte : state (pool) + settings (`ged`) + DB jetable + Meili simulé.
+/// `overrides` : paires GED_* injectées dans les settings (knob…).
+async fn mount(overrides: &[(&str, &str)]) -> Option<Ctx> {
+    let db = setup_test_db().await?;
+    let server = mockito_server().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let mut cfg = test_config(&server);
+    for (key, value) in overrides {
+        cfg.insert(key.to_string(), value.to_string());
+    }
+    let ged = Arc::new(GedSettings::from_map(&cfg));
+    let state = state_with_jwks(&server, pool, &key, cfg).await;
+    Some(Ctx {
+        state,
+        ged,
+        db_name: db.name,
+    })
+}
+
+/// Meili simulé (health/index/settings) — le mount_meili du harness attend
+/// un MockServer ; petit wrapper nommé pour la lisibilité.
+async fn mockito_server() -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    mount_meili(&server).await;
+    server
+}
+
+struct Ctx {
+    state: Arc<AppState>,
+    ged: Arc<GedSettings>,
+    db_name: String,
+}
+
+impl Ctx {
+    async fn teardown(self) {
+        self.state.pool.close().await;
+        teardown_db(&self.db_name).await;
+    }
+}
+
+/// Seed d'une fiche locale à id FIXE (l'id devient l'ext_id attendu).
+async fn seed_person(ctx: &Ctx, id: &str, kind: &str, nom: &str, prenom: &str) {
+    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(kind)
+        .bind(nom)
+        .bind(prenom)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("seed persons");
+}
+
+/// INSERT direct d'un document + texte extrait déjà en base (état post-`extract`
+/// posé manuellement — run_identity_job lit `text_content`, jamais le fichier).
+async fn insert_doc_with_text(ctx: &Ctx, type_id: Option<&str>, text: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, text_content, search_status) \
+         VALUES ($1, $2, 'Document test', 'test.pdf', $3, 'application/pdf', 10, $4, \
+         'tester', $5, 'indexed')",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(format!("bulk/{id}.pdf"))
+    .bind("0".repeat(64))
+    .bind(text)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT document avec texte");
+    id
+}
+
+/// INSERT d'un document DÉJÀ rattaché (ext_* complets, CHECK 003).
+async fn insert_attached_doc(ctx: &Ctx, text: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, text_content, search_status, \
+         ext_source, ext_kind, ext_id, ext_nom, ext_prenom) \
+         VALUES ($1, $2, 'Déjà rattaché', 'test.pdf', $3, 'application/pdf', 10, $4, \
+         'tester', $5, 'indexed', 'local', 'client', 'zz', 'AUTRE', 'Nom')",
+    )
+    .bind(&id)
+    .bind(SEED_CONTRAT)
+    .bind(format!("bulk/{id}.pdf"))
+    .bind("0".repeat(64))
+    .bind(text)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT document rattaché");
+    id
+}
+
+async fn ext_of(ctx: &Ctx, doc_id: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT ext_source, ext_kind, ext_id, ext_nom, ext_prenom \
+         FROM documents WHERE id = $1",
+    )
+    .bind(doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture ext_*")
+}
+
+/// Nombre de lignes ai_events d'un document (tous events).
+async fn events_count(ctx: &Ctx, doc_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM ai_events WHERE document_id = $1")
+        .bind(doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count ai_events")
+}
+
+/// Nombre de jobs `identity` d'un document.
+async fn identity_jobs(ctx: &Ctx, doc_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'identity'",
+    )
+    .bind(doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs identity")
+}
+
+/// Suggestion identity d'un document (result JSON), si posée.
+async fn identity_suggestion(ctx: &Ctx, doc_id: &str) -> Option<Value> {
+    sqlx::query_scalar::<_, Value>(
+        "SELECT result FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'",
+    )
+    .bind(doc_id)
+    .fetch_optional(&ctx.state.pool)
+    .await
+    .expect("lecture ai_suggestions")
+}
+
+// ---------------------------------------------------------------------------
+// Match exact normalisé → auto-rattachement (event + sync Meili)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn exact_match_auto_attaches_despite_case_and_accents() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // Fiche « Dupont Marie » : le texte porte la casse inverse, un accent
+    // parasite (DÚPONT) et les DEUX ordres (« nom prénom » + « prénom nom »).
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Contrat remis à dupont MARIE le 12 mai, contresigné par MARIE DUPONT \
+         (DÚPONT sur la pièce d'identité).",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "match exact unique → AutoAttached(p1) : {outcome:?}"
+    );
+
+    // ext_* posés : source locale + snapshot de la fiche (jamais le texte).
+    let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = ext_of(&ctx, &doc).await;
+    assert_eq!(ext_source.as_deref(), Some("local"), "ext_source épinglé local");
+    assert_eq!(ext_kind.as_deref(), Some("client"));
+    assert_eq!(ext_id.as_deref(), Some("p1"));
+    assert_eq!(
+        (ext_nom.as_deref(), ext_prenom.as_deref()),
+        (Some("Dupont"), Some("Marie")),
+        "snapshot nom/prénom de la fiche"
+    );
+
+    // Traçabilité : event identity_auto (CHECK élargie 017) + job sync Meili.
+    assert_eq!(events_count(&ctx, &doc).await, 1, "event identity_auto tracé");
+    let (event,): (String,) = sqlx::query_as(
+        "SELECT event FROM ai_events WHERE document_id = $1",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("lecture ai_events");
+    assert_eq!(event, "identity_auto");
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs sync");
+    assert!(sync_jobs >= 1, "≥ 1 job sync Meili : {sync_jobs}");
+
+    // Aucune suggestion (auto ≠ suggestion).
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "pas de suggestion identity pour un auto-rattachement"
+    );
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Homonymes → suggestion {matches}, JAMAIS d'UPDATE (Review Focus 3)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn homonyms_never_auto_attach() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "h1", "client", "Dupont", "Marie").await;
+    seed_person(&ctx, "h2", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Contrat signé par marie dupont le 3 juin.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Suggested,
+        "≥ 2 personnes distinctes → Suggested : {outcome:?}"
+    );
+
+    // documents.ext_id RESTE NULL (jamais d'auto en cas d'homonymes).
+    let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(ext_source.is_none() && ext_id.is_none(), "ext_* intacts");
+
+    // Suggestion kind identity avec 2 matches (id/kind/nom/prenom/dossierRef).
+    let result = identity_suggestion(&ctx, &doc).await.expect("suggestion posée");
+    let matches = result["matches"].as_array().expect("matches array");
+    assert_eq!(matches.len(), 2, "2 homonymes : {result}");
+    for (m, expected_id) in matches.iter().zip(["h1", "h2"]) {
+        assert_eq!(m["id"], json!(expected_id));
+        for key in ["id", "kind", "nom", "prenom", "dossierRef"] {
+            assert!(m.get(key).is_some(), "clé match '{key}' : {m}");
+        }
+    }
+    assert_eq!(matches[0]["nom"], json!("Dupont"));
+    assert_eq!(matches[0]["kind"], json!("client"));
+
+    // Pas d'event (aucun rattachement), pas de job sync.
+    assert_eq!(events_count(&ctx, &doc).await, 0, "aucun event : rien rattaché");
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs sync");
+    assert_eq!(sync_jobs, 0, "aucun sync : rien à réindexer");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Document déjà rattaché → Skipped (Review Focus 2 : jamais d'écrasement)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn identity_job_skips_document_already_attached() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_attached_doc(&ctx, "Contrat de dupont marie, déjà rattaché.").await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+
+    assert_eq!(outcome, IdentityOutcome::Skipped, "{outcome:?}");
+
+    // RIEN modifié : ext_* intacts, ni event, ni suggestion, ni job.
+    let (ext_source, _, ext_id, ext_nom, _) = ext_of(&ctx, &doc).await;
+    assert_eq!(ext_id.as_deref(), Some("zz"), "ext_id intact");
+    assert_eq!(ext_nom.as_deref(), Some("AUTRE"), "snapshot intact");
+    assert_eq!(ext_source.as_deref(), Some("local"));
+    assert_eq!(events_count(&ctx, &doc).await, 0);
+    assert!(identity_suggestion(&ctx, &doc).await.is_none());
+    let (sync_jobs,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("count jobs sync");
+    assert_eq!(sync_jobs, 0);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// applies_to filtre les candidats (pas d'auto cross-kind)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn applies_to_filters_candidates() {
+    let Some(ctx) = mount(&[]).await else { return };
+    // Seule personne matchante = CLIENTE ; le type du document est réservé
+    // aux SALARIÉS (bulletin_salaire, applies_to='salarie').
+    seed_person(&ctx, "c1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_BULLETIN),
+        "Bulletin de dupont marie — salaire mars 2026.",
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &doc).await;
+
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "pas d'auto cross-kind : {outcome:?}"
+    );
+
+    // Ni rattachement, ni suggestion : le texte ne désigne aucun candidat
+    // du bon kind (le candidat doc-ia arrive au Task 3).
+    let (_, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(ext_id.is_none(), "ext_id NULL");
+    assert!(identity_suggestion(&ctx, &doc).await.is_none());
+    assert_eq!(events_count(&ctx, &doc).await, 0);
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Knob actif (défaut) : job enfilé à l'ingestion MÊME sans doc-ia
+// ---------------------------------------------------------------------------
+
+/// Dépose un PDF minimal textuel (fichier écrit sous UPLOADS_DIR) + job
+/// extract en file — miroir `insert_job`/`insert_document` de test_worker.
+async fn seed_text_document_for_extract(ctx: &Ctx, text: &str) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    let rel = format!("identity/{id}.pdf");
+    let full = Path::new(&ctx.state.cfg.uploads_dir).join(&rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("mkdir uploads");
+    }
+    std::fs::write(&full, minimal_pdf(text)).expect("écriture PDF minimal");
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, search_status) \
+         VALUES ($1, $2, 'Ingestion', 'ingest.pdf', $3, 'application/pdf', 10, $4, \
+         'tester', 'pending')",
+    )
+    .bind(&id)
+    .bind(SEED_CONTRAT)
+    .bind(&rel)
+    .bind("0".repeat(64))
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT document pending");
+    sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("INSERT job extract");
+    id
+}
+
+#[tokio::test]
+async fn identity_enqueued_while_ai_disabled() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP : pdftotext absent de l'hôte (rejeu in-container)");
+        return;
+    }
+    let Some(ctx) = mount(&[]).await else { return };
+    // GED_AI_ENABLED n'est PAS posé → défaut OFF (settings) ; le knob
+    // GED_IDENTITY_MATCH non posé → défaut ON (design : indépendants).
+    assert!(!ctx.ged.ged_ai_enabled, "prérequis : IA OFF par défaut");
+    assert!(ctx.ged.ged_identity_match, "prérequis : knob ON par défaut");
+
+    let doc = seed_text_document_for_extract(&ctx, "Contrat remis a DUPONT MARIE le 3 juin.").await;
+
+    // Un tour de worker : le job extract tourne, écrit text_content et
+    // ENQUEUE le job identity (malgré l'IA désactivée).
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+
+    assert_eq!(
+        identity_jobs(&ctx, &doc).await,
+        1,
+        "job identity enfilé SANS doc-ia (GED_AI_ENABLED=0)"
+    );
+    // Le job identity ne s'est PAS encore exécuté (mono-job par tour) :
+    // ext_id reste NULL, c'est le prochain tour qui le rattachera.
+    let (_, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert!(ext_id.is_none(), "identity pas encore traité : ext_id NULL");
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Knob GED_IDENTITY_MATCH=0 → plus aucun job identity enfilé ; appel direct
+// no-op safe
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn knob_off_disables_job() {
+    if !has_bin("pdftotext") {
+        eprintln!("⏭️ SKIP : pdftotext absent de l'hôte (rejeu in-container)");
+        return;
+    }
+    let Some(ctx) = mount(&[("GED_IDENTITY_MATCH", "0")]).await else { return };
+    assert!(!ctx.ged.ged_identity_match, "prérequis : knob OFF");
+
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = seed_text_document_for_extract(&ctx, "Contrat remis a DUPONT MARIE le 3 juin.").await;
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
+
+    // AUCUN job identity enfilé à l'ingestion (knob OFF).
+    assert_eq!(
+        identity_jobs(&ctx, &doc).await,
+        0,
+        "knob OFF : pas de job identity à l'upload"
+    );
+
+    // run_identity_job appelé directement → no-op safe (retour Skipped sur
+    // un document SANS texte extrait — le contrat : text NULL → Skipped),
+    // rien modifié : ni ext_*, ni event, ni suggestion, ni job sync.
+    let bare = insert_doc_with_text(&ctx, Some(SEED_CONTRAT), "")
+        .await;
+    sqlx::query("UPDATE documents SET text_content = NULL WHERE id = $1")
+        .bind(&bare)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("text NULL");
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &bare).await;
+    assert_eq!(outcome, IdentityOutcome::Skipped, "{outcome:?}");
+    let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &bare).await;
+    assert!(ext_source.is_none() && ext_id.is_none(), "rien modifié");
+    assert_eq!(events_count(&ctx, &bare).await, 0);
+    assert!(identity_suggestion(&ctx, &bare).await.is_none());
+    let (jobs_bare,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1")
+            .bind(&bare)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs");
+    assert_eq!(jobs_bare, 0, "aucun job enfilé par le no-op");
+
+    ctx.teardown().await;
+}
