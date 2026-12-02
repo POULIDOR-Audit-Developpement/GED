@@ -1,3 +1,36 @@
+## [0.24.0] - 2 décembre 2026
+
+### ⚡ Fiche personne (consultation) + seuils de rôles configurables
+
+- **Onglet « Personnes »** (premier niveau, tout utilisateur authentifié) : recherche
+  d'identités (lookup) → résultats (nom, pill client/salarié, dossier) → **clic = fiche**
+- **Fiche personne** (variante bandeau + tableau) : identité (initiales, pill, dossier, statut)
+  + chips méta (documents = total exact via `/api/documents/stats?ext_id=`, dernier dépôt,
+  notes si autorisé) + documents rattachés filtrés **serveur** par `ext_id` (keyset,
+  pagination, habilitations domaine appliquées) + filtre local + « Déposer pour cette
+  personne » (upload pré-rempli, prop `identity` réutilisant le mécanisme `parentDocument`)
+- **Seuils de rôles runtime configurables** (migration 018 `role_thresholds` key-value seedée) :
+  `persons_lookup` (défaut user), `documents_upload` (défaut user), `documents_edit` (défaut
+  manager), `persons_crud` (défaut manager) — gates dynamiques sans cache (effet immédiat),
+  403 byte-exact répliqué in-handler au-dessus de `route_layer` VIEWER
+- **API admin** : `GET/PUT /api/admin/thresholds` (ADMIN, validation rôle, 404/422) +
+  `GET /api/thresholds` (VIEWER, lecture pour le front) + `info!` sur chaque écriture de seuil
+  (sub, clé, valeur)
+- **Nouvel endpoint** `GET /api/persons/{id}` (seuil lookup) : notes **omises du payload** si
+  l'appelant est sous le seuil `persons_crud` (clé absente ≠ null)
+- **Garde fail-closed renforcée** : déposant non-bypass aux habilitations vides → 403 « Domaine
+  non habilité » même sans type (avant streaming)
+- **Front** : onglet Admin « Paramètres » (4 seuils éditables, appliqués immédiatement),
+  chip « Fiche » dans les résultats de recherche d'identité (PersonSearchField, rétro-compat),
+  bouton Déposer de DocumentsView gouverné par le seuil `documents_upload` (canWrite manager
+  conservé pour les actions de ligne), création inline gated `persons_crud`
+- **Fix data-loss** : PersonsAdmin recharge `GET /api/persons/{id}` avant toute édition ou
+  désactivation (PUT = remplacement complet, les lignes lookup n'exposent pas `notes`) avec
+  garde anti-annulation pendant le rechargement ; invalidations `['person']` ajoutées
+- Tests : keyset×ext_id traversant 3 pages (trou comblé), seuils (défauts, effet immédiat,
+  403 byte-exact, admin validation, DELETE fixe), fiche (notes sous seuil, gate dynamique) ;
+  validé en atelier sur clone DB (seuils live, fiche viewer/admin, dépôt sans habilitation)
+
 ## [0.23.0] - 2 décembre 2026
 
 ### ⚡ Identités clients/salariés locales + rattachement IA hybride — sortie de proxy-metier
