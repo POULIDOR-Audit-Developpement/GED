@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { Contact, Search, UserPlus } from 'lucide-react'
-import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
+import { useApiMutation, useApiQuery, useAuth } from '@poulidor/hub-socle'
 import { formatDate } from '../lib/format.js'
+import useThresholds, { atLeast } from '../hooks/useThresholds.js'
 
 // Recherche d'identité LOCALE (design 2026-12-02-ged-identites-locales,
 // Task 5) : GET /api/persons/lookup interroge la table `persons` de la GED
@@ -25,8 +26,12 @@ import { formatDate } from '../lib/format.js'
 // Création inline (Task 5) : recherche valide sans résultat → ligne
 // terminale « Créer « {q} » » ouvrant un mini-formulaire (kind, nom, prénom
 // préremplis depuis q, dossier_ref) → POST /api/persons → onSelected(fiche
-// créée) + invalidation ['persons'] (admin Personnes, Task 7). Aucun emoji :
-// icônes Lucide.
+// créée) + invalidation ['persons'] (admin Personnes, Task 7). La ligne
+// « Créer » n'est affichée que si le rôle passe le seuil courant
+// `persons_crud` (défaut manager — sinon 403 au submit, review wave
+// finale M2) : composant partagé (DocumentUpload ET DocumentEditDialog),
+// le gate vit dans le composant (useThresholds + useAuth), aucune prop.
+// Aucun emoji : icônes Lucide.
 //
 // Chip « Fiche » (design 2026-12-02-fiche-personne, Task 3, spec §5.4) :
 // chaque résultat gagne un bouton « Fiche » → callback optionnelle
@@ -74,6 +79,13 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
   })
 
   const results = Array.isArray(lookupQuery.data?.results) ? lookupQuery.data.results : []
+
+  // Seuil `persons_crud` (création inline = POST /api/persons) : cachée
+  // sous le seuil, affichée seulement quand les valeurs effectives sont
+  // chargées (fail-closed — le front ne devine pas, review wave finale M2).
+  const { getAppRole } = useAuth()
+  const thresholds = useThresholds()
+  const canCreate = atLeast(getAppRole(), thresholds?.persons_crud)
 
   const createPerson = useApiMutation({
     endpoint: '/api/persons',
@@ -262,7 +274,7 @@ export default function PersonSearchField({ onSelected, onOpenFiche }) {
           <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
             Aucune identité trouvée.
           </p>
-          {!createForm && (
+          {!createForm && canCreate && (
             <button
               type="button"
               className="hub-button hub-button-secondary"
