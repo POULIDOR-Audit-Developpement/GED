@@ -3145,7 +3145,11 @@ async fn delete_document_suggestion(
             .execute(&state.pool)
             .await;
     match deleted {
-        Ok(result) if result.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        // `> 0` (pas `== 1`) : ai_suggestions n'a PAS de
+        // UNIQUE(document_id, kind) (PK = id seulement) — si deux lignes
+        // existent (théorique), les deux sont supprimées et le contrat reste
+        // honnête : 204 dès qu'au moins une ligne a disparu, 404 sinon.
+        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
         Ok(_) => detail_response(
             StatusCode::NOT_FOUND,
             "Suggestion introuvable".to_string(),
