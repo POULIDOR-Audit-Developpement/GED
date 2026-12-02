@@ -824,3 +824,67 @@ async fn ai_disabled_means_no_doc_ia_call() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Fix ruling controller (round G2) — l'auto-rattachement purge une suggestion
+// `identity` OBSOLÈTE (ex. `{matches}` d'une analyse antérieure, homonymes
+// depuis résolus) : la carte UI ne doit JAMAIS montrer un choix `{matches}`
+// pour un document déjà rattaché. Miroir best-effort de la purge du PUT
+// (Task 4, Review Focus 4).
+// ---------------------------------------------------------------------------
+
+/// Semer une suggestion identity (état laissé par une analyse antérieure —
+/// le job la remplace via store_suggestion, mais l'auto ne la touchait pas).
+async fn seed_identity_suggestion(ctx: &Ctx, doc_id: &str, result: Value) {
+    sqlx::query(
+        "INSERT INTO ai_suggestions (id, document_id, kind, result) \
+         VALUES ($1, $2, 'identity', $3)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(doc_id)
+    .bind(result)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT ai_suggestions identity");
+}
+
+#[tokio::test]
+async fn auto_attach_purges_stale_matches_suggestion() {
+    let Some(ctx) = mount(&[]).await else { return };
+    seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
+    let doc = insert_doc_with_text(
+        &ctx,
+        Some(SEED_CONTRAT),
+        "Contrat remis a dupont marie le 3 juin.",
+    )
+    .await;
+    // Suggestion OBSOLÈTE d'une analyse antérieure : deux homonymes
+    // {matches} — la fiche doublon a depuis disparu, le scan ne voit plus
+    // qu'UNE fiche exacte → auto-rattachement.
+    seed_identity_suggestion(
+        &ctx,
+        &doc,
+        json!({"matches": [
+            {"id": "h1", "kind": "client", "nom": "Dupont", "prenom": "Marie", "dossierRef": null},
+            {"id": "h2", "kind": "client", "nom": "Dupont", "prenom": "Marie", "dossierRef": null}
+        ]}),
+    )
+    .await;
+
+    let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
+
+    // Auto-rattachement nominal (1 fiche exacte).
+    assert!(
+        matches!(outcome, IdentityOutcome::AutoAttached { ref person_id } if person_id == "p1"),
+        "auto-rattachement : {outcome:?}"
+    );
+    let (_, _, ext_id, _, _) = ext_of(&ctx, &doc).await;
+    assert_eq!(ext_id.as_deref(), Some("p1"), "identité posée");
+    // La suggestion obsolète est PURGÉE (jamais de {matches} sur un doc rattaché).
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "suggestion identity obsolète purgée à l'auto-rattachement"
+    );
+
+    ctx.teardown().await;
+}

@@ -253,6 +253,25 @@ async fn attach_or_suggest(
                     {
                         error!("❌ identity {document_id} : enqueue sync : {err}");
                     }
+                    // Purge d'une suggestion `identity` OBSOLÈTE (fix ruling
+                    // controller, round G2 — miroir de la purge du PUT,
+                    // Task 4) : une analyse antérieure peut avoir posé
+                    // `{matches}` pour des homonymes depuis résolus — le
+                    // document rattaché ne doit JAMAIS montrer une carte de
+                    // choix déjà tranché. Best-effort : échec loggé, le
+                    // rattachement réussit quand même (la ligne est en
+                    // CASCADE sur le document).
+                    if let Err(err) = sqlx::query(
+                        "DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'",
+                    )
+                    .bind(document_id)
+                    .execute(pool)
+                    .await
+                    {
+                        warn!(
+                            "⚠️ identity {document_id} : purge suggestion identity obsolète : {err}"
+                        );
+                    }
                     info!(
                         "🪪 identity {document_id} : rattachement automatique à \
                          {}/{} ({} {})",
