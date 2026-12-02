@@ -145,21 +145,20 @@ async fn mock_ft_push(ctx: &Ctx, flux_id: &str, body: Value) {
         .await;
 }
 
-/// Seed direct d'une identité client dans `person_cache` (état dégradé
-/// pré-existant — ce harness n'expose PAS proxy-metier à la découverte,
-/// l'upload résout donc l'identité via le cache, Task 6). Retourne
-/// l'ext_id ('42').
+/// Seed direct d'une fiche client LOCALE `persons` (design 2026-12-02 :
+/// l'upload résout l'identité par lecture locale — ce harness n'expose
+/// AUCUN service M2M). Retourne l'ext_id ('42' = id de la fiche).
 async fn seed_client(ctx: &Ctx, nom: &str) -> String {
     sqlx::query(
-        "INSERT INTO person_cache (ext_source, ext_kind, ext_id, nom, prenom) \
-         VALUES ('philia', 'client', '42', $1, 'Bernard') \
-         ON CONFLICT (ext_source, ext_kind, ext_id) \
-         DO UPDATE SET nom = EXCLUDED.nom, cached_at = NOW()",
+        "INSERT INTO persons (id, kind, nom, prenom) \
+         VALUES ('42', 'client', $1, 'Bernard') \
+         ON CONFLICT (id) \
+         DO UPDATE SET nom = EXCLUDED.nom, updated_at = NOW()",
     )
     .bind(nom)
     .execute(&ctx.state.pool)
     .await
-    .expect("seed person_cache");
+    .expect("seed persons");
     "42".to_string()
 }
 

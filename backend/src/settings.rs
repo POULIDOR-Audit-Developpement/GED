@@ -79,6 +79,14 @@ pub struct GedSettings {
     /// 60000 — valeur prod ; épuisée = document sans suggestion, jamais
     /// d'échec d'ingestion).
     pub ged_ai_timeout_ms: u64,
+    /// Rattachement IA aux identités locales — job `identity` (design
+    /// 2026-12-02-ged-identites-locales, Task 2) : scan exact du
+    /// `text_content` contre les fiches `persons`, auto-rattachement si
+    /// match unique. Défaut `"1"` (ACTIF), `get_or(..) != "0"` — indépendant
+    /// de `ged_ai_enabled` (la détection locale ne dépend pas de doc-ia,
+    /// sinon la feature serait morte dans les environnements sans services
+    /// externes que cette release veut réparer).
+    pub ged_identity_match: bool,
 }
 
 impl GedSettings {
@@ -136,6 +144,10 @@ impl GedSettings {
             // vision (6 Go, qwen2.5vl:7b — déjà tiré dans le conteneur `ai`)
             // + fenêtre texte élargie (classification + job `meta`).
             ged_ai_timeout_ms: get_or_parse(&lookup, "GED_AI_TIMEOUT_MS", 60_000),
+            // Task 2 (design 2026-12-02) : rattachement IA aux identités
+            // locales — SEUL "0" désactive (défaut "1", miroir
+            // ged_worker_enabled), indépendant de GED_AI_ENABLED.
+            ged_identity_match: get_or(&lookup, "GED_IDENTITY_MATCH", "1") != "0",
         }
     }
 }
@@ -165,6 +177,8 @@ where
 mod tests {
     //! Défauts IA v0.4 (design 2026-11-30-docia-branchement-ged, Task 7) :
     //! OFF par défaut, patience de polling alignée sur la prod (60 s).
+    //! Knob identity (design 2026-12-02, Task 2) : ACTIF par défaut,
+    //! indépendant de GED_AI_ENABLED (miroir du test IA).
 
     use super::*;
     use std::collections::BTreeMap;
@@ -174,9 +188,29 @@ mod tests {
         let ged = GedSettings::from_map(&BTreeMap::new());
         assert!(!ged.ged_ai_enabled, "IA OFF par défaut (GED_AI_ENABLED)");
         assert_eq!(ged.ged_ai_timeout_ms, 60_000, "patience polling doc-ia");
+        assert!(ged.ged_identity_match, "knob identity ACTIF par défaut");
         let on = GedSettings::from_map(&BTreeMap::from([
             ("GED_AI_ENABLED".to_string(), "1".to_string()),
         ]));
         assert!(on.ged_ai_enabled);
+    }
+
+    #[test]
+    fn identity_match_knob_independent_of_ai() {
+        // Le knob est indépendant de GED_AI_ENABLED : IA OFF + knob absent
+        // → détection locale active ; IA ON + knob "0" → job sauté.
+        let off_knob = GedSettings::from_map(&BTreeMap::from([
+            ("GED_IDENTITY_MATCH".to_string(), "0".to_string()),
+        ]));
+        assert!(!off_knob.ged_identity_match, "SEUL \"0\" désactive");
+        assert!(!off_knob.ged_ai_enabled, "GED_AI_ENABLED intact (défaut 0)");
+        let mixed = GedSettings::from_map(&BTreeMap::from([
+            ("GED_AI_ENABLED".to_string(), "0".to_string()),
+            ("GED_IDENTITY_MATCH".to_string(), "1".to_string()),
+        ]));
+        assert!(
+            !mixed.ged_ai_enabled && mixed.ged_identity_match,
+            "IA OFF + knob ON : la détection locale reste active"
+        );
     }
 }

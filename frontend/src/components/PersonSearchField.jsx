@@ -1,27 +1,32 @@
 import { useEffect, useState } from 'react'
-import { Search } from 'lucide-react'
-import { useApiQuery } from '@poulidor/hub-socle'
-import { formatDateTime, formatDate } from '../lib/format.js'
+import { Search, UserPlus } from 'lucide-react'
+import { useApiMutation, useApiQuery } from '@poulidor/hub-socle'
+import { formatDate } from '../lib/format.js'
 
-// Recherche d'identité externe (Task 9, plan 2026-11-22-ged-identities-
-// ged-am) : GET /api/persons/lookup (MANAGER — même gating que l'upload qui
-// est réservé manager+, cf. routes/persons.rs) avec repli cache local en
-// mode dégradé. Utilisé par DocumentUpload pour rattacher les fichiers à
-// une identité proxy-metier (ext_kind/ext_id) — les fiches internes n'existent
-// plus (CRUD fiches supprimé).
+// Recherche d'identité LOCALE (design 2026-12-02-ged-identites-locales,
+// Task 5) : GET /api/persons/lookup interroge la table `persons` de la GED
+// (MANAGER — même gating que l'upload, cf. routes/persons.rs). Plus de
+// proxy-metier ni de mode dégradé : `degraded` est toujours false, la
+// recherche est locale et toujours disponible. Utilisé par DocumentUpload et
+// DocumentEditDialog pour rattacher les documents à une identité
+// (ext_kind/ext_id).
 //
 // Anti-rebond 300 ms (pattern DocumentsView) : une requête par saisie
 // stabilisée. Le kind est optionnel (« Tous ») : null → param omis par
 // useApiQuery. `enabled` seulement à 2 caractères ou plus : le backend 422
 // en dessous (« Recherche trop courte »), inutile de solliciter l'API.
 //
-// Sélection : un clic sur un résultat remonte { kind, extId, nom, prenom }
-// via onSelected — la carte « identité choisie » et l'envoi FormData
-// ext_kind/ext_id vivent dans DocumentUpload.
+// Sélection : un clic sur un résultat remonte { kind, extId, nom, prenom,
+// dossierRef } via onSelected — la carte « identité choisie » et l'envoi
+// FormData ext_kind/ext_id vivent dans les appelants (dossierRef sert à la
+// désambiguïsation des homonymes ; les appelants actuels l'ignorent →
+// rétro-compatible).
 //
-// Dégradé (proxy-metier KO, cache servi) : badge « cache local · date »
-// (cachedAt n'est renseigné QUE dans ce mode) ; cache vide → message inline
-// « proxy-metier injoignable et cache vide… ». Aucun emoji : icônes Lucide.
+// Création inline (Task 5) : recherche valide sans résultat → ligne
+// terminale « Créer « {q} » » ouvrant un mini-formulaire (kind, nom, prénom
+// préremplis depuis q, dossier_ref) → POST /api/persons → onSelected(fiche
+// créée) + invalidation ['persons'] (admin Personnes, Task 7). Aucun emoji :
+// icônes Lucide.
 
 const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
 
@@ -31,9 +36,20 @@ const KIND_OPTIONS = [
   { value: 'salarie', label: 'Salariés' },
 ]
 
+// Préremplissage depuis q : « jean dupont » → prénom Jean, nom Dupont ;
+// mot unique → nom (le prénom reste à saisir). Heuristique d'affichage
+// seulement — les champs restent éditables et le serveur re-valide (422).
+const splitQuery = (q) => {
+  const tokens = q.trim().split(/\s+/)
+  if (tokens.length >= 2) return { prenom: tokens[0], nom: tokens.slice(1).join(' ') }
+  return { prenom: '', nom: q.trim() }
+}
+
 export default function PersonSearchField({ onSelected }) {
   const [qInput, setQInput] = useState('')
   const [kind, setKind] = useState('')
+  // Mini-formulaire de création inline (0 résultat) : null = fermé.
+  const [createForm, setCreateForm] = useState(null)
 
   // Recherche q avec anti-rebond (300 ms) — miroir DocumentsView.
   const [debouncedQ, setDebouncedQ] = useState('')
@@ -52,10 +68,45 @@ export default function PersonSearchField({ onSelected }) {
   })
 
   const results = Array.isArray(lookupQuery.data?.results) ? lookupQuery.data.results : []
-  const degraded = lookupQuery.data?.degraded === true
-  // cachedAt identique pour toute la page servie par le cache : le badge est
-  // affiché une fois (réponse), pas par ligne.
-  const cachedAt = results.find((result) => result.cachedAt)?.cachedAt
+
+  const createPerson = useApiMutation({
+    endpoint: '/api/persons',
+    method: 'POST',
+    invalidateKeys: [['persons']],
+    mutationOptions: {
+      onSuccess: (created) => {
+        setCreateForm(null)
+        onSelected({
+          kind: created.kind,
+          extId: created.id,
+          nom: created.nom,
+          prenom: created.prenom,
+          dossierRef: created.dossierRef ?? null,
+        })
+      },
+    },
+  })
+
+  const openCreateForm = () => {
+    const prefill = splitQuery(debouncedQ)
+    setCreateForm({
+      kind: 'client',
+      nom: prefill.nom,
+      prenom: prefill.prenom,
+      dossierRef: '',
+    })
+  }
+
+  const submitCreate = (event) => {
+    event.preventDefault()
+    if (!createForm || createPerson.isPending) return
+    createPerson.mutate({
+      kind: createForm.kind,
+      nom: createForm.nom.trim(),
+      prenom: createForm.prenom.trim(),
+      dossierRef: createForm.dossierRef.trim() || undefined,
+    })
+  }
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-2)' }}>
@@ -68,7 +119,7 @@ export default function PersonSearchField({ onSelected }) {
             className="hub-input hub-search-input"
             value={qInput}
             onChange={(event) => setQInput(event.target.value)}
-            placeholder="Nom, prénom, ville…"
+            placeholder="Nom, prénom, référence dossier…"
             aria-label="Rechercher une identité"
           />
         </div>
@@ -86,15 +137,6 @@ export default function PersonSearchField({ onSelected }) {
           ))}
         </select>
       </div>
-
-      {degraded && (
-        <span
-          className="hub-badge ged-badge-muted"
-          title="proxy-metier injoignable — résultats du cache local (données au moment du dernier contact)."
-        >
-          Cache local · {formatDateTime(cachedAt)}
-        </span>
-      )}
 
       {!queryable && (
         <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
@@ -115,14 +157,6 @@ export default function PersonSearchField({ onSelected }) {
         </p>
       )}
 
-      {queryable && !lookupQuery.isLoading && !lookupQuery.error && results.length === 0 && (
-        <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-          {degraded
-            ? 'proxy-metier injoignable et cache vide : seuls les documents généraux sont déposables.'
-            : 'Aucune identité trouvée.'}
-        </p>
-      )}
-
       {results.length > 0 && (
         <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
           {results.map((result) => (
@@ -137,34 +171,52 @@ export default function PersonSearchField({ onSelected }) {
                     extId: result.extId,
                     nom: result.nom,
                     prenom: result.prenom,
+                    dossierRef: result.dossierRef ?? null,
                   })
                 }
               >
                 <span
                   style={{
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: 'var(--hub-space-2)',
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: 'var(--hub-space-1)',
                     minWidth: 0,
-                    flexWrap: 'wrap',
                   }}
                 >
-                  <span className="hub-badge hub-badge--pill">
-                    {KIND_LABELS[result.kind] ?? result.kind}
+                  <span
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 'var(--hub-space-2)',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span className="hub-badge hub-badge--pill">
+                      {KIND_LABELS[result.kind] ?? result.kind}
+                    </span>
+                    <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
+                      {[result.nom, result.prenom].filter(Boolean).join(' ')}
+                    </span>
+                    {result.dateNaissance && (
+                      <span
+                        style={{
+                          color: 'var(--hub-color-muted)',
+                          fontSize: 'var(--hub-font-size-sm)',
+                        }}
+                      >
+                        {formatDate(result.dateNaissance)}
+                      </span>
+                    )}
                   </span>
-                  <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
-                    {[result.nom, result.prenom].filter(Boolean).join(' ')}
-                  </span>
-                  {(result.ville || result.dateNaissance) && (
+                  {result.dossierRef && (
                     <span
                       style={{
                         color: 'var(--hub-color-muted)',
                         fontSize: 'var(--hub-font-size-sm)',
                       }}
                     >
-                      {[result.ville, result.dateNaissance ? formatDate(result.dateNaissance) : null]
-                        .filter(Boolean)
-                        .join(' · ')}
+                      Dossier {result.dossierRef}
                     </span>
                   )}
                 </span>
@@ -172,6 +224,111 @@ export default function PersonSearchField({ onSelected }) {
             </li>
           ))}
         </ul>
+      )}
+
+      {queryable && !lookupQuery.isLoading && !lookupQuery.error && results.length === 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-2)' }}>
+          <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+            Aucune identité trouvée.
+          </p>
+          {!createForm && (
+            <button
+              type="button"
+              className="hub-button hub-button-secondary"
+              style={{ justifyContent: 'flex-start' }}
+              onClick={openCreateForm}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                <UserPlus size={14} className="hub-icon" aria-hidden="true" />
+                Créer « {debouncedQ} »
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {createForm && (
+        <form
+          onSubmit={submitCreate}
+          aria-label="Créer une identité"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 'var(--hub-space-2)',
+            padding: 'var(--hub-space-3)',
+            border: '1px solid var(--hub-color-border)',
+            borderRadius: 'var(--radius-hub)',
+          }}
+        >
+          {createPerson.error && (
+            <div className="hub-alert hub-alert-danger" role="alert">
+              {createPerson.error.message}
+            </div>
+          )}
+          <label className="hub-field" style={{ marginBottom: 0 }}>
+            <span className="hub-label">Type *</span>
+            <select
+              className="hub-select"
+              value={createForm.kind}
+              onChange={(event) =>
+                setCreateForm((current) => ({ ...current, kind: event.target.value }))
+              }
+            >
+              <option value="client">Client</option>
+              <option value="salarie">Salarié</option>
+            </select>
+          </label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-2)' }}>
+            <label className="hub-field" style={{ marginBottom: 0 }}>
+              <span className="hub-label">Nom *</span>
+              <input
+                className="hub-input"
+                value={createForm.nom}
+                onChange={(event) =>
+                  setCreateForm((current) => ({ ...current, nom: event.target.value }))
+                }
+              />
+            </label>
+            <label className="hub-field" style={{ marginBottom: 0 }}>
+              <span className="hub-label">Prénom *</span>
+              <input
+                className="hub-input"
+                value={createForm.prenom}
+                onChange={(event) =>
+                  setCreateForm((current) => ({ ...current, prenom: event.target.value }))
+                }
+              />
+            </label>
+          </div>
+          <label className="hub-field" style={{ marginBottom: 0 }}>
+            <span className="hub-label">Référence dossier (optionnel)</span>
+            <input
+              className="hub-input"
+              value={createForm.dossierRef}
+              onChange={(event) =>
+                setCreateForm((current) => ({ ...current, dossierRef: event.target.value }))
+              }
+              placeholder="Désambiguïsation des homonymes"
+            />
+          </label>
+          <div style={{ display: 'flex', gap: 'var(--hub-space-2)', justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              className="hub-button hub-button-secondary"
+              onClick={() => setCreateForm(null)}
+              disabled={createPerson.isPending}
+            >
+              Annuler
+            </button>
+            <button
+              type="submit"
+              className="hub-button"
+              disabled={createPerson.isPending || !createForm.nom.trim() || !createForm.prenom.trim()}
+            >
+              {createPerson.isPending ? 'Création…' : 'Créer et rattacher'}
+            </button>
+          </div>
+        </form>
       )}
     </div>
   )

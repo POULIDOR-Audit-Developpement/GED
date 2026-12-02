@@ -206,6 +206,28 @@ async fn docia_calls(server: &MockServer) -> usize {
         .unwrap_or(0)
 }
 
+/// Variante RESTREINTE au profil CLASSIFY (Task 3, design 2026-12-02 : le
+/// job `identity` lance SA propre analyse doc-ia — profil « identité » avec
+/// les descriptions « … figurant dans le document » — quand le document ne
+/// matche aucune fiche locale). Un POST sans ce marqueur est une analyse
+/// classify/meta : ce compteur épinglé ici reste celui du hook classify.
+async fn docia_classify_calls(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .map(|r| {
+            r.iter()
+                .filter(|req| {
+                    req.url.path() == "/api/v1/analyses"
+                        && req.method.as_str() == "POST"
+                        && !String::from_utf8_lossy(&req.body)
+                            .contains("figurant dans le document")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// Écrit le fichier uploadé (insert_doc : stored_path = id.pdf) — le flux
 /// v0.4 l'envoie TEL QUEL à doc-ia (extraction/OCR/vision chez le service).
 fn write_upload(ctx: &Ctx, id: &str) {
@@ -439,9 +461,11 @@ async fn worker_hook_first_extraction_only() {
     .expect("SELECT job réindex");
     assert_eq!(reindex_state, "done", "la réindex a bien ÉTÉ traitée (non-vacuité)");
     assert_eq!(
-        docia_calls(&ctx.ai_server).await,
+        docia_classify_calls(&ctx.ai_server).await,
         1,
-        "exactement l'appel doc-ia du 1er passage — la réindex n'appelle PAS l'IA"
+        "exactement l'analyse CLASSIFY du 1er passage — la réindex ne re-tape \
+         JAMAIS un choix humain (Task 3 : l'analyse du job `identity`, profil \
+         « identité » distinct, est hors périmètre de ce pin et est comptée à part)"
     );
     ctx.teardown().await;
 }

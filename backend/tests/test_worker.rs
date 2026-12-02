@@ -1313,6 +1313,26 @@ async fn docia_posts(server: &MockServer) -> usize {
         .count()
 }
 
+/// Variante RESTREINTE au pipeline classify+meta (Task 3, design
+/// 2026-12-02 : le job `identity` lance SA propre analyse doc-ia — profil
+/// « identité », descriptions « … figurant dans le document » — quand le
+/// document ne matche aucune fiche locale). Un POST sans ce marqueur est
+/// une analyse classify/meta : les pins « 1 classification + 1 meta »
+/// restent ceux du pipeline IA historique.
+async fn docia_classify_meta_posts(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| {
+            req.url.path() == "/api/v1/analyses"
+                && req.method.as_str() == "POST"
+                && !String::from_utf8_lossy(&req.body).contains("figurant dans le document")
+        })
+        .count()
+}
+
 /// INSERT d'un document PDF (fichier ÉCRIT dans UPLOADS_DIR) — premier
 /// passage de l'extraction (text_content NULL). `type_id` : Some = déjà
 /// typé à l'ingestion ; `titre` = défaut filename si None.
@@ -1420,10 +1440,15 @@ async fn meta_job_first_extraction_applies_suggestions() {
     // purgé comme un doc humain-daté).
     // v0.4 doc-ia : le budget modèle vit chez doc-ia — ged-am ne pinne
     // plus de `max_tokens` (l'ancien pinning chat-completions 50/300 a
-    // disparu avec le moteur local). Épinglé : le CONTRAT d'appels — 2
-    // analyses lancées (1 classification + 1 meta), les GET de polling ne
-    // comptent pas (docia_posts).
-    assert_eq!(docia_posts(&ai).await, 2, "1 classification + 1 meta");
+    // disparu avec le moteur local). Épinglé : le CONTRAT d'appels du
+    // pipeline historique — 2 analyses (1 classification + 1 meta) ; les
+    // GET de polling ne comptent pas, et l'analyse du job `identity`
+    // (profil « identité » distinct, Task 3) est comptée à part.
+    assert_eq!(
+        docia_classify_meta_posts(&ai).await,
+        2,
+        "1 classification + 1 meta"
+    );
 
     let (retention, syncs, metas): (Option<chrono::NaiveDate>, i64, i64) = sqlx::query_as(
         "SELECT retention_until, \
@@ -1463,8 +1488,12 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
     // Drain des syncs.
     while run_once(&ctx.state, &ctx.ged).await {}
 
-    let calls = docia_posts(&ai).await;
-    assert_eq!(calls, 1, "typed → PAS de classification, meta seul");
+    let calls = docia_classify_meta_posts(&ai).await;
+    assert_eq!(
+        calls, 1,
+        "typed → PAS de classification, meta seul (l'analyse du job `identity`, \
+         profil « identité » distinct, est hors périmètre de ce pin)"
+    );
     let (titre, ai_meta): (String, bool) = sqlx::query_as(
         "SELECT titre, ai_meta_suggested FROM documents WHERE id = $1",
     )

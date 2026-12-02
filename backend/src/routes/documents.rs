@@ -22,13 +22,14 @@
 //!   JSON `[string|null,…]` aligné sur l'ordre des parties `files`,
 //!   prioritaire sur `type_id` unique — rétro-compat ; aucun champ → lot
 //!   SANS type, `documents.type_id` NULL depuis la migration 006) → types
-//!   distincts existent (404) → identité externe résolue SERVEUR (422
-//!   fail-closed) → cohérence applies_to/kind (422) par type, toutes AVANT
+//!   distincts existent (404) → identité résolue SERVEUR (422 fail-closed)
+//!   → cohérence applies_to/kind (422) par type, toutes AVANT
 //!   tout déplacement de temporaire. Task 6 (specs D7/D8) : champs `ext_kind`+`ext_id`
-//!   ENSEMBLE, résolution 1) proxy-metier `resolve_by_id` (snapshot
-//!   ext_nom/ext_prenom frais) → 2) repli `person_cache::get` → 3) 422
-//!   « Identité inconnue » (404 amont) / « Identité non vérifiable » (proxy
-//!   KO + cache vide) ; les champs client ext_nom/ext_prenom sont IGNORÉS.
+//!   ENSEMBLE, résolution LOCALE (design 2026-12-02-ged-identites-locales :
+//!   lecture `persons` par id → snapshot ext_nom/ext_prenom de la fiche ;
+//!   id inconnu → 422 « Identité inconnue » — plus AUCUN réseau, la GED ne
+//!   dépend plus de proxy-metier) ; les champs client ext_nom/ext_prenom
+//!   sont IGNORÉS.
 //!   Enfin [`crate::storage::build_stored_path`] (chemin serveur confiné),
 //!   rename du temporaire vers le chemin final, INSERT — si la DB échoue,
 //!   le fichier est supprimé (rollback best-effort) et la réponse est 500.
@@ -64,7 +65,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::CONTENT_DISPOSITION;
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use chrono::{NaiveDate, Utc};
 use serde::Deserialize;
@@ -81,8 +82,7 @@ use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
 use crate::docia;
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
-use crate::person_cache;
-use crate::proxy_metier::resolve_by_id;
+use crate::persons;
 use crate::settings::GedSettings;
 use crate::storage;
 
@@ -146,7 +146,8 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
     // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
     // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
     // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
-    // sur `/{id}`), détail, download.
+    // sur `/{id}`), détail, versions, suggestions IA (Task 4, design
+    // 2026-12-02 : lecture = consultation), download.
     let read = Router::new()
         .route("/api/documents", get(list_documents))
         .route("/api/documents/stats", get(documents_stats))
@@ -154,9 +155,11 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         .route("/api/documents/search", get(search_documents))
         .route("/api/documents/{id}", get(document_detail))
         .route("/api/documents/{id}/versions", get(document_versions))
+        .route("/api/documents/{id}/suggestions", get(document_suggestions))
         .route("/api/documents/{id}/download", get(download_document))
         .route_layer(Extension(require_role(RoleLevel::USER)));
-    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire.
+    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire +
+    // « ignorer » une suggestion IA (Task 4, design 2026-12-02).
     let write = Router::new()
         .route("/api/documents", post(upload_documents))
         .route(
@@ -166,6 +169,10 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         .route("/api/documents/{id}/reindex", post(reindex_document))
         .route("/api/documents/{id}/analyze", post(analyze_document))
         .route("/api/documents/{id}/status", patch(patch_status))
+        .route(
+            "/api/documents/{id}/suggestions/{kind}",
+            delete(delete_document_suggestion),
+        )
         .route_layer(Extension(require_role(RoleLevel::MANAGER)))
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
@@ -209,9 +216,10 @@ pub struct DocumentRow {
     pub search_status: String,
     pub retention_until: Option<NaiveDate>,
     pub metadata: Option<Value>,
-    /// Identité externe Philia (Task 1) : source toujours "philia", kind
-    /// client|salarie, id amont, snapshot nom/prénom — tout NULL = document
-    /// général.
+    /// Identité rattachée (Task 1, design 2026-12-02 : source "local" pour
+    /// les nouvelles écritures, "philia" sur les lignes historiques), kind
+    /// client|salarie, id de la fiche `persons`, snapshot nom/prénom — tout
+    /// NULL = document général.
     pub ext_source: Option<String>,
     pub ext_kind: Option<String>,
     pub ext_id: Option<String>,
@@ -610,9 +618,10 @@ async fn stream_field_to_temp(
     })
 }
 
-/// Identité externe RÉSOLUE CÔTÉ SERVEUR (Task 6, specs D7/D8) — le
-/// snapshot nom/prénom vient du proxy-metier ou du cache local, JAMAIS des
-/// champs client. `ext_source` est épinglé à "philia" (contrat amont gelé).
+/// Identité RÉSOLUE CÔTÉ SERVEUR (design 2026-12-02-ged-identites-locales)
+/// — le snapshot nom/prénom vient de la fiche locale `persons`, JAMAIS des
+/// champs client. `ext_source` est épinglé à "local" (nouvelles écritures ;
+/// les lignes historiques 'philia' restent valides en base).
 struct ResolvedIdentity {
     ext_kind: String,
     ext_id: String,
@@ -621,46 +630,32 @@ struct ResolvedIdentity {
 }
 
 impl ResolvedIdentity {
-    const EXT_SOURCE: &'static str = "philia";
+    const EXT_SOURCE: &'static str = "local";
 }
 
-/// Résolution d'une identité externe partagée upload + PUT (Task 2, design
-/// 2026-11-29-ged-corrections-ia-liste) — fail-closed, extrait du bloc
-/// d'upload Task 6 : 1) proxy-metier `resolve_by_id` → snapshot frais ;
-/// 2) proxy KO → repli `person_cache::get` ; 3) id inconnu → 422 « Identité
-/// inconnue » ; 4) ni l'un ni l'autre → 422 « Identité non vérifiable ».
-/// Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
+/// Résolution d'une identité LOCALE partagée upload + PUT (design
+/// 2026-12-02, ex-fail-closed proxy-metier) — lecture `persons` par id :
+/// 1) fiche trouvée → snapshot nom/prénom de la fiche ; 2) id inconnu →
+/// 422 « Identité inconnue ». Plus AUCUN réseau ni repli : la résolution
+/// est locale et toujours disponible. Les champs client ext_nom/ext_prenom
+/// ne sont JAMAIS lus.
 async fn resolve_identity_or_422(
     state: &AppState,
     ext_kind: &str,
     ext_id: &str,
 ) -> Result<ResolvedIdentity, Response> {
-    match resolve_by_id(state, ext_kind, ext_id).await {
+    match persons::get_person(&state.pool, ext_id).await {
         Ok(Some(person)) => Ok(ResolvedIdentity {
             ext_kind: ext_kind.to_string(),
             ext_id: ext_id.to_string(),
             ext_nom: person.nom,
-            ext_prenom: person.prenom,
+            ext_prenom: Some(person.prenom),
         }),
         Ok(None) => Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "Identité inconnue côté proxy-metier".to_string(),
+            "Identité inconnue".to_string(),
         )),
-        Err(_) => match person_cache::get(&state.pool, ext_kind, ext_id).await {
-            Ok(Some(rec)) => Ok(ResolvedIdentity {
-                ext_kind: ext_kind.to_string(),
-                ext_id: ext_id.to_string(),
-                ext_nom: rec.nom,
-                ext_prenom: rec.prenom,
-            }),
-            Ok(None) => Err(detail_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Identité non vérifiable : proxy-metier injoignable et identité \
-                 absente du cache local"
-                    .to_string(),
-            )),
-            Err(err) => Err(db_error("Lecture cache identité", err)),
-        },
+        Err(err) => Err(db_error("Lecture identité locale", err)),
     }
 }
 
@@ -1022,18 +1017,14 @@ async fn upload_documents(
         }
     }
 
-    // ---- 5. Identité externe (Task 6, specs D7/D8) : champs texte
+    // ---- 5. Identité LOCALE (Task 1, design 2026-12-02) : champs texte
     //         `ext_kind` + `ext_id` fournis ENSEMBLE ou absents ENSEMBLE
     //         (422 « … ensemble ») — document général sinon. La résolution
-    //         est SERVEUR (jamais de confiance au client pour le snapshot) :
-    //         1) proxy-metier `resolve_by_id` → snapshot frais
-    //         (ext_source="philia", ext_nom/ext_prenom de l'amont) ;
-    //         2) proxy KO (Err) → repli `person_cache::get` → snapshot du
-    //         cache ;
-    //         3) id inconnu (Ok(None), 404 amont) → 422 « Identité inconnue
-    //         côté proxy-metier » ;
-    //         4) ni 1 ni 2 → 422 « Identité non vérifiable … » (fail-closed :
-    //         JAMAIS de doc rattaché à une identité non vérifiée).
+    //         est SERVEUR et LOCALE (jamais de confiance au client pour le
+    //         snapshot, plus AUCUN réseau) : lecture `persons` par id →
+    //         snapshot (ext_source="local", ext_nom/ext_prenom de la fiche) ;
+    //         id inconnu → 422 « Identité inconnue » (fail-closed : JAMAIS
+    //         de doc rattaché à une identité inconnue).
     //         Les champs client ext_nom/ext_prenom, s'ils existent, sont
     //         IGNORÉS (jamais lus).
     let identity = match (
@@ -2498,6 +2489,26 @@ async fn update_document(
         return db_error("Mise à jour document", err);
     }
 
+    // Purge de la suggestion identity (Task 4, design 2026-12-02 §5.2 —
+    // Review Focus 4) : tout rattachement qui POSE une identité (`Some(Some)
+    // — ext_id NULL→Some OU changement) rend la suggestion obsolète, la
+    // carte ne doit plus proposer un choix déjà tranché. Un détachement
+    // (`Some(None)`) ne purge PAS : le document redevient rattachable, la
+    // suggestion y retrouve son usage. Best-effort : un échec est loggé et
+    // le rattachement RÉUSSIT quand même (le rattachement reste la source de
+    // vérité ; la ligne est en CASCADE sur le document).
+    if matches!(&new_ext, Some(Some(_))) {
+        if let Err(err) = sqlx::query(
+            "DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'",
+        )
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await
+        {
+            warn!("⚠️ Purge suggestion identity ({doc_id}) : {err}");
+        }
+    }
+
     // Events IA (design 2026-11-29-ged-ia-dashboard) : tracé UNIQUEMENT si
     // le doc portait une suggestion active ET que le PUT touche le type
     // (dual_option : absent = inchangé = aucun event). accepted = même type
@@ -3021,6 +3032,133 @@ async fn document_detail(
 }
 
 // ---------------------------------------------------------------------------
+// Suggestions IA d'un document (Task 4, design 2026-12-02-ged-identites-
+// locales §5.2) — GET (user, consultation) / DELETE {kind} (manager,
+// « ignorer ») : la carte UI identité lit `ai_suggestions`, aucune route ne
+// le faisait (builder check). RGPD : `result` ne contient que des identités
+// détectées (nom/prénom), jamais de contenu du document — contrat d'écriture
+// des jobs IA (migration 012 + 017).
+// ---------------------------------------------------------------------------
+
+/// Kinds de suggestion (CHECK `ai_suggestions_kind_check`, migration 017).
+const SUGGESTION_KINDS: [&str; 3] = ["classify", "meta", "identity"];
+
+/// GET /api/documents/{id}/suggestions — TOUTES les suggestions du document
+/// (tous kinds confondus), `created_at DESC` (la plus récente d'abord — un
+/// document n'a normalement qu'une suggestion identity, l'écrasement étant
+/// fait par store_suggestion). Shape `[{kind, result, createdAt(RFC3339)}]`
+/// (tableau nu, camelCase épinglé). Miroir `document_detail` : 404
+/// absent/soft-deleted puis 403 hors habilitations.
+async fn document_suggestions(
+    State(state): State<Arc<AppState>>,
+    Path(doc_id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    let found = sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let type_id = match found {
+        Ok(Some((type_id,))) => type_id,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document (suggestions)", err),
+    };
+    // Cloisonnement (miroir document_detail : GET direct hors domaine → 403).
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        type_id.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
+
+    let rows = sqlx::query_as::<_, (String, Value, chrono::DateTime<Utc>)>(
+        "SELECT kind, result, created_at FROM ai_suggestions \
+         WHERE document_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(&doc_id)
+    .fetch_all(&state.pool)
+    .await;
+    match rows {
+        Ok(rows) => Json(json!(rows
+            .iter()
+            .map(|(kind, result, created_at)| json!({
+                "kind": kind,
+                "result": result,
+                "createdAt": created_at.to_rfc3339(),
+            }))
+            .collect::<Vec<_>>()))
+        .into_response(),
+        Err(err) => db_error("Lecture suggestions", err),
+    }
+}
+
+/// DELETE /api/documents/{id}/suggestions/{kind} — « Ignorer » une
+/// suggestion : supprime la ligne `ai_suggestions` (document, kind). kind
+/// hors enum → 422 (validation AVANT tout accès DB, miroir patch_status) ;
+/// document inconnu → 404 ; aucune suggestion de ce kind → 404. 204 sans
+/// corps.
+async fn delete_document_suggestion(
+    State(state): State<Arc<AppState>>,
+    Path((doc_id, kind)): Path<(String, String)>,
+    guard: RoleGuard,
+) -> Response {
+    if !SUGGESTION_KINDS.contains(&kind.as_str()) {
+        return detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Kind invalide : classify, meta ou identity attendu".to_string(),
+        );
+    }
+    // Miroir download/PUT/PATCH : ligne lue d'abord (404 absent, 403 hors
+    // habilitations) avant toute écriture.
+    let found = sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT type_id FROM documents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await;
+    let type_id = match found {
+        Ok(Some((type_id,))) => type_id,
+        Ok(None) => return document_not_found(),
+        Err(err) => return db_error("Lecture document (suggestion)", err),
+    };
+    if let Err(response) = ensure_document_allowed(
+        &state.pool,
+        guard.payload(),
+        &state.cfg.app_slug,
+        type_id.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
+
+    let deleted =
+        sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
+            .bind(&doc_id)
+            .bind(&kind)
+            .execute(&state.pool)
+            .await;
+    match deleted {
+        // `> 0` (pas `== 1`) : ai_suggestions n'a PAS de
+        // UNIQUE(document_id, kind) (PK = id seulement) — si deux lignes
+        // existent (théorique), les deux sont supprimées et le contrat reste
+        // honnête : 204 dès qu'au moins une ligne a disparu, 404 sinon.
+        Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => detail_response(
+            StatusCode::NOT_FOUND,
+            "Suggestion introuvable".to_string(),
+        ),
+        Err(err) => db_error("Suppression suggestion", err),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // GET /api/documents/{id}/versions — chaîne de versioning (Task 8 v2,
 // layer USER) : remontée au root (WITH RECURSIVE ascendant, cap 100) puis
 // descendants, filtrés par habilitations, réponse `{items: [DocumentItem…
@@ -3246,6 +3384,26 @@ async fn analyze_document(
     .await
     {
         return response;
+    }
+
+    // Job `identity` (Task 2, design 2026-12-02) : enfilé AVANT le garde
+    // service IA — la détection locale ne dépend pas de doc-ia (le corpus
+    // existant est couvert par la ré-analyse manuelle). Uniquement knob
+    // actif + document PAS déjà rattaché (le job se re-protège lui-même :
+    // ext_id posé → Skipped, jamais d'écrasement d'un choix humain). Écriture
+    // contrôlée (miroir enqueue ci-dessous) : une panne DB remonte 500.
+    if ged.ged_identity_match && row.ext_id.is_none() {
+        let identity_job_id = uuid::Uuid::new_v4().to_string();
+        let enqueued = sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+        )
+        .bind(&identity_job_id)
+        .bind(&doc_id)
+        .execute(&state.pool)
+        .await;
+        if let Err(err) = enqueued {
+            return db_error("Enqueue détection identité", err);
+        }
     }
 
     // Garde service IA : désactivé (settings) ou doc-ia absent de la

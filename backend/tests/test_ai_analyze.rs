@@ -205,17 +205,27 @@ async fn analyze_sans_type_planifie_classify() {
     assert_eq!(body["mode"], "classify");
     assert_eq!(body["message"], "Détection IA planifiée");
 
-    // Job `classify` PENDING en base (le worker fera le reste).
-    assert_eq!(job_types(&ctx.state.pool, &doc_id).await, vec!["classify"]);
+    // Jobs en base : `identity` (knob actif par défaut, document non
+    // rattaché — design 2026-12-02 : enfilé AVANT le garde IA) puis
+    // `classify`. Le worker fera le reste. (Comparaison ensembliste : les
+    // INSERT successifs peuvent partager le même created_at sous charge.)
+    let mut types = job_types(&ctx.state.pool, &doc_id).await;
+    types.sort();
+    assert_eq!(types, vec!["classify", "identity"]);
 
-    // Passage worker : classification + cascade méta/sync.
+    // Passage worker : le job `identity` (enfilé en premier) tourne
+    // d'abord — aucun match local ici (aucune fiche semée) → no-op — puis
+    // le job `classify` (un job traité par tour), qui enfile la cascade
+    // méta/sync.
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job identity traité (no-op)");
     assert!(run_once(&ctx.state, &ctx.ged).await, "job classify traité");
     let (type_id, ai_suggested) = doc_state(&ctx.state.pool, &doc_id).await;
     assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "type posé par l'IA");
     assert!(ai_suggested, "drapeau ai_suggested posé");
     let mut types = job_types(&ctx.state.pool, &doc_id).await;
     types.retain(|t| t != "classify");
-    assert_eq!(types, vec!["meta", "sync"], "cascade méta + sync enfilée");
+    types.sort();
+    assert_eq!(types, vec!["identity", "meta", "sync"], "cascade méta + sync enfilée");
 
     ctx.teardown().await;
 }
@@ -243,8 +253,12 @@ async fn analyze_type_pose_planifie_meta() {
     assert_eq!(body["mode"], "meta");
     assert_eq!(body["message"], "Analyse des métadonnées IA planifiée");
 
-    // Job `meta` UNIQUE — pas de classify.
-    assert_eq!(job_types(&ctx.state.pool, &doc_id).await, vec!["meta"]);
+    // Jobs en base : `identity` (knob actif par défaut — design
+    // 2026-12-02, enfilé AVANT le garde IA) + `meta` UNIQUE — pas de
+    // classify. (Comparaison ensembliste : created_at peut faire égalité.)
+    let mut types = job_types(&ctx.state.pool, &doc_id).await;
+    types.sort();
+    assert_eq!(types, vec!["identity", "meta"]);
 
     // Le type n'a pas bougé (aucun classify déclenché).
     let (type_id, _) = doc_state(&ctx.state.pool, &doc_id).await;
@@ -316,10 +330,12 @@ async fn analyze_ia_desactivee_409() {
             .contains("désactivé"),
         "message : {body}"
     );
-    assert!(
-        job_types(&ctx.state.pool, &doc_id).await.is_empty(),
-        "aucun job planifié"
-    );
+    // IA désactivée : AUCUN job classify/meta (409 avant l'enfilement) —
+    // mais le job `identity` EST enfilé avant le garde (design 2026-12-02 :
+    // la détection locale ne dépend pas de doc-ia ; knob actif par défaut +
+    // document non rattaché).
+    let types = job_types(&ctx.state.pool, &doc_id).await;
+    assert_eq!(types, vec!["identity"], "identity seul : {types:?}");
     ctx.teardown().await;
 }
 
@@ -347,7 +363,9 @@ async fn analyze_docia_absent_409() {
             .contains("indisponible"),
         "message : {body}"
     );
-    assert!(job_types(&ctx.state.pool, &doc_id).await.is_empty());
+    // doc-ia absent : aucun job classify/meta, mais le job `identity` EST
+    // enfilé avant le garde (design 2026-12-02 — détection locale sans doc-ia).
+    assert_eq!(job_types(&ctx.state.pool, &doc_id).await, vec!["identity"]);
     ctx.teardown().await;
 }
 

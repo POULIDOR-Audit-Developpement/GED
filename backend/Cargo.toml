@@ -38,6 +38,10 @@ serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 num_cpus = "1"
+# Normalisation du matching identity (Task 2, design 2026-12-02) :
+# décomposition NFKD + filtrage des combining marks (casse/accents ignorés) —
+# util déjà présent dans l'arbre de dépendances (transitif).
+unicode-normalization = "0.1"
 # id VARCHAR(36) uuid4 (miroir str(uuid.uuid4()) du template).
 uuid = { version = "1", features = ["v4"] }
 # Upload streaming (FIX I-1) : fichiers multipart écrits au fil des chunks

@@ -64,6 +64,7 @@ use sqlx::Connection;
 
 use crate::ai;
 use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
+use crate::identity;
 use crate::meili::MeiliClient;
 use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
 use crate::settings::GedSettings;
@@ -533,6 +534,20 @@ async fn process_job(
         "extract" => process_extract(state, ged, job_id, document_id, attempts).await,
         "sync" => process_sync(state, ged, job_id, document_id, attempts).await,
         "classify" => process_classify(state, ged, job_id, document_id).await,
+        "identity" => {
+            // Job `identity` (Task 2, design 2026-12-02-ged-identites-locales)
+            // : best-effort — le résultat est ignoré, la détection ne fait
+            // JAMAIS échouer le worker (miroir meta/classify). Knob
+            // revérifié ICI (ceinture + bretelles : un job stale enfilé
+            // avant un passage du knob à 0 ne s'exécute pas — le job se
+            // re-protège aussi via ext_id IS NULL côté run_identity_job).
+            if ged.ged_identity_match {
+                identity::run_identity_job(&state.pool, state, ged, document_id).await;
+            } else {
+                info!("🪪 identity {document_id} : GED_IDENTITY_MATCH=0 — job sauté");
+            }
+            let _ = complete_job(&state.pool, job_id).await;
+        }
         "meta" => {
             // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
             // : best-effort — le résultat booléen est ignoré, l'IA ne fait
@@ -650,6 +665,27 @@ async fn process_extract(
                 .await
                 {
                     error!("❌ Enqueue job meta ({document_id}) : {err}");
+                }
+            }
+            // Job `identity` (Task 2, design 2026-12-02) : rattachement IA
+            // aux identités locales — indépendant de GED_AI_ENABLED (la
+            // détection locale ne dépend pas de doc-ia ; le job se
+            // re-protège lui-même : Skipped si ext_id déjà posé). PREMIÈRE
+            // extraction uniquement : un réindex PUT (text_content déjà
+            // présent) n'enfile PAS — l'identité d'un document rattaché ou
+            // suggéré n'est jamais revue à l'aveugle. Best-effort (INSERT
+            // loggé — une panne DB ici ne touche pas le résultat extract).
+            if ged.ged_identity_match && text_content.is_none() {
+                let identity_job_id = uuid::Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+                )
+                .bind(&identity_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+                {
+                    error!("❌ Enqueue job identity ({document_id}) : {err}");
                 }
             }
             let _ = complete_job(&state.pool, job_id).await;

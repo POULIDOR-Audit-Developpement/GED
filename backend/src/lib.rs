@@ -11,10 +11,10 @@
 pub mod ai;
 pub mod docia;
 pub mod extraction;
+pub mod identity;
 pub mod meili;
 pub mod meta_defaults;
-pub mod person_cache;
-pub mod proxy_metier;
+pub mod persons;
 pub mod routes;
 pub mod settings;
 pub mod storage;
