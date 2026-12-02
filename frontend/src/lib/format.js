@@ -46,6 +46,19 @@ export function todayISO() {
   return `${now.getFullYear()}-${month}-${day}`
 }
 
+/// « Aujourd'hui + 1 an » ou « date de début + 1 an » (raccourci du dépôt,
+/// design 2026-12-02-modale-depot-ergonomie) : +1 an calendaire sur une date
+/// ISO « YYYY-MM-DD » (absente → aujourd'hui) ; 29/02 → clamp au dernier jour
+/// du mois (28/02), jamais 01/03 (le rollover naturel de Date).
+export function plusOneYearISO(dateISO) {
+  const [year, month, day] = (dateISO || todayISO()).split('-').map(Number)
+  const candidate = new Date(year + 1, month - 1, day)
+  if (candidate.getMonth() !== month - 1) candidate.setDate(0)
+  const m = String(candidate.getMonth() + 1).padStart(2, '0')
+  const d = String(candidate.getDate()).padStart(2, '0')
+  return `${candidate.getFullYear()}-${m}-${d}`
+}
+
 /// Jours restants avant une échéance ISO (négatif = dépassée).
 export function daysUntil(dateISO) {
   if (!dateISO) return null
@@ -66,4 +79,32 @@ export function isOverdue(dateISO) {
 export function isRetentionWarning(dateISO, days = 30) {
   const remaining = daysUntil(dateISO)
   return remaining !== null && remaining <= days
+}
+
+/// Familles d'extension pour les badges de la file d'attente de dépôt
+/// (design 2026-12-02-modale-depot-ergonomie) — lookup en minuscules, tout
+/// ce qui n'est pas listé (ou sans extension) → 'autre'.
+const EXTENSION_FAMILIES = {
+  pdf: ['pdf'],
+  doc: ['doc', 'docx', 'odt', 'rtf'],
+  xls: ['xls', 'xlsx', 'csv', 'ods'],
+  image: ['jpg', 'jpeg', 'png', 'webp', 'gif'],
+}
+
+/// Famille d'extension d'un nom de fichier : 'pdf' | 'doc' | 'xls' |
+/// 'image' | 'autre'. Case insensible ('a.PDF' → 'pdf').
+export function extensionFamily(filename) {
+  if (!filename.includes('.')) return 'autre'
+  const ext = filename.split('.').pop().toLowerCase()
+  for (const [family, extensions] of Object.entries(EXTENSION_FAMILIES)) {
+    if (extensions.includes(ext)) return family
+  }
+  return 'autre'
+}
+
+/// Libellé du badge d'extension : extension en majuscules ('PDF', 'XLSX'),
+/// '' si le nom ne contient aucun point (pas de badge à afficher).
+export function extensionLabel(filename) {
+  if (!filename.includes('.')) return ''
+  return filename.split('.').pop().toUpperCase()
 }
