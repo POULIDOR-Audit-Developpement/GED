@@ -86,6 +86,40 @@ async fn insert_doc_at(ctx: &Ctx, type_id: &str, created_at: chrono::DateTime<ch
     id
 }
 
+/// INSERT direct d'un document actif RATTACHÉ à une identité locale
+/// (ext_source='local' + snapshot ext_nom/ext_prenom, CHECK
+/// `documents_ext_complete` tout-ou-rien) à `created_at` EXACT — retourne
+/// l'id (design 2026-12-02-fiche-personne Task 2 : fenêtrage keyset ×
+/// filtre ext_id de la fiche).
+async fn insert_ext_doc_at(
+    ctx: &Ctx,
+    type_id: &str,
+    ext_kind: &str,
+    ext_id: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
+         size_bytes, sha256, uploaded_by, created_at, ext_source, ext_kind, ext_id, \
+         ext_nom, ext_prenom) \
+         VALUES ($1, $2, $3, $3, $4, 'application/pdf', 10, $5, 'tester', $6, \
+         'local', $7, $8, 'DUPONT', 'Eve')",
+    )
+    .bind(&id)
+    .bind(type_id)
+    .bind(format!("Doc {id}"))
+    .bind(format!("bulk/{id}.pdf"))
+    .bind("0".repeat(64))
+    .bind(created_at)
+    .bind(ext_kind)
+    .bind(ext_id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("INSERT direct document ext");
+    id
+}
+
 /// INSERT direct d'un type « both » — retourne son id (type concurrent pour
 /// prouver l'étanchéité des filtres).
 async fn insert_type(ctx: &Ctx, code: &str) -> String {
@@ -406,6 +440,55 @@ async fn keyset_concurrent_insert_no_duplicate() {
     for id in &page1 {
         assert!(!page2.contains(id), "pas de doublon avec page 1 : {id}");
     }
+
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// keyset_traverses_pages_with_ext_id_filter — 6 documents de LA MÊME
+// personne (ext_id), page_size 2 : traverser TOUTES les pages sans perte ni
+// doublon (total = 6), et SEULEMENT cette personne (design
+// 2026-12-02-fiche-personne Task 2 — trou confirmé : le filtre ext_id
+// n'était exercé qu'en première page, jamais combiné au cursor sur
+// plusieurs fenêtres)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn keyset_traverses_pages_with_ext_id_filter() {
+    let Some(ctx) = mount().await else { return };
+    let now = chrono::Utc::now();
+    // 6 documents rattachés à la même personne (ext_id fixe), types
+    // MÉLANGÉS (contrat « both » seedé + type dédié « both » : la fenêtre
+    // traverse le filtre domaine intersecté à l'habilitation — alice a
+    // rh+medicosocial, tout est visible mais les deux clauses SQL
+    // cohabitent au cursor).
+    let rh_type = insert_type(&ctx, "keyset-ext-rh").await;
+    // Insertion du plus récent au plus ancien : l'ordre d'insertion EST le
+    // tri attendu (created_at DESC).
+    let mut expected: Vec<String> = Vec::new();
+    for i in 1..=6i64 {
+        let type_id = if i % 2 == 0 { SEED_CONTRAT } else { rh_type.as_str() };
+        expected.push(
+            insert_ext_doc_at(&ctx, type_id, "client", "fiche-1", now - chrono::Duration::minutes(i))
+                .await,
+        );
+    }
+    // 2 documents d'une AUTRE personne : jamais dans la fenêtre filtrée.
+    insert_ext_doc_at(&ctx, SEED_CONTRAT, "client", "fiche-2", now - chrono::Duration::minutes(7)).await;
+    insert_ext_doc_at(&ctx, SEED_CONTRAT, "client", "fiche-2", now - chrono::Duration::minutes(8)).await;
+
+    // Traversée complète : 3 pages de 2, aucune perte, aucun doublon,
+    // total = 6 — uniquement la fiche-1.
+    let (sizes, seen) = walk_pages(&ctx, "?ext_id=fiche-1&ext_kind=client&page_size=2").await;
+    assert_eq!(sizes, vec![2, 2, 2], "3 pages pleines : {sizes:?}");
+    assert_eq!(seen, expected, "union ordonnée = les 6 ids de la fiche : {seen:?}");
+    let unique: std::collections::HashSet<&String> = seen.iter().collect();
+    assert_eq!(unique.len(), 6, "aucun doublon entre pages");
+    assert_eq!(
+        seen.iter().filter(|id| expected.contains(id)).count(),
+        6,
+        "aucune perte (total = 6)"
+    );
 
     ctx.teardown().await;
 }

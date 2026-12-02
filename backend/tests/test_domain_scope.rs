@@ -401,15 +401,13 @@ async fn user_without_domains_sees_nothing() {
     .await;
     assert_eq!(list_len(&list), 2, "rien d'écrit par les 403 : {list}");
 
-    // Upload avec un token SANS rôle suffisant (user) → 403 rôle (gate
-    // hub-client byte-exact, indépendante du cloisonnement).
+    // Dépôt par un USER aux habilitations VIDES (défaut seuil
+    // documents_upload=user : le seuil de rôle est PASSÉ, mais le
+    // cloisonnement fail-closed coupe AVANT le streaming) → 403 « Domaine
+    // non habilité » — Some([]) ne voit rien, ne dépose rien.
     let (status, body) = upload_one(&ctx, &nobody, &med_id, "refuse.pdf", b"r").await;
     assert_eq!(status, 403, "{body}");
-    assert_eq!(
-        body,
-        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
-        "{body}"
-    );
+    assert_eq!(body, json!({"detail": "Domaine non habilité"}), "{body}");
 
     ctx.teardown().await;
 }

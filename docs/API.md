@@ -574,7 +574,11 @@ Shape unique de toutes les lectures (listes, détail, PUT, PATCH, versions, éch
 POST /api/documents
 ```
 
-**Rôle minimum** : `manager` — multipart/form-data.
+**Rôle minimum** : seuil runtime `documents_upload` (**défaut `user`**,
+configurable par l'admin — cf. [Seuils de rôles](#seuils-de-rôles-runtime)) —
+multipart/form-data. **Garde fail-closed** : un déposant non-bypass aux
+habilitations **vides** ne peut rien déposer — `403 « Domaine non habilité »`
+avant tout traitement, même sans type (ne voit rien → ne dépose rien).
 
 **Champs du formulaire**
 
@@ -779,7 +783,8 @@ snapshot `ext_nom`/`ext_prenom` des documents rattachés + réindexation Meili.
 POST /api/persons
 ```
 
-**Rôle minimum** : `manager` — corps JSON :
+**Rôle minimum** : seuil runtime `persons_crud` (**défaut `manager`**,
+configurable — cf. [Seuils de rôles](#seuils-de-rôles-runtime)) — corps JSON :
 
 | Champ | Type | Requis | Description |
 |-------|------|--------|-------------|
@@ -811,7 +816,7 @@ POST /api/persons
 PUT /api/persons/{id}
 ```
 
-**Rôle minimum** : `manager` — même corps que la création, plus :
+**Rôle minimum** : seuil runtime `persons_crud` (défaut `manager`) — même corps que la création, plus :
 
 | Champ | Type | Requis | Description |
 |-------|------|--------|-------------|
@@ -826,13 +831,48 @@ un job `sync` Meili — la recherche reste exacte.
 | `404` | « Personne introuvable » |
 | `422` | « Kind invalide : … » · « Nom requis » · « Prénom requis » |
 
+#### Consulter une fiche
+
+```http
+GET /api/persons/{id}
+```
+
+**Rôle minimum** : seuil runtime `persons_lookup` (**défaut `user`** — même
+porte que la recherche : la consultation est ouverte à tout utilisateur
+habilité).
+
+**Réponse** `200 OK` — la fiche complète (clés camelCase, miroir POST/PUT).
+**`notes` est OMISE du payload** (clé absente, pas `null`) si le rôle de
+l'appelant est **< seuil `persons_crud`** (défaut `manager`) — texte libre
+potentiellement sensible : la consultation n'est pas la gestion.
+
+```json
+{
+  "id": "0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f",
+  "kind": "client",
+  "nom": "Martin",
+  "prenom": "Claire",
+  "dossierRef": "D-2026-042",
+  "actif": true,
+  "createdAt": "2026-12-02T09:00:00+00:00",
+  "updatedAt": "2026-12-02T09:00:00+00:00"
+}
+```
+
+(le payload du manager porte en plus `"notes": "…"` — 9 clés.)
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `403` | « Rôle insuffisant. Requis: {seuil}, Actuel: {rôle} » (byte-exact hub-client — seuil courant `persons_lookup`) |
+| `404` | « Personne introuvable » |
+
 #### Supprimer une fiche (dure)
 
 ```http
 DELETE /api/persons/{id}
 ```
 
-**Rôle minimum** : `manager` — suppression dure, REFUSÉE si des documents
+**Rôle minimum** : seuil runtime `persons_crud` (défaut `manager`) — suppression dure, REFUSÉE si des documents
 sont rattachés (désactivation recommandée sinon).
 
 **Réponse** `204 No Content` — fiche supprimée (aucun document rattaché).
@@ -848,7 +888,9 @@ sont rattachés (désactivation recommandée sinon).
 GET /api/persons/lookup?q=&kind=&limit=
 ```
 
-**Rôle minimum** : `manager` — recherche LOCALE (alimente le champ de
+**Rôle minimum** : seuil runtime `persons_lookup` (**défaut `user`** — abaissé
+du manager historique par le design 2026-12-02 : la consultation est ouverte à
+tout utilisateur habilité) — recherche LOCALE (alimente le champ de
 recherche du formulaire d'upload) : ILIKE sur nom/prénom/dossier_ref, fiches
 **actives** seulement, tri nom/prénom. Toujours disponible (`degraded: false`
 constant — plus aucun repli réseau).
@@ -890,14 +932,14 @@ locale sont à `null` (`extId` = id de la fiche locale) :
 | Code | Body (`{"detail": …}`) |
 |------|------------------------|
 | `401` | Token manquant/invalide (byte-exact hub-client) |
-| `403` | « Rôle insuffisant. Requis: manager, Actuel: user » (byte-exact hub-client) |
+| `403` | « Rôle insuffisant. Requis: {seuil}, Actuel: {rôle} » (byte-exact hub-client — `{seuil}` = valeur courante de `persons_lookup`, `user` par défaut) |
 | `422` | « Recherche trop courte (2 caractères minimum) » · « Kind invalide : « client » ou « salarie » attendu, « {kind} » reçu » |
 | `500` | Erreur DB (lecture) |
 
 **Exemple avec cURL**
 
 ```bash
-curl -H "Authorization: Bearer $MANAGER_TOKEN" \
+curl -H "Authorization: Bearer $USER_TOKEN" \
   "http://localhost:46903/api/persons/lookup?q=martin&kind=client&limit=15"
 ```
 
@@ -969,7 +1011,9 @@ GET /api/documents/{id}/download
 PUT /api/documents/{id}
 ```
 
-**Rôle minimum** : `manager` — corps JSON, **tous les champs optionnels** :
+**Rôle minimum** : seuil runtime `documents_edit` (**défaut `manager`**,
+configurable par l'admin — cf. [Seuils de rôles](#seuils-de-rôles-runtime)) —
+corps JSON, **tous les champs optionnels** :
 
 | Champ | Sémantique |
 |-------|------------|
@@ -1005,7 +1049,9 @@ fournis seuls.
 PATCH /api/documents/{id}/status
 ```
 
-**Rôle minimum** : `manager`
+**Rôle minimum** : seuil runtime `documents_edit` (**défaut `manager`** —
+marquer actif/archivé = édition de document ; DELETE/analyze/reindex restent
+manager fixes)
 
 **Corps de la requête**
 ```json
@@ -1298,12 +1344,87 @@ GET  /api/ft/flux                      # manager (proxy liste des flux FT)
 `503` « FileTransfert injoignable » (découverte, token, réseau ou 4xx/5xx FT —
 **aucune ligne écrite** sur le push, pas de share orpheline).
 
+### Seuils de rôles (runtime)
+
+Quatre opérations sont gated par des **seuils de rôles configurables en base**
+(migration 018 `role_thresholds`, design 2026-12-02-fiche-personne) : l'admin
+les ajuste depuis l'UI des Paramètres et l'effet est **immédiat, sans
+redémarrage** (lecture DB par requête, sans cache). La hiérarchie hub-client
+reste la base : un rôle ≥ seuil passe (`viewer` < `user` < `manager` <
+`admin`).
+
+| Clé | Opération | Défaut seedé |
+|-----|-----------|--------------|
+| `persons_lookup` | `GET /api/persons/lookup` (recherche d'identités) | `user` |
+| `documents_upload` | `POST /api/documents` (dépôt) | `user` |
+| `documents_edit` | `PUT /api/documents/{id}` + `PATCH …/status` (édition, rattachement, statut) | `manager` |
+| `persons_crud` | `POST/PUT/DELETE /api/persons` (+ visibilité des `notes` de la fiche) | `manager` |
+
+Hors périmètre (jamais abaissables) : DELETE document, analyze, reindex,
+partage FT — gates `manager` fixes. Le cloisonnement domaine (habilitations
+rh/medicosocial) reste **systématique** quel que soit le seuil : un déposant
+aux habilitations vides ne peut rien déposer (`403 « Domaine non habilité »`,
+même sans type).
+
+#### Lire les seuils (authentifié)
+
+```http
+GET /api/thresholds
+```
+
+**Rôle minimum** : `user` (lecture seule, pour le front) → valeurs effectives :
+
+```json
+{
+  "persons_lookup": "user",
+  "documents_upload": "user",
+  "documents_edit": "manager",
+  "persons_crud": "manager"
+}
+```
+
+#### Lister les seuils (admin)
+
+```http
+GET /api/admin/thresholds
+```
+
+**Rôle minimum** : `admin` → les 4 seuils avec valeur effective, défaut et
+libellé :
+
+```json
+[
+  { "key": "persons_lookup", "min_role": "user", "default": "user", "description": "Recherche d'identités (lookup) — consultation des fiches" },
+  { "key": "documents_upload", "min_role": "user", "default": "user", "description": "Dépôt de documents (upload)" },
+  { "key": "documents_edit", "min_role": "manager", "default": "manager", "description": "Édition d'un document (PUT, rattachement, statut)" },
+  { "key": "persons_crud", "min_role": "manager", "default": "manager", "description": "Gestion des fiches personnes (créer, modifier, supprimer)" }
+]
+```
+
+#### Modifier un seuil (admin)
+
+```http
+PUT /api/admin/thresholds/{key}
+```
+
+**Rôle minimum** : `admin` — corps `{"min_role": "user"}` → `200 {"key":
+"persons_lookup", "min_role": "user"}`, appliqué immédiatement.
+
+| Code | Body (`{"detail": …}`) |
+|------|------------------------|
+| `403` | « Rôle insuffisant. Requis: admin, Actuel: {rôle} » (byte-exact hub-client) |
+| `404` | « Seuil inconnu » (clé hors des 4 épinglées) |
+| `422` | « Rôle invalide : viewer, user, manager ou admin attendu » |
+
 ### Administration
 
 ```http
 GET    /api/admin/domains                # liste des habilitations (ADMIN)
 POST   /api/admin/domains                # créer une habilitation (ADMIN)
 DELETE /api/admin/domains/{sub}/{domain} # retirer une habilitation (ADMIN)
+GET    /api/admin/thresholds             # seuils de rôles + défauts (ADMIN)
+PUT    /api/admin/thresholds/{key}       # modifier un seuil (ADMIN)
+GET    /api/thresholds                   # seuils effectifs (user, lecture)
 POST   /api/admin/search/reindex         # rebuild complet de l'index (ADMIN)
 GET    /api/admin/purge-log              # journal des purges RGPD (ADMIN)
 GET    /api/admin/ai/status              # statut du conteneur IA (ADMIN)

@@ -18,4 +18,5 @@ pub mod persons;
 pub mod routes;
 pub mod settings;
 pub mod storage;
+pub mod thresholds;
 pub mod worker;

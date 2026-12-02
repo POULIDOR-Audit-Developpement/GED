@@ -280,8 +280,7 @@ async fn upload_single_document_201() {
     // 2026-12-02 : la résolution est LOCALE, plus aucun appel proxy).
     seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
-    // 401 sans header Authorization (byte-exact hub-client), 403 user
-    // (écriture = manager).
+    // 401 sans header Authorization (byte-exact hub-client).
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request(
@@ -294,21 +293,22 @@ async fn upload_single_document_201() {
     assert_eq!(status, 401);
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
+    // Dépôt ouvert au USER habilité (défaut seuil documents_upload=user,
+    // design 2026-12-02-fiche-personne) : alice (rh+medicosocial) dépose un
+    // lot typé → 201. Contenu distinct du lot manager (dédoublonnage sha256
+    // global — jamais de skip silencieux ici).
+    let user_content = b"%PDF-1.4 depot user alice".to_vec();
+    let parts = [
+        file_part("files", "depot-alice.pdf", "application/pdf", user_content),
+        text_part("type_id", SEED_CONTRAT),
+    ];
     let (status, body) = serve(
         ctx.router.clone(),
-        multipart_request(
-            "/api/documents",
-            Some(&ctx.user),
-            &[text_part("type_id", SEED_CONTRAT)],
-        ),
+        multipart_request("/api/documents", Some(&ctx.user), &parts),
     )
     .await;
-    assert_eq!(status, 403);
-    assert_eq!(
-        body,
-        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
-        "{body}"
-    );
+    assert_eq!(status, 201, "dépôt user (seuil user) : {body}");
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
 
     // Upload manager TYPÉ (identité externe résolue serveur) : métadonnées
     // complètes.
@@ -1937,8 +1937,13 @@ async fn skipped_invisible_doc_redacted() {
     assert_eq!(status, 201, "{body}");
     let conf_titre = body["items"][0]["titre"].as_str().unwrap().to_string();
 
-    // bob (manager SANS habilitation rh) dépose le même contenu SANS type →
-    // 201, ignoré — mais l'entrée ne révèle NI l'id NI le titre.
+    // bob (manager habilité MÉDICOSOCIAL SEULEMENT — design
+    // 2026-12-02-fiche-personne : un déposant aux habilitations VIDES est
+    // désormais 403 « Domaine non habilité » avant tout traitement, cf.
+    // test_role_thresholds) dépose le même contenu SANS type → 201, ignoré
+    // — mais l'entrée ne révèle NI l'id NI le titre (le doublon est de
+    // domaine rh, invisible pour lui).
+    grant_domains(&ctx.state.pool, "bob", &["medicosocial"]).await;
     let bob = common::token_for(&ctx.key, "bob", "manager");
     let parts = [
         file_part("files", "fuite.pdf", "application/pdf", content.clone()),

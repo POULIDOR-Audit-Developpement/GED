@@ -128,8 +128,9 @@ pub async fn ensure_document_allowed(
 }
 
 /// 403 fail-closed — message unique du cloisonnement (upload, download,
-/// partage).
-fn forbidden_domain() -> Response {
+/// partage). `pub(crate)` : réutilisée par la garde vide-habilitation de
+/// l'upload (design 2026-12-02-fiche-personne — même message byte-exact).
+pub(crate) fn forbidden_domain() -> Response {
     detail_response(StatusCode::FORBIDDEN, "Domaine non habilité".to_string())
 }
 

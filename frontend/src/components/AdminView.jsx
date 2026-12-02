@@ -5,10 +5,11 @@ import { formatBytes, formatDate, formatDateTime } from '../lib/format.js'
 import ConfirmDialog from './ConfirmDialog.jsx'
 import Pagination from './Pagination.jsx'
 import PersonsAdmin from './PersonsAdmin.jsx'
+import ThresholdsAdmin from './ThresholdsAdmin.jsx'
 
 // Administration (Task 12 v1 + v2 Task 11) — visible admin uniquement (garde
 // gérée par App via useAuth.hasMinRole('admin') ; le backend re-vérifie :
-// écritures gated ADMIN, 403 byte-exact sinon). Cinq onglets :
+// écritures gated ADMIN, 403 byte-exact sinon). Six onglets :
 // - « Types de documents » : CRUD v1 (code, libellé, applies_to — sort_order
 //   conservé en base mais plus exposé ni édité, design
 //   2026-11-30-refonte-vues-ged ; tri API alphabétique),
@@ -22,6 +23,8 @@ import PersonsAdmin from './PersonsAdmin.jsx'
 // - « Recherche & purge » (v2) : rebuild Meilisearch (POST
 //   /api/admin/search/reindex, état en cours statique) + journal RGPD paginé
 //   (GET /api/admin/purge-log : purged_at, titre, filename, retention_until).
+// - « Paramètres » (design 2026-12-02-fiche-personne, Task 4) : seuils de
+//   rôles runtime (GET/PUT /api/admin/thresholds) — application immédiate.
 //
 // 422 « Code déjà utilisé » / 409 doublon habilitation affichés tels quels.
 
@@ -33,6 +36,7 @@ const ADMIN_TABS = [
   { id: 'domains', label: 'Habilitations' },
   { id: 'search', label: 'Recherche & purge' },
   { id: 'ai', label: 'IA' },
+  { id: 'settings', label: 'Paramètres' },
 ]
 
 const DOMAIN_LABELS = { rh: 'RH', medicosocial: 'Médico-social' }
@@ -791,6 +795,7 @@ export default function AdminView() {
       {tab === 'domains' && <DomainsPanel />}
       {tab === 'search' && <SearchPurgePanel />}
       {tab === 'ai' && <AiPanel />}
+      {tab === 'settings' && <ThresholdsAdmin />}
     </div>
   )
 }

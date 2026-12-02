@@ -6,10 +6,12 @@
 //! Philia/proxy-metier : les fiches sont créées et gérées DANS la GED, la
 //! recherche est locale et toujours disponible (`degraded:false` toujours).
 //!
-//! - Rôle MANAGER sur TOUT le sous-routeur (le rattachement d'un document
-//!   à une identité est une action de gestion) — messages 401/403
-//!   byte-exact hub-client (« Token d'authentification requis » / « Rôle
-//!   insuffisant. Requis: manager, Actuel: user »), jamais réécrits ici.
+//! - Rôle VIEWER sur TOUT le sous-routeur (gate hub-client minimale) + seuils
+//!   RUNTIME in-handler (design 2026-12-02-fiche-personne, Task 1) :
+//!   lookup → seuil `persons_lookup` (défaut user), CRUD → seuil
+//!   `persons_crud` (défaut manager). Messages 401/403 byte-exact
+//!   hub-client (« Token d'authentification requis » / « Rôle insuffisant.
+//!   Requis: {seuil}, Actuel: {rôle} »), jamais réécrits ici.
 //! - `GET /api/persons/lookup?q=&kind=&limit=` : ILIKE nom/prénom/
 //!   dossier_ref sur `persons` actives ([`crate::persons::lookup_persons`]).
 //!   Réponse : forme actuelle CONSERVÉE `{degraded, results}` aux clés
@@ -37,7 +39,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::get;
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -47,23 +49,31 @@ use hub_client::state::AppState;
 
 use super::detail_response;
 use crate::persons::{self, DeleteOutcome, NewPerson, Person};
+use crate::thresholds;
 
 // ---------------------------------------------------------------------------
-// Routeur — MANAGER (le rattachement d'un document à une identité est une
-// action de gestion)
+// Routeur — VIEWER (base hiérarchique : authentification + rôle minimal) ;
+// les gates MÉTIER sont les seuils runtime [`thresholds`] posés in-handler :
+// lookup → seuil `persons_lookup` (défaut user), CRUD → seuil `persons_crud`
+// (défaut manager = comportement v0.23.0 inchangé au défaut).
 // ---------------------------------------------------------------------------
 
 /// Routeur persons — fusionné dans [`super::ged_router`], lui-même passé en
 /// `extra` à [`hub_client::app::create_router`].
 pub fn persons_router(state: Arc<AppState>) -> Router {
-    // Lookup (recherche) + CRUD fiches : MANAGER, gate par route — un user
-    // obtient 403 « Rôle insuffisant. Requis: manager, Actuel: user »
-    // byte-exact.
+    // route_layer VIEWER = gate hub-client d'authentification minimale
+    // (401 byte-exact sans token, 403 « Requis: viewer » pour un rôle
+    // inconnu) ; le refus métier vient du seuil runtime in-handler, au
+    // format byte-exact hub-client (« Rôle insuffisant. Requis: {seuil},
+    // Actuel: {rôle} »).
     Router::new()
         .route("/api/persons/lookup", get(persons_lookup))
         .route("/api/persons", axum::routing::post(persons_create))
-        .route("/api/persons/{id}", put(persons_update).delete(persons_delete))
-        .route_layer(Extension(require_role(RoleLevel::MANAGER)))
+        .route(
+            "/api/persons/{id}",
+            get(persons_detail).put(persons_update).delete(persons_delete),
+        )
+        .route_layer(Extension(require_role(RoleLevel::VIEWER)))
         .with_state(state)
 }
 
@@ -160,8 +170,21 @@ fn person_item(person: &Person) -> Value {
 async fn persons_lookup(
     State(state): State<Arc<AppState>>,
     Query(query): Query<LookupQuery>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
+    // Gate dynamique (seuil persons_lookup, défaut user — design
+    // 2026-12-02-fiche-personne) AVANT les validations : miroir de l'ordre
+    // middleware (rôle d'abord, corps ensuite), 403 byte-exact hub-client.
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_LOOKUP,
+    )
+    .await
+    {
+        return response;
+    }
     // Validations (422 forme {"detail": …}, style query-params de
     // parse_date) — messages conservés byte-exact de l'ancien lookup.
     let q = query.q.unwrap_or_default();
@@ -243,9 +266,21 @@ impl PersonInput {
 /// rattachement). 201 → fiche complète.
 async fn persons_create(
     State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
     Json(input): Json<PersonInput>,
 ) -> Response {
+    // Gate dynamique (seuil persons_crud, défaut manager = comportement
+    // v0.23.0 inchangé au défaut).
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_CRUD,
+    )
+    .await
+    {
+        return response;
+    }
     if let Err(response) = input.validate() {
         return response;
     }
@@ -255,6 +290,56 @@ async fn persons_create(
     }
 }
 
+/// GET /api/persons/{id} — FICHE complète (design 2026-12-02-fiche-personne,
+/// Task 2) : même payload camelCase que POST/PUT MOINS `notes` si le rôle de
+/// l'appelant est < seuil `persons_crud` (défaut manager) — la clé est
+/// ABSENTE du payload (pas `null`), ruling 02/12 : texte libre
+/// potentiellement sensible, la consultation (seuil `persons_lookup`) n'est
+/// pas la gestion (seuil `persons_crud`). 404 « Personne introuvable ».
+async fn persons_detail(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    guard: RoleGuard,
+) -> Response {
+    // Gate dynamique (seuil persons_lookup, défaut user) — la même porte
+    // que la recherche : consultation ouverte à tout utilisateur habilité.
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_LOOKUP,
+    )
+    .await
+    {
+        return response;
+    }
+    let person = match persons::get_person(&state.pool, &id).await {
+        Ok(Some(person)) => person,
+        Ok(None) => {
+            return detail_response(
+                StatusCode::NOT_FOUND,
+                "Personne introuvable".to_string(),
+            )
+        }
+        Err(err) => return db_error("Lecture fiche identité", err),
+    };
+    // Filtre notes : rôle appelant ≥ seuil EFFECTIF persons_crud (dynamique
+    // — un abaissement du seuil ouvre les notes au même titre que le CRUD).
+    let crud_min = match thresholds::min_role(&state.pool, thresholds::TH_CRUD).await {
+        Ok(min) => min,
+        Err(err) => return db_error("Lecture seuil persons_crud", err),
+    };
+    let show_notes =
+        guard.payload().get_app_role_level(&state.cfg.app_slug) >= crud_min.level();
+    let mut item = person_item(&person);
+    if !show_notes {
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("notes");
+        }
+    }
+    Json(item).into_response()
+}
+
 /// PUT /api/persons/{id} — modification (kind/nom/prénom/dossierRef/notes +
 /// actif). 404 inconnue ; RENOMMAGE (nom/prénom changés) → propagation aux
 /// documents rattachés + job `sync` Meili par document touché
@@ -262,9 +347,20 @@ async fn persons_create(
 async fn persons_update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
     Json(input): Json<PersonInput>,
 ) -> Response {
+    // Gate dynamique (seuil persons_crud, défaut manager).
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_CRUD,
+    )
+    .await
+    {
+        return response;
+    }
     if let Err(response) = input.validate() {
         return response;
     }
@@ -314,8 +410,19 @@ async fn persons_update(
 async fn persons_delete(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
 ) -> Response {
+    // Gate dynamique (seuil persons_crud, défaut manager).
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_CRUD,
+    )
+    .await
+    {
+        return response;
+    }
     // Garde 404 AVANT la suppression (la ligne d'un id inconnu ne se
     // distinguerait pas d'une suppression réussie).
     match persons::get_person(&state.pool, &id).await {
