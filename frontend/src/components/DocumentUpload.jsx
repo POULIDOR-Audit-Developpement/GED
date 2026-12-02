@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from 'react'
 import { Eye, FileUp, Unlink, UserRound, X } from 'lucide-react'
+import { extensionFamily, extensionLabel, formatBytes } from '../lib/format.js'
 import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 import PersonSearchField from './PersonSearchField.jsx'
 
@@ -177,6 +178,16 @@ export default function DocumentUpload({
     })
   }
 
+  // En-tête de la file d'attente (design 2026-12-02-modale-depot-ergonomie) :
+  // volume total du lot en attente + « Tout vider ». La file ET les overrides
+  // de type partent ensemble (nouveaux objets, jamais de mutation) — rien
+  // n'est encore déposé, pas de confirmation.
+  const totalBytes = useMemo(() => files.reduce((sum, file) => sum + file.size, 0), [files])
+  const clearFiles = () => {
+    setFiles([])
+    setFileTypes({})
+  }
+
   // Changement d'identité (choix via PersonSearchField ou détachement) : le
   // type courant ne reste sélectionné que s'il reste valide pour le NOUVEAU
   // kind (« both » toujours, kind ciblé si identique) — sinon le select
@@ -352,56 +363,95 @@ export default function DocumentUpload({
           </div>
 
           {files.length > 0 && (
-            <ul style={{ listStyle: 'none', margin: 'var(--hub-space-3) 0', padding: 0 }}>
-              {files.map((file) => (
-                <li
-                  key={`${file.name}:${file.size}`}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 'var(--hub-space-2)',
-                    padding: 'var(--hub-space-2) 0',
-                    borderBottom: '1px solid var(--hub-color-border)',
-                  }}
+            <>
+              <div className="ged-upload-queue-head">
+                <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                  File d'attente —{' '}
+                  <strong style={{ color: 'var(--hub-color-text)' }}>
+                    {files.length} fichier{files.length > 1 ? 's' : ''}
+                  </strong>{' '}
+                  · {formatBytes(totalBytes)}
+                </span>
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={clearFiles}
+                  disabled={uploading}
                 >
-                  <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    {file.name}
-                    <span style={{ color: 'var(--hub-color-muted)', marginLeft: 8 }}>
-                      {(file.size / 1024 / 1024).toFixed(1)} Mo
-                    </span>
-                  </span>
-                  <select
-                    className="hub-select"
-                    aria-label={`Type de ${file.name}`}
-                    value={fileTypes[`${file.name}:${file.size}`] ?? ''}
-                    onChange={(e) =>
-                      setFileTypes((prev) => ({
-                        ...prev,
-                        [`${file.name}:${file.size}`]: e.target.value,
-                      }))
-                    }
-                    disabled={uploading}
-                  >
-                    <option value="">Type global</option>
-                    {allowedTypes.map((type) => (
-                      <option key={type.id} value={type.id}>
-                        {type.libelle}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="hub-icon-button"
-                    aria-label={`Retirer ${file.name}`}
-                    onClick={() => removeFile(file)}
-                    disabled={uploading}
-                  >
-                    <X size={14} />
-                  </button>
-                </li>
-              ))}
-            </ul>
+                  Tout vider
+                </button>
+              </div>
+              <ul style={{ listStyle: 'none', margin: 'var(--hub-space-2) 0 0', padding: 0 }}>
+                {files.map((file) => {
+                  const fileKey = `${file.name}:${file.size}`
+                  // MIROIR de l'envoi (`type_ids`) : override par fichier,
+                  // sinon type global, sinon null = fichier non typé.
+                  const effectiveType = fileTypes[fileKey] || typeId || null
+                  const badgeLabel = extensionLabel(file.name)
+                  const badgeFamily = extensionFamily(file.name)
+                  return (
+                    <li
+                      key={fileKey}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 'var(--hub-space-2)',
+                        padding: 'var(--hub-space-2) 0',
+                        borderBottom: '1px solid var(--hub-color-border)',
+                      }}
+                    >
+                      <span className="ged-upload-file-line">
+                        {badgeLabel && (
+                          <span
+                            className={`hub-badge ${badgeFamily === 'autre' ? 'ged-badge-muted' : `ged-file-badge--${badgeFamily}`}`}
+                          >
+                            {badgeLabel}
+                          </span>
+                        )}
+                        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {file.name}
+                          <span style={{ color: 'var(--hub-color-muted)', marginLeft: 8 }}>
+                            {formatBytes(file.size)}
+                          </span>
+                        </span>
+                        {!effectiveType && (
+                          <span className="hub-badge ged-badge-muted">Non typé</span>
+                        )}
+                      </span>
+                      <select
+                        className="hub-select"
+                        aria-label={`Type de ${file.name}`}
+                        value={fileTypes[fileKey] ?? ''}
+                        onChange={(e) =>
+                          setFileTypes((prev) => ({
+                            ...prev,
+                            [fileKey]: e.target.value,
+                          }))
+                        }
+                        disabled={uploading}
+                      >
+                        <option value="">Type global</option>
+                        {allowedTypes.map((type) => (
+                          <option key={type.id} value={type.id}>
+                            {type.libelle}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        className="hub-icon-button"
+                        aria-label={`Retirer ${file.name}`}
+                        onClick={() => removeFile(file)}
+                        disabled={uploading}
+                      >
+                        <X size={14} />
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            </>
           )}
 
           {files.length === 1 && (
