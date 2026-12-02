@@ -11,14 +11,255 @@
 //   couleur design §12) ;
 // - données via useDocumentDetail (GET détail, JAMAIS les hits Meili) ;
 //   l'invalidation ['document'] du dialogue d'édition rafraîchit le
-//   panneau après sauvegarde (aucun câblage supplémentaire).
+//   panneau après sauvegarde (aucun câblage supplémentaire) ;
+// - carte suggestion d'identité (design 2026-12-02-ged-identites-locales,
+//   Task 6, dans le sillage du badge IA live) : suggestion {matches}
+//   (homonymes → un bouton par match) ou {candidate} (identité détectée par
+//   doc-ia → « Créer et rattacher », formulaire prérempli éditable) ;
+//   « Ignorer » supprime la suggestion. Actions manager+ (PUT/DELETE sont
+//   MANAGER côté serveur, 403 byte-exact sinon — miroir canWrite du
+//   dialogue d'édition) ; un user voit la carte en lecture seule.
 // Lecture seule : le bouton Modifier (canWrite côté appelant) rouvre le
 // dialogue d'édition EXISTANT ancré « métadonnées » — une seule voie
 // d'écriture conservée.
 
-import { Pencil, Sparkles } from 'lucide-react'
+import { useState } from 'react'
+import { Check, Pencil, Sparkles, UserRound, X } from 'lucide-react'
+import { useAuth } from '@poulidor/hub-socle'
 import useDocumentDetail from '../hooks/useDocumentDetail.js'
+import useDocumentSuggestions from '../hooks/useDocumentSuggestions.js'
 import { formatDate } from '../lib/format.js'
+
+const KIND_LABELS = { client: 'Client', salarie: 'Salarié' }
+
+// Carte suggestion d'identité (Task 6) — rendue dans les DEUX branches du
+// panneau (détail chargé ou non) : la suggestion est indépendante du détail.
+// Trois cas réels (spec §5.4) : {matches} homonymes → rattachement au clic ;
+// {candidate} → création confirmée (formulaire prérempli éditable) ;
+// « Ignorer » → DELETE. Aucun état local de succès : chaque action invalide
+// ['documents'] + ['document'] — la suggestion purgée côté serveur fait
+// disparaître la carte (source de vérité = ai_suggestions).
+function IdentitySuggestionCard({ docId }) {
+  const suggestions = useDocumentSuggestions(docId)
+  const { hasMinRole } = useAuth()
+  const canManage = Boolean(hasMinRole?.('manager'))
+  // Formulaire « Créer et rattacher » (candidat doc-ia) : null = masqué.
+  const [createForm, setCreateForm] = useState(null)
+
+  const list = Array.isArray(suggestions.data) ? suggestions.data : []
+  const identity = list.find((entry) => entry?.kind === 'identity')
+  if (!identity) return null
+
+  const result = identity.result && typeof identity.result === 'object' ? identity.result : {}
+  const matches = Array.isArray(result.matches)
+    ? result.matches.filter((match) => match && typeof match.id === 'string')
+    : []
+  const candidate =
+    result.candidate && typeof result.candidate === 'object' ? result.candidate : null
+
+  const submitCreate = (event) => {
+    event.preventDefault()
+    if (!createForm || suggestions.isPending) return
+    suggestions.createAndAttach({
+      kind: createForm.kind,
+      nom: createForm.nom.trim(),
+      prenom: createForm.prenom.trim(),
+      dossierRef: createForm.dossierRef.trim(),
+    })
+  }
+
+  return (
+    <div
+      style={{
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 'var(--hub-space-2)',
+        padding: 'var(--hub-space-3)',
+        border: '1px solid var(--hub-color-border)',
+        borderRadius: 'var(--radius-hub)',
+        marginBottom: 'var(--hub-space-3)',
+      }}
+    >
+      <span
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 'var(--hub-space-2)',
+          fontWeight: 'var(--hub-font-weight-medium)',
+        }}
+      >
+        <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
+        {matches.length > 0
+          ? 'Plusieurs personnes correspondent'
+          : candidate
+            ? `Identité détectée : ${[candidate.prenom, candidate.nom].filter(Boolean).join(' ')}`
+            : 'Suggestion d’identité'}
+      </span>
+
+      {suggestions.error && (
+        <div className="hub-alert hub-alert-danger" role="alert">
+          Suggestion indisponible : {suggestions.error.message}
+        </div>
+      )}
+      {suggestions.mutationError && (
+        <div className="hub-alert hub-alert-danger" role="alert">
+          {suggestions.mutationError.message}
+        </div>
+      )}
+
+      {matches.length > 0 && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-2)' }}>
+          {matches.map((match) => (
+            <div
+              key={match.id}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 'var(--hub-space-2)',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)', flexWrap: 'wrap', minWidth: 0 }}>
+                <span className="hub-badge hub-badge--pill">
+                  {KIND_LABELS[match.kind] ?? match.kind}
+                </span>
+                <span>{[match.prenom, match.nom].filter(Boolean).join(' ')}</span>
+                {match.dossierRef && (
+                  <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+                    Dossier {match.dossierRef}
+                  </span>
+                )}
+              </span>
+              {canManage && (
+                <button
+                  type="button"
+                  className="hub-button hub-button-secondary hub-button--sm"
+                  onClick={() => suggestions.attach(match)}
+                  disabled={suggestions.isPending}
+                  title="Rattacher ce document à cette personne"
+                >
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
+                    <Check size={14} className="hub-icon" aria-hidden="true" /> Rattacher
+                  </span>
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {candidate && !createForm && canManage && (
+        <div>
+          <button
+            type="button"
+            className="hub-button hub-button-secondary hub-button--sm"
+            onClick={() =>
+              setCreateForm({
+                kind: 'client',
+                nom: candidate.nom ?? '',
+                prenom: candidate.prenom ?? '',
+                dossierRef: '',
+              })
+            }
+            disabled={suggestions.isPending}
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
+              <UserRound size={14} className="hub-icon" aria-hidden="true" /> Créer et rattacher
+            </span>
+          </button>
+        </div>
+      )}
+
+      {candidate && createForm && (
+        <form
+          onSubmit={submitCreate}
+          aria-label="Créer la fiche détectée et rattacher le document"
+          style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-2)' }}
+        >
+          <label className="hub-field" style={{ marginBottom: 0 }}>
+            <span className="hub-label">Type *</span>
+            <select
+              className="hub-select"
+              value={createForm.kind}
+              onChange={(event) =>
+                setCreateForm((current) => ({ ...current, kind: event.target.value }))
+              }
+            >
+              <option value="client">Client</option>
+              <option value="salarie">Salarié</option>
+            </select>
+          </label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-2)' }}>
+            <label className="hub-field" style={{ marginBottom: 0 }}>
+              <span className="hub-label">Nom *</span>
+              <input
+                className="hub-input"
+                value={createForm.nom}
+                onChange={(event) =>
+                  setCreateForm((current) => ({ ...current, nom: event.target.value }))
+                }
+              />
+            </label>
+            <label className="hub-field" style={{ marginBottom: 0 }}>
+              <span className="hub-label">Prénom *</span>
+              <input
+                className="hub-input"
+                value={createForm.prenom}
+                onChange={(event) =>
+                  setCreateForm((current) => ({ ...current, prenom: event.target.value }))
+                }
+              />
+            </label>
+          </div>
+          <label className="hub-field" style={{ marginBottom: 0 }}>
+            <span className="hub-label">Référence dossier (optionnel)</span>
+            <input
+              className="hub-input"
+              value={createForm.dossierRef}
+              onChange={(event) =>
+                setCreateForm((current) => ({ ...current, dossierRef: event.target.value }))
+              }
+            />
+          </label>
+          <div style={{ display: 'flex', gap: 'var(--hub-space-2)', justifyContent: 'flex-end' }}>
+            <button
+              type="button"
+              className="hub-button hub-button-secondary"
+              onClick={() => setCreateForm(null)}
+              disabled={suggestions.isPending}
+            >
+              Annuler
+            </button>
+            <button
+              type="submit"
+              className="hub-button"
+              disabled={suggestions.isPending || !createForm.nom.trim() || !createForm.prenom.trim()}
+            >
+              {suggestions.isPending ? 'Création…' : 'Créer et rattacher'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {canManage && (
+        <div>
+          <button
+            type="button"
+            className="hub-button hub-button-secondary hub-button--sm"
+            onClick={() => suggestions.ignore('identity')}
+            disabled={suggestions.isPending}
+            title="Ignorer la suggestion — aucune identité rattachée"
+          >
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}>
+              <X size={14} className="hub-icon" aria-hidden="true" /> Ignorer
+            </span>
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
 
 const FICHE_FIELDS = [
   { key: 'titre', label: 'Titre', field: 'titre' },
@@ -40,6 +281,9 @@ export default function DocumentMetaPanel({ docId, types = [], onEditMetadata = 
             </button>
           )}
         </div>
+        {/* Task 6 : carte suggestion d'identité — indépendante du détail,
+            rendue dès que ai_suggestions porte une suggestion identity. */}
+        <IdentitySuggestionCard docId={docId} />
         {detail.isLoading && (
           <p style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
             Chargement des métadonnées…
@@ -106,6 +350,10 @@ export default function DocumentMetaPanel({ docId, types = [], onEditMetadata = 
           </button>
         )}
       </div>
+
+      {/* Task 6 : carte suggestion d'identité — au-dessus des sections
+          métadonnées (sillage du badge IA live). */}
+      <IdentitySuggestionCard docId={docId} />
 
       <div className="ged-meta-section">Fiche</div>
       {FICHE_FIELDS.map(({ key, label, field }) => (
