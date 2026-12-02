@@ -67,6 +67,55 @@
   color: var(--hub-color-muted);
 }
 
+/* Badges d'extension de la file d'attente de dépôt (design
+   2026-12-02-modale-depot-ergonomie) : variantes locales des hub-badge —
+   fond token *_soft + texte token plein, dark mode automatique. Famille
+   « autre » et badge « Non typé » = .ged-badge-muted (neutre), déjà défini. */
+.ged-file-badge--pdf {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+}
+
+.ged-file-badge--doc {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+}
+
+.ged-file-badge--xls {
+  background: var(--hub-color-success-soft);
+  color: var(--hub-color-success);
+}
+
+.ged-file-badge--image {
+  background: var(--hub-color-accent-soft);
+  color: var(--hub-color-accent);
+}
+
+/* En-tête de la file d'attente (compteur + volume total + Tout vider). */
+.ged-upload-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hub-space-2);
+  margin: var(--hub-space-3) 0 0;
+}
+
+/* Ligne fichier : badge extension + nom (ellipsis) + badge « Non typé ». */
+.ged-upload-file-line {
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+/* Rangée de raccourcis sous un champ date (Aujourd'hui / +1 an). */
+.ged-date-shortcuts {
+  display: flex;
+  gap: var(--hub-space-1);
+  margin-top: var(--hub-space-1);
+}
+
 /* Extrait de recherche surligné (snippet Meili, viewer PDF) : le fond
    jaune des occurrences vient de la classe HUBCSS hub-highlight-mark. */
 .ged-snippet {
