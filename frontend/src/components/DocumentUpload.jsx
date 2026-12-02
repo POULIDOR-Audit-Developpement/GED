@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
-import { Eye, FileUp, Unlink, UserRound, X } from 'lucide-react'
+import { Eye, FileUp, HelpCircle, Unlink, UserRound, X } from 'lucide-react'
 import { extensionFamily, extensionLabel, formatBytes, plusOneYearISO, todayISO } from '../lib/format.js'
 import { useDocumentUpload } from '../hooks/useDocumentUpload.js'
 import PersonSearchField from './PersonSearchField.jsx'
@@ -188,6 +188,9 @@ export default function DocumentUpload({
     setFiles([])
     setFileTypes({})
   }
+  // Libellé du type global actif (tags « Lot : … » et option « Défaut (…) »
+  // des cartes fichier).
+  const globalTypeLabel = allowedTypes.find((type) => type.id === typeId)?.libelle
 
   // Changement d'identité (choix via PersonSearchField ou détachement) : le
   // type courant ne reste sélectionné que s'il reste valide pour le NOUVEAU
@@ -296,18 +299,39 @@ export default function DocumentUpload({
   return (
     <div className="hub-modal-backdrop" onClick={uploading ? undefined : onClose}>
       <div
-        className="hub-modal"
+        className="hub-modal ged-upload-modal"
         role="dialog"
         aria-modal="true"
         aria-label="Déposer des documents"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="hub-modal-header">
-          <h2 className="hub-modal-title">
-            {parentDocument
-              ? `Ajouter une version — ${parentDocument.titre}`
-              : 'Déposer des documents'}
-          </h2>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--hub-space-3)', minWidth: 0 }}>
+            <span className="ged-upload-header-icon">
+              <FileUp size={18} strokeWidth={1.8} aria-hidden="true" />
+            </span>
+            <div style={{ minWidth: 0 }}>
+              <h2 className="hub-modal-title">
+                {parentDocument
+                  ? `Ajouter une version — ${parentDocument.titre}`
+                  : 'Déposer des documents'}
+              </h2>
+              <p className="ged-upload-subtitle" style={{ margin: 0 }}>
+                Importation unitaire ou par lot (jusqu'à {MAX_FILES} fichiers • {sizeLabel} max/fichier)
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="hub-icon-button"
+            aria-label="Fermer"
+            title="Fermer"
+            onClick={onClose}
+            disabled={uploading}
+            style={{ width: 32, height: 32, flexShrink: 0 }}
+          >
+            <X size={16} />
+          </button>
         </div>
         <div className="hub-modal-body">
           {parentDocument && (
@@ -322,10 +346,13 @@ export default function DocumentUpload({
             </div>
           )}
 
+          <div className="ged-upload-grid">
+            <section className="ged-upload-col-files" aria-label="Sélection des fichiers">
           <div
             className={`ged-dropzone${dragActive ? ' ged-dropzone--active' : ''}`}
             role="button"
             tabIndex={0}
+            aria-label="Glissez-déposez vos fichiers ici ou cliquez pour parcourir"
             onClick={() => inputRef.current?.click()}
             onKeyDown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {
@@ -344,12 +371,29 @@ export default function DocumentUpload({
               addFiles(event.dataTransfer.files)
             }}
           >
-            <FileUp size={24} strokeWidth={1.5} aria-hidden="true" />
+            <span
+              aria-hidden="true"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 'var(--radius-hub-full)',
+                background: 'var(--hub-color-surface-muted)',
+                color: 'var(--hub-color-primary)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <FileUp size={17} strokeWidth={1.6} />
+            </span>
             <p style={{ margin: 0, fontWeight: 'var(--hub-font-weight-medium)' }}>
-              Glissez-déposez vos fichiers ici
+              Glissez vos fichiers ici ou{' '}
+              <span style={{ color: 'var(--hub-color-primary)', textDecoration: 'underline', textUnderlineOffset: 2 }}>
+                parcourir
+              </span>
             </p>
             <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-              ou cliquez pour parcourir — {sizeLabel} max par fichier, jusqu'à {MAX_FILES} fichiers (envoyés par lots)
+              PDF, Word, Excel, Images — {sizeLabel} max par fichier
             </p>
             <input
               ref={inputRef}
@@ -363,244 +407,281 @@ export default function DocumentUpload({
             />
           </div>
 
-          {files.length > 0 && (
-            <>
-              <div className="ged-upload-queue-head">
-                <span style={{ color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                  File d'attente —{' '}
-                  <strong style={{ color: 'var(--hub-color-text)' }}>
-                    {files.length} fichier{files.length > 1 ? 's' : ''}
-                  </strong>{' '}
-                  · {formatBytes(totalBytes)}
-                </span>
-                <button
-                  type="button"
-                  className="hub-button hub-button-secondary hub-button--sm"
-                  onClick={clearFiles}
-                  disabled={uploading}
-                >
-                  Tout vider
-                </button>
-              </div>
-              <ul style={{ listStyle: 'none', margin: 'var(--hub-space-2) 0 0', padding: 0 }}>
-                {files.map((file) => {
-                  const fileKey = `${file.name}:${file.size}`
-                  // MIROIR de l'envoi (`type_ids`) : override par fichier,
-                  // sinon type global, sinon null = fichier non typé.
-                  const effectiveType = fileTypes[fileKey] || typeId || null
-                  const badgeLabel = extensionLabel(file.name)
-                  const badgeFamily = extensionFamily(file.name)
-                  return (
-                    <li
-                      key={fileKey}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 'var(--hub-space-2)',
-                        padding: 'var(--hub-space-2) 0',
-                        borderBottom: '1px solid var(--hub-color-border)',
-                      }}
+          <div className="ged-upload-queue-head">
+            <div className="ged-upload-queue-stats">
+              <span>File d'attente</span>
+              <span className="ged-upload-queue-pill">
+                {files.length} fichier{files.length > 1 ? 's' : ''}
+              </span>
+              {files.length > 0 && (
+                <span style={{ fontWeight: 'var(--hub-font-weight-normal)' }}>{formatBytes(totalBytes)}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              className="ged-upload-queue-clear"
+              onClick={clearFiles}
+              disabled={uploading || files.length === 0}
+            >
+              Tout vider
+            </button>
+          </div>
+          {files.length === 0 ? (
+            <div className="ged-upload-empty">
+              <strong style={{ fontWeight: 'var(--hub-font-weight-medium)', color: 'var(--hub-color-text)' }}>
+                Aucun document dans la file
+              </strong>
+              <span>Déposez des fichiers ci-dessus pour préparer le dépôt.</span>
+            </div>
+          ) : (
+            <div className="ged-upload-queue-list">
+              {files.map((file) => {
+                const fileKey = `${file.name}:${file.size}`
+                // MIROIR de l'envoi (`type_ids`) : override par fichier,
+                // sinon type global, sinon null = fichier non typé.
+                const effectiveType = fileTypes[fileKey] || typeId || null
+                const isOverride = Boolean(fileTypes[fileKey])
+                const extLabel = extensionLabel(file.name)
+                const extFamily = extensionFamily(file.name)
+                return (
+                  <div
+                    key={fileKey}
+                    className={`ged-upload-file-card${isOverride ? ' ged-upload-file-card--override' : ''}`}
+                  >
+                    <span
+                      className={`ged-upload-file-ext ${
+                        extLabel && extFamily !== 'autre'
+                          ? `ged-upload-file-ext--${extFamily}`
+                          : 'ged-upload-file-ext--autre'
+                      }`}
                     >
-                      <span className="ged-upload-file-line">
-                        {badgeLabel && (
-                          <span
-                            className={`hub-badge ${badgeFamily === 'autre' ? 'ged-badge-muted' : `ged-file-badge--${badgeFamily}`}`}
-                          >
-                            {badgeLabel}
-                          </span>
-                        )}
-                        <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {file.name}
-                          <span style={{ color: 'var(--hub-color-muted)', marginLeft: 8 }}>
-                            {formatBytes(file.size)}
-                          </span>
-                        </span>
-                        {!effectiveType && (
-                          <span className="hub-badge ged-badge-muted">Non typé</span>
+                      {extLabel || '·'}
+                    </span>
+                    <span className="ged-upload-file-info">
+                      <span className="ged-upload-file-name" title={file.name}>
+                        {file.name}
+                      </span>
+                      <span className="ged-upload-file-meta">
+                        <span>{formatBytes(file.size)}</span>
+                        <span>•</span>
+                        {isOverride ? (
+                          <span className="ged-upload-file-tag ged-upload-file-tag--custom">Type spécifique</span>
+                        ) : effectiveType ? (
+                          <span className="ged-upload-file-tag">Lot : {globalTypeLabel}</span>
+                        ) : (
+                          <span className="ged-upload-file-tag">Non typé</span>
                         )}
                       </span>
-                      <select
-                        className="hub-select"
-                        aria-label={`Type de ${file.name}`}
-                        value={fileTypes[fileKey] ?? ''}
-                        onChange={(e) =>
-                          setFileTypes((prev) => ({
-                            ...prev,
-                            [fileKey]: e.target.value,
-                          }))
-                        }
-                        disabled={uploading}
-                      >
-                        <option value="">Type global</option>
-                        {allowedTypes.map((type) => (
-                          <option key={type.id} value={type.id}>
-                            {type.libelle}
-                          </option>
-                        ))}
-                      </select>
-                      <button
-                        type="button"
-                        className="hub-icon-button"
-                        aria-label={`Retirer ${file.name}`}
-                        onClick={() => removeFile(file)}
-                        disabled={uploading}
-                      >
-                        <X size={14} />
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
-            </>
+                    </span>
+                    <select
+                      className="hub-select ged-upload-file-select"
+                      aria-label={`Type de ${file.name}`}
+                      value={fileTypes[fileKey] ?? ''}
+                      onChange={(e) =>
+                        setFileTypes((prev) => ({
+                          ...prev,
+                          [fileKey]: e.target.value,
+                        }))
+                      }
+                      disabled={uploading}
+                    >
+                      <option value="">{globalTypeLabel ? `Défaut (${globalTypeLabel})` : 'Aucun type'}</option>
+                      {allowedTypes.map((type) => (
+                        <option key={type.id} value={type.id}>
+                          {type.libelle}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="ged-upload-file-remove"
+                      aria-label={`Retirer ${file.name}`}
+                      onClick={() => removeFile(file)}
+                      disabled={uploading}
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                )
+              })}
+            </div>
           )}
+          </section>
 
-          {files.length === 1 && (
-            <label className="hub-field">
-              <span className="hub-label">Titre (optionnel)</span>
-              <input
-                className="hub-input"
-                value={titre}
-                placeholder="Sinon : nom du fichier"
-                onChange={(event) => setTitre(event.target.value)}
-                disabled={uploading}
-              />
-            </label>
-          )}
+            <section className="ged-upload-col-meta" aria-label="Indexation et métadonnées">
+              <div className="hub-field">
+                <div className="ged-upload-label-row">
+                  <span
+                    className="hub-label"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-1)' }}
+                  >
+                    Identité liée
+                    <span className="ged-upload-tip" tabIndex={0} role="note" aria-label="Aide : identité liée">
+                      <HelpCircle size={13} className="hub-icon" aria-hidden="true" />
+                      <span className="ged-upload-tip-content" role="tooltip">
+                        Laissez vide = Document général (accessible à tous). Tapez au moins
+                        2 caractères pour chercher une identité (nom, prénom, référence dossier).
+                      </span>
+                    </span>
+                  </span>
+                  {selectedIdentity ? (
+                    <span className="hub-badge hub-badge-success">
+                      {KIND_LABELS[selectedIdentity.kind] ?? selectedIdentity.kind}
+                    </span>
+                  ) : (
+                    <span className="hub-badge ged-badge-muted">Document général</span>
+                  )}
+                </div>
+                {selectedIdentity ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 'var(--hub-space-2)',
+                      padding: 'var(--hub-space-2) var(--hub-space-3)',
+                      border: '1px solid var(--hub-color-border)',
+                      borderRadius: 'var(--radius-hub)',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 'var(--hub-space-2)',
+                        minWidth: 0,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
+                      <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
+                        {[selectedIdentity.nom, selectedIdentity.prenom].filter(Boolean).join(' ')}
+                      </span>
+                      <span className="hub-badge hub-badge--pill">
+                        {KIND_LABELS[selectedIdentity.kind] ?? selectedIdentity.kind}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      className="hub-button hub-button-secondary hub-button--sm"
+                      onClick={() => changeIdentity(null)}
+                      title="Détacher l'identité — le dépôt deviendra un document général"
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
+                        <Unlink size={14} className="hub-icon" /> Détacher
+                      </span>
+                    </button>
+                  </div>
+                ) : (
+                  <PersonSearchField onSelected={changeIdentity} onOpenFiche={onOpenFiche} />
+                )}
+              </div>
 
-          <div className="hub-field">
-            <span className="hub-label">Identité liée (optionnel)</span>
-            {selectedIdentity ? (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 'var(--hub-space-2)',
-                  padding: 'var(--hub-space-2) var(--hub-space-3)',
-                  border: '1px solid var(--hub-color-border)',
-                  borderRadius: 'var(--radius-hub)',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <span
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 'var(--hub-space-2)',
-                    minWidth: 0,
-                    flexWrap: 'wrap',
-                  }}
-                >
-                  <UserRound size={16} strokeWidth={1.5} className="hub-icon" aria-hidden="true" />
-                  <span style={{ fontWeight: 'var(--hub-font-weight-medium)' }}>
-                    {[selectedIdentity.nom, selectedIdentity.prenom].filter(Boolean).join(' ')}
-                  </span>
-                  <span className="hub-badge hub-badge--pill">
-                    {KIND_LABELS[selectedIdentity.kind] ?? selectedIdentity.kind}
-                  </span>
+              <label className="hub-field">
+                <span className="ged-upload-label-row">
+                  <span className="hub-label">Type de document (par défaut)</span>
+                  <span className="ged-upload-helper">Appliqué aux fichiers non typés</span>
                 </span>
-                <button
-                  type="button"
-                  className="hub-button hub-button-secondary hub-button--sm"
-                  onClick={() => changeIdentity(null)}
-                  title="Détacher l'identité — le dépôt deviendra un document général"
+                <select
+                  className="hub-select"
+                  value={typeId}
+                  onChange={(event) => setTypeId(event.target.value)}
                 >
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 'var(--hub-space-2)' }}>
-                    <Unlink size={14} className="hub-icon" /> Détacher
+                  <option value="">Aucun type</option>
+                  {allowedTypes.map((type) => (
+                    <option key={type.id} value={type.id}>
+                      {type.libelle}
+                      {!selectedIdentity &&
+                        (type.applies_to !== 'both'
+                          ? ` (identité ${type.applies_to === 'client' ? 'cliente' : 'salarié'} requise)`
+                          : '')}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {files.length === 1 && (
+                <label className="hub-field">
+                  <span className="ged-upload-label-row">
+                    <span className="hub-label">Titre (optionnel)</span>
+                    <span className="ged-upload-helper">Mono-fichier</span>
                   </span>
-                </button>
+                  <input
+                    className="hub-input"
+                    value={titre}
+                    placeholder="Sinon : nom du fichier"
+                    onChange={(event) => setTitre(event.target.value)}
+                    disabled={uploading}
+                  />
+                </label>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
+                {/* Raccourcis de dates : chips DANS la ligne de label (design
+                    2026-12-03), bouton HORS du <label> (a11y — htmlFor + id),
+                    +1 an basé sur la date de début si renseignée, sinon
+                    aujourd'hui. Inputs natifs `type=date` (choix utilisateur). */}
+                <div className="hub-field">
+                  <div className="ged-upload-label-row">
+                    <label className="hub-label" htmlFor="depot-date-debut">
+                      Date de début
+                    </label>
+                    <button
+                      type="button"
+                      className="ged-upload-date-chip"
+                      onClick={() => setDateDebut(todayISO())}
+                      disabled={uploading}
+                      title="Insérer la date du jour"
+                    >
+                      Aujourd'hui
+                    </button>
+                  </div>
+                  <input
+                    id="depot-date-debut"
+                    type="date"
+                    className="hub-input"
+                    value={dateDebut}
+                    onChange={(event) => setDateDebut(event.target.value)}
+                  />
+                </div>
+                <div className="hub-field">
+                  <div className="ged-upload-label-row">
+                    <label className="hub-label" htmlFor="depot-date-fin">
+                      Échéance
+                    </label>
+                    <button
+                      type="button"
+                      className="ged-upload-date-chip"
+                      onClick={() => setDateFin(plusOneYearISO(dateDebut || null))}
+                      disabled={uploading}
+                      title={dateDebut ? 'À partir de la date de début' : "À partir d'aujourd'hui"}
+                    >
+                      +1 an
+                    </button>
+                  </div>
+                  <input
+                    id="depot-date-fin"
+                    type="date"
+                    className="hub-input"
+                    value={dateFin}
+                    onChange={(event) => setDateFin(event.target.value)}
+                  />
+                </div>
               </div>
-            ) : (
-              <>
-                <PersonSearchField onSelected={changeIdentity} onOpenFiche={onOpenFiche} />
-                <p style={{ margin: '4px 0 0', color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
-                  Sans identité liée, seuls les types « tous » sont acceptés (document général).
-                </p>
-              </>
-            )}
-          </div>
 
-          <label className="hub-field">
-            <span className="hub-label">Type de document (optionnel, appliqué à tous)</span>
-            <select
-              className="hub-select"
-              value={typeId}
-              onChange={(event) => setTypeId(event.target.value)}
-            >
-              <option value="">Aucun type</option>
-              {allowedTypes.map((type) => (
-                <option key={type.id} value={type.id}>
-                  {type.libelle}
-                  {!selectedIdentity &&
-                    (type.applies_to !== 'both'
-                      ? ` (identité ${type.applies_to === 'client' ? 'cliente' : 'salarié'} requise)`
-                      : '')}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--hub-space-3)' }}>
-            {/* Raccourcis de dates (design 2026-12-02-modale-depot-ergonomie) :
-                bouton HORS du <label> (a11y — label/htmlFor + input[id]), +1 an
-                basé sur la date de début si renseignée, sinon aujourd'hui. */}
-            <div className="hub-field">
-              <label className="hub-label" htmlFor="depot-date-debut">
-                Date de début
+              <label className="hub-field">
+                <span className="hub-label">Notes / Observations</span>
+                <textarea
+                  className="hub-input"
+                  rows={2}
+                  value={notes}
+                  placeholder="Commentaire interne, référence dossier…"
+                  onChange={(event) => setNotes(event.target.value)}
+                />
               </label>
-              <input
-                id="depot-date-debut"
-                type="date"
-                className="hub-input"
-                value={dateDebut}
-                onChange={(event) => setDateDebut(event.target.value)}
-              />
-              <div className="ged-date-shortcuts">
-                <button
-                  type="button"
-                  className="hub-button hub-button-secondary hub-button--sm"
-                  onClick={() => setDateDebut(todayISO())}
-                  disabled={uploading}
-                >
-                  Aujourd'hui
-                </button>
-              </div>
-            </div>
-            <div className="hub-field">
-              <label className="hub-label" htmlFor="depot-date-fin">
-                Date de fin (échéance)
-              </label>
-              <input
-                id="depot-date-fin"
-                type="date"
-                className="hub-input"
-                value={dateFin}
-                onChange={(event) => setDateFin(event.target.value)}
-              />
-              <div className="ged-date-shortcuts">
-                <button
-                  type="button"
-                  className="hub-button hub-button-secondary hub-button--sm"
-                  onClick={() => setDateFin(plusOneYearISO(dateDebut || null))}
-                  disabled={uploading}
-                  title={dateDebut ? 'À partir de la date de début' : "À partir d'aujourd'hui"}
-                >
-                  +1 an
-                </button>
-              </div>
-            </div>
+            </section>
           </div>
-
-          <label className="hub-field">
-            <span className="hub-label">Notes</span>
-            <textarea
-              className="hub-input"
-              rows={2}
-              value={notes}
-              onChange={(event) => setNotes(event.target.value)}
-            />
-          </label>
 
           {uploading && (
             <div>
@@ -653,6 +734,27 @@ export default function DocumentUpload({
               </div>
             </div>
           )}
+          <div className="ged-upload-footer-summary">
+            {files.length === 0 ? (
+              <span>Sélectionnez au moins un document à déposer</span>
+            ) : (
+              <>
+                <span>
+                  Prêt :{' '}
+                  <strong style={{ color: 'var(--hub-color-text)' }}>
+                    {files.length} document{files.length > 1 ? 's' : ''}
+                  </strong>
+                </span>
+                {selectedIdentity ? (
+                  <span className="hub-badge hub-badge-success">
+                    Lié à {[selectedIdentity.nom, selectedIdentity.prenom].filter(Boolean).join(' ')}
+                  </span>
+                ) : (
+                  <span className="hub-badge ged-badge-muted">Dépôt général</span>
+                )}
+              </>
+            )}
+          </div>
           <button type="button" className="hub-button hub-button-secondary" onClick={onClose} disabled={uploading}>
             Annuler
           </button>
