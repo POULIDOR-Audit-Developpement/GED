@@ -39,6 +39,7 @@ struct Ctx {
     state: Arc<AppState>,
     manager: String,
     user: String,
+    viewer: String,
     db_name: String,
 }
 
@@ -68,11 +69,13 @@ async fn mount() -> Option<Ctx> {
     grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
     let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
+    let viewer = common::token_for(&key, "obs", "viewer");
     Some(Ctx {
         router: app_router(state.clone()),
         state,
         manager,
         user,
+        viewer,
         db_name: db.name,
     })
 }
@@ -239,16 +242,28 @@ async fn lookup_searches_local_persons() {
         "message épinglé : {body}"
     );
 
-    // user (< manager) → 403 byte-exact hub-client.
+    // Défaut seuil persons_lookup=user (design 2026-12-02-fiche-personne,
+    // gate DYNAMIQUE au-dessus du route_layer VIEWER) : le user passe.
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/persons/lookup?q=martin", Some(&ctx.user), None),
     )
     .await;
+    assert_eq!(status, 200, "lookup ouvert au user (défaut) : {body}");
+    let results = body["results"].as_array().expect("results");
+    assert_eq!(results.len(), 2, "le user voit les mêmes résultats : {body}");
+
+    // viewer (< seuil user) → 403 dynamique byte-exact (format auth.rs:1119
+    // répliqué : « Requis: user » = le seuil, « Actuel: viewer » = le rôle).
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request("GET", "/api/persons/lookup?q=martin", Some(&ctx.viewer), None),
+    )
+    .await;
     assert_eq!(status, 403, "{body}");
     assert_eq!(
         body,
-        json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
+        json!({"detail": "Rôle insuffisant. Requis: user, Actuel: viewer"}),
         "message byte-exact hub-client"
     );
 

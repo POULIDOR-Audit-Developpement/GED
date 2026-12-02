@@ -5,9 +5,13 @@
 //! (Task 7, plan 2026-11-20-ged-am), spec GED §4 (documents), §5 (API) et
 //! §8 (confinement + stream download).
 //!
-//! - Rôles (miroir persons/document_types) : GET + download =
-//!   `require_role(USER)` en `route_layer` ; POST/PUT/PATCH/DELETE =
-//!   sous-router `require_role(MANAGER)` — 401/403 byte-exact hub-client.
+//! - Rôles (design 2026-12-02-fiche-personne, Task 1) : GET + download =
+//!   `require_role(USER)` en `route_layer` ; écritures SOUS SEUIL runtime
+//!   (POST dépôt → seuil `documents_upload` défaut user ; PUT + PATCH
+//!   status → seuil `documents_edit` défaut manager) au-dessus d'un
+//!   route_layer VIEWER — 403 dynamique byte-exact hub-client ; DELETE /
+//!   analyze / reindex / suggestions restent `require_role(MANAGER)` FIXES
+//!   (route_layer inchangés — hors périmètre des seuils).
 //! - `DocumentItem` : shape unique du plan (colonnes documents exposées +
 //!   identité externe ext*/personName et type_*), centralisée dans
 //!   [`document_item_json`] et réutilisée par Tasks 8/10/11/12 ;
@@ -78,13 +82,14 @@ use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
 
 use super::detail_response;
-use super::domain::{allowed_domains, ensure_document_allowed, type_allowed};
+use super::domain::{allowed_domains, ensure_document_allowed, forbidden_domain, type_allowed};
 use crate::docia;
 use crate::extraction::truncate_text;
 use crate::meili::MeiliClient;
 use crate::persons;
 use crate::settings::GedSettings;
 use crate::storage;
+use crate::thresholds;
 
 // ---------------------------------------------------------------------------
 // Rétention — recalculateurs (Task 5 v2, spec v2)
@@ -158,22 +163,16 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
         .route("/api/documents/{id}/suggestions", get(document_suggestions))
         .route("/api/documents/{id}/download", get(download_document))
         .route_layer(Extension(require_role(RoleLevel::USER)));
-    // Écriture (manager) : dépôt et cycle de vie + reindex unitaire +
-    // « ignorer » une suggestion IA (Task 4, design 2026-12-02).
-    let write = Router::new()
+    // Écriture sous SEUIL runtime (design 2026-12-02-fiche-personne, Task 1)
+    // : dépôt (`documents_upload`, défaut user), édition/rattachement
+    // (`documents_edit`, défaut manager) et statut (même seuil). Gate
+    // hub-client minimale VIEWER + seuil in-handler (403 byte-exact,
+    // format auth.rs:1119 répliqué par thresholds::check_threshold).
+    let write_threshold = Router::new()
         .route("/api/documents", post(upload_documents))
-        .route(
-            "/api/documents/{id}",
-            put(update_document).delete(delete_document),
-        )
-        .route("/api/documents/{id}/reindex", post(reindex_document))
-        .route("/api/documents/{id}/analyze", post(analyze_document))
+        .route("/api/documents/{id}", put(update_document))
         .route("/api/documents/{id}/status", patch(patch_status))
-        .route(
-            "/api/documents/{id}/suggestions/{kind}",
-            delete(delete_document_suggestion),
-        )
-        .route_layer(Extension(require_role(RoleLevel::MANAGER)))
+        .route_layer(Extension(require_role(RoleLevel::VIEWER)))
         // Limite de corps alignée sur la config GED (défaut axum = 2 Mo,
         // insuffisant pour 10 × 50 Mo) : taille max × nb fichiers + marge
         // multipart (en-têtes, boundaries).
@@ -183,7 +182,22 @@ pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router 
             ) as usize)
                 .saturating_add(1_048_576),
         ));
-    read.merge(write).with_state(state)
+    // Écriture MANAGER FIXE (hors périmètre des seuils — ruling 02/12 :
+    // « un choix humain/manager n'est pas contournable via seuil ») :
+    // soft delete, reindex unitaire, analyse IA, « ignorer » une suggestion
+    // IA (Task 4, design 2026-12-02). route_layer inchangé.
+    let write_manager = Router::new()
+        .route("/api/documents/{id}", delete(delete_document))
+        .route("/api/documents/{id}/reindex", post(reindex_document))
+        .route("/api/documents/{id}/analyze", post(analyze_document))
+        .route(
+            "/api/documents/{id}/suggestions/{kind}",
+            delete(delete_document_suggestion),
+        )
+        .route_layer(Extension(require_role(RoleLevel::MANAGER)));
+    read.merge(write_threshold)
+        .merge(write_manager)
+        .with_state(state)
 }
 
 // ---------------------------------------------------------------------------
@@ -715,6 +729,31 @@ async fn upload_documents(
     let max_files = ged.ged_max_files_per_upload;
     let max_size = ged.ged_max_file_size_bytes;
 
+    // ---- 0. Gates AVANT TOUT (design 2026-12-02-fiche-personne, Task 1) :
+    //         a) seuil runtime `documents_upload` (défaut user) — 403
+    //         dynamique byte-exact hub-client ;
+    //         b) garde vide-habilitation (fail-closed) : un déposant
+    //         non-bypass aux habilitations VIDES ne dépose RIEN — 403
+    //         « Domaine non habilité » AVANT le streaming (aucun temporaire
+    //         écrit), même sans type (le garde systématique 6bis ne voit que
+    //         les types FOURNIS — sans lui, un lot sans type passerait).
+    //         Les habilitations sont lues UNE fois ici et réutilisées en
+    //         6bis (une seule requête user_domains par upload).
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_UPLOAD,
+    )
+    .await
+    {
+        return response;
+    }
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    if domains.as_ref().is_some_and(|list| list.is_empty()) {
+        return forbidden_domain();
+    }
+
     // Base uploads en place AVANT de poser les temporaires (idempotent —
     // elle existe déjà au boot et dans les tests, ceinture + bretelles).
     if let Err(err) = tokio::fs::create_dir_all(&state.cfg.uploads_dir).await {
@@ -1067,16 +1106,13 @@ async fn upload_documents(
     // ---- 6bis. Cloisonnement (Task 3 v2, fail-closed) : le domaine de
     //         CHAQUE type visé doit être habilité (types « both » visibles
     //         par tout habilité ; admin/service bypassent). 403 AVANT toute
-    //         écriture.
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    //         écriture. Habilitations lues UNE fois en tête de handler
+    //         (garde vide-habilitation — section 0) : ici la garde
+    //         systématique PAR TYPE fourni.
     for id in &distinct_type_ids {
         let (_, _, _, domain) = &types_by_id[id];
         if !type_allowed(domains.as_ref(), domain) {
-            return detail_response(
-                StatusCode::FORBIDDEN,
-                "Domaine non habilité".to_string(),
-            );
+            return forbidden_domain();
         }
     }
 
@@ -2123,6 +2159,19 @@ async fn update_document(
     guard: RoleGuard,
     Json(input): Json<DocumentUpdate>,
 ) -> Response {
+    // Gate dynamique (seuil documents_edit, défaut manager — design
+    // 2026-12-02-fiche-personne, Task 1) : 403 byte-exact hub-client AVANT
+    // la lecture ligne (miroir de l'ordre middleware historique).
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_EDIT,
+    )
+    .await
+    {
+        return response;
+    }
     let row = match sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
     ))
@@ -2606,6 +2655,19 @@ async fn patch_status(
     guard: RoleGuard,
     Json(input): Json<StatusInput>,
 ) -> Response {
+    // Gate dynamique (seuil documents_edit, défaut manager — ruling 02/12 :
+    // « marquer actif/archivé = édition de document ») AVANT la validation
+    // body, miroir de l'ordre middleware historique.
+    if let Err(response) = thresholds::check_threshold(
+        &state.pool,
+        &state.cfg.app_slug,
+        guard.payload(),
+        thresholds::TH_EDIT,
+    )
+    .await
+    {
+        return response;
+    }
     // Validation body (enum, v2 Task 4 : 4 états) → 422 shape pydantic
     // loc ["body","status"] — miroir v1.
     if !DOCUMENT_STATUSES.contains(&input.status.as_str()) {
