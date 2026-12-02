@@ -11,7 +11,8 @@ import PersonSearchField from './PersonSearchField.jsx'
 //
 // Identité (Task 9, plan 2026-11-22-ged-identities-ged-am, EXTENDUE Task 6
 // 2026-11-29) : le rattachement est désormais MODIFIABLE ici —
-// PersonSearchField (recherche proxy-metier, résolution serveur fail-closed)
+// PersonSearchField (recherche d'identités locales, résolution serveur
+// fail-closed)
 // + carte identité + bouton « Détacher » (miroir DocumentUpload) ; le
 // sélecteur de type se refiltre en direct sur le kind EFFECTIF (général →
 // types « tous » uniquement) pour prévenir l'erreur 422 « Type incohérent ».

@@ -11,12 +11,13 @@ import PersonSearchField from './PersonSearchField.jsx'
 // (aucune animation décorative).
 //
 // Rattachement identité (Task 9, plan 2026-11-22-ged-identities-ged-am) :
-// recherche proxy-metier via PersonSearchField → carte « identité choisie »
+// recherche d'identités locales (lookup, seuil persons_lookup) via
+// PersonSearchField → carte « identité choisie »
 // (nom + badge kind + bouton détacher → document général). Les champs
 // FormData texte `ext_kind` + `ext_id` ne sont envoyés QUE si une identité
 // est sélectionnée (ensemble ou absents, 422 sinon) ; la résolution du
-// snapshot (ext_nom/ext_prenom) est SERVEUR (proxy-metier → cache local,
-// fail-closed 422) — le front ne transmet jamais le nom.
+// snapshot (ext_nom/ext_prenom) est SERVEUR (lecture table `persons`
+// locale, fail-closed 422) — le front ne transmet jamais le nom.
 //
 // Limites client-side = miroir des défauts backend (GED_MAX_FILES_PER_UPLOAD
 // 10, GED_MAX_FILE_SIZE_BYTES 50 Mo) — le serveur reste l'arbitre et ses 422

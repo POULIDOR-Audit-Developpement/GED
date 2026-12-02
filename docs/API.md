@@ -1569,7 +1569,8 @@ curl -H "Authorization: Bearer $TOKEN" \
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:46903/api/documents?page_size=20&cursor=$NEXT_CURSOR"
 
-# Lookup d'identités externes (manager) — alimente le cache
+# Recherche d'identités locales (seuil persons_lookup, défaut user ;
+# `actif=false` liste les fiches désactivées — réactivation via PUT actif:true)
 curl -H "Authorization: Bearer $MANAGER_TOKEN" \
   "http://localhost:46903/api/persons/lookup?q=martin&kind=client"
 
