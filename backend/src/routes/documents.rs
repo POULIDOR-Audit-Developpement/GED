@@ -3460,7 +3460,11 @@ async fn analyze_document(
     // actif + document PAS déjà rattaché (le job se re-protège lui-même :
     // ext_id posé → Skipped, jamais d'écrasement d'un choix humain). Écriture
     // contrôlée (miroir enqueue ci-dessous) : une panne DB remonte 500.
-    if ged.ged_identity_match && row.ext_id.is_none() {
+    // On MÉMORISE l'enfilement : le 409 du garde IA l'annonce (follow-ups
+    // reviews 02/12 — « aucun document analysé » serait faux quand le
+    // rattachement local part).
+    let identity_enqueued = ged.ged_identity_match && row.ext_id.is_none();
+    if identity_enqueued {
         let identity_job_id = uuid::Uuid::new_v4().to_string();
         let enqueued = sqlx::query(
             "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
@@ -3478,9 +3482,15 @@ async fn analyze_document(
     // découverte M2M → 409 immédiat. Résolution LOCALE en cache (aucun
     // réseau lent ici — miroir ai_status) : l'utilisateur sait AVANT
     // d'attendre un job qui n'enrichirait jamais (le worker est best-effort,
-    // aucun signal d'échec IA ne remonte au front).
+    // aucun signal d'échec IA ne remonte au front). Wording ajusté si un job
+    // identity a été enfilé (follow-ups reviews 02/12) : le rattachement
+    // local EST parti — « aucun document analysé » serait mensonger.
     if !ged.ged_ai_enabled {
-        return ai_unavailable("Service IA désactivé — aucun document analysé");
+        return ai_unavailable(if identity_enqueued {
+            "Service IA désactivé — rattachement local planifié si applicable"
+        } else {
+            "Service IA désactivé — aucun document analysé"
+        });
     }
     if docia::resolve_docia(&state).await.is_err() {
         return ai_unavailable("Service IA indisponible — aucun document analysé");
