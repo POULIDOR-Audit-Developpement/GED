@@ -70,7 +70,7 @@ cd frontend && node --input-type=module -e "
 import { plusOneYearISO, extensionFamily, extensionLabel, todayISO } from './src/lib/format.js';
 console.assert(plusOneYearISO('2024-02-29') === '2025-02-28', 'clamp 29/02');
 console.assert(plusOneYearISO('2026-12-02') === '2027-12-02', 'même jour');
-console.assert(plusOneYearISO(null) === todayISO(), 'null → aujourd hui');
+console.assert(plusOneYearISO(null) === plusOneYearISO(todayISO()), 'null → base aujourd hui (ruling ledger : la BASE défaut à aujourd hui, pas le résultat)');
 console.assert(extensionFamily('a.PDF') === 'pdf', 'case insensible');
 console.assert(extensionFamily('b.xlsx') === 'xls', 'xlsx');
 console.assert(extensionFamily('c.png') === 'image', 'png');
@@ -243,7 +243,7 @@ git commit -m "feat(ui): file d'attente depot — en-tete compteur/volume, tout 
 cd frontend && npm run build && node --input-type=module -e "
 import { plusOneYearISO, todayISO } from './src/lib/format.js';
 console.assert(plusOneYearISO('2024-02-29') === '2025-02-28');
-console.assert(plusOneYearISO(null) === todayISO());
+console.assert(plusOneYearISO(null) === plusOneYearISO(todayISO())); // ruling ledger : base défaut = aujourd hui
 console.log('OK dates');
 " && cd ..
 ```

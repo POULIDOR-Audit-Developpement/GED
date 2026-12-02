@@ -91,11 +91,22 @@ const EXTENSION_FAMILIES = {
   image: ['jpg', 'jpeg', 'png', 'webp', 'gif'],
 }
 
+/// Extension d'un nom de fichier en minuscules, '' si aucune — ni sans
+/// point ('Makefile') ni dotfile ('.DS_Store', '.env') : le point INITIAL
+/// est un préfixe de fichier caché, pas une extension (convention
+/// path.extname de Node). Source unique pour famille et libellé (revue
+/// 2026-12-02 : impossible de désynchroniser les deux).
+function extensionOf(filename) {
+  const dot = filename.lastIndexOf('.')
+  if (dot <= 0) return ''
+  return filename.slice(dot + 1).toLowerCase()
+}
+
 /// Famille d'extension d'un nom de fichier : 'pdf' | 'doc' | 'xls' |
 /// 'image' | 'autre'. Case insensible ('a.PDF' → 'pdf').
 export function extensionFamily(filename) {
-  if (!filename.includes('.')) return 'autre'
-  const ext = filename.split('.').pop().toLowerCase()
+  const ext = extensionOf(filename)
+  if (!ext) return 'autre'
   for (const [family, extensions] of Object.entries(EXTENSION_FAMILIES)) {
     if (extensions.includes(ext)) return family
   }
@@ -103,8 +114,7 @@ export function extensionFamily(filename) {
 }
 
 /// Libellé du badge d'extension : extension en majuscules ('PDF', 'XLSX'),
-/// '' si le nom ne contient aucun point (pas de badge à afficher).
+/// '' si le fichier n'a pas d'extension visible (sans point ou dotfile).
 export function extensionLabel(filename) {
-  if (!filename.includes('.')) return ''
-  return filename.split('.').pop().toUpperCase()
+  return extensionOf(filename).toUpperCase()
 }
