@@ -27,6 +27,7 @@ use axum::routing::{get, put};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tracing::info;
 
 use hub_client::auth::{require_role, RoleGuard, RoleLevel};
 use hub_client::state::AppState;
@@ -121,7 +122,7 @@ struct ThresholdInput {
 async fn set_threshold(
     State(state): State<Arc<AppState>>,
     Path(key): Path<String>,
-    _guard: RoleGuard,
+    guard: RoleGuard,
     Json(input): Json<ThresholdInput>,
 ) -> Response {
     // Clé inconnue → 404 (les 4 clés épinglées, aucune autre).
@@ -137,7 +138,18 @@ async fn set_threshold(
         );
     };
     match thresholds::set_threshold(&state.pool, def.key, role).await {
-        Ok(()) => Json(json!({"key": def.key, "min_role": role.gate_name()})).into_response(),
+        Ok(()) => {
+            // Trace applicative (review wave finale M3) : l'élargissement
+            // d'accès est l'action la plus sensible de la feature — qui
+            // (sub), quelle clé, quelle valeur appliquée.
+            info!(
+                sub = %guard.payload().sub,
+                key = def.key,
+                min_role = %role.gate_name(),
+                "Seuil de rôle modifié"
+            );
+            Json(json!({"key": def.key, "min_role": role.gate_name()})).into_response()
+        }
         Err(err) => db_error("Écriture seuil", err),
     }
 }

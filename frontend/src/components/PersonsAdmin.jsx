@@ -27,6 +27,7 @@
 //
 // Invalidation croisée (spec §5.4) : ['persons'] (cette vue) +
 // ['persons-lookup'] (caches des champs de recherche upload/édition) +
+// ['person'] (détail éventuellement en cache de la fiche, wave finale M4) +
 // ['documents'] / ['document'] — un renommage propage le snapshot
 // ext_nom/ext_prenom aux documents rattachés (serveur) : listes, détail
 // et panneau métadonnées suivent sans rechargement.
@@ -52,7 +53,9 @@ function PersonEditForm({ person, onClose }) {
   const updatePerson = useApiMutation({
     endpoint: ({ id, body }) => `/api/persons/${id}`,
     method: 'PUT',
-    invalidateKeys: [['persons'], ['persons-lookup'], ['documents'], ['document']],
+    // ['person'] (M4) : le cache détail ['person', extId] de la FICHE suit
+    // sans rechargement — miroir PersonFiche.
+    invalidateKeys: [['person'], ['persons'], ['persons-lookup'], ['documents'], ['document']],
     mutationOptions: { onSuccess: onClose },
   })
 
@@ -153,18 +156,20 @@ export default function PersonsAdmin() {
   const persons = Array.isArray(personsQuery.data?.results) ? personsQuery.data.results : []
 
   // Désactivation (toggle) : PUT complet actif=false — mêmes invalidations
-  // que l'édition (la fiche disparaît du lookup et des recherches).
+  // que l'édition (la fiche disparaît du lookup et des recherches) + ['person']
+  // pour le cache détail de la fiche (M4).
   const deactivatePerson = useApiMutation({
     endpoint: ({ id, body }) => `/api/persons/${id}`,
     method: 'PUT',
-    invalidateKeys: [['persons'], ['persons-lookup'], ['documents'], ['document']],
+    invalidateKeys: [['person'], ['persons'], ['persons-lookup'], ['documents'], ['document']],
   })
   // Suppression dure : 409 serveur si des documents sont rattachés — le
-  // `detail` est affiché tel quel (banner ci-dessous).
+  // `detail` est affiché tel quel (banner ci-dessous). ['person'] (M4) :
+  // une fiche supprimée invalide le détail éventuellement en cache.
   const deletePerson = useApiMutation({
     endpoint: ({ id }) => `/api/persons/${id}`,
     method: 'DELETE',
-    invalidateKeys: [['persons'], ['persons-lookup'], ['documents'], ['document']],
+    invalidateKeys: [['person'], ['persons'], ['persons-lookup'], ['documents'], ['document']],
   })
 
   const [editing, setEditing] = useState(null)
