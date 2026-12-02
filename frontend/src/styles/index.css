@@ -109,11 +109,347 @@
   flex-wrap: wrap;
 }
 
-/* Rangée de raccourcis sous un champ date (Aujourd'hui / +1 an). */
+/* Rangée de raccourcis sous un champ date (Aujourd'hui / +1 an).
+   v0.26 — remplacée en split-view par les chips dans la ligne de label. */
 .ged-date-shortcuts {
   display: flex;
   gap: var(--hub-space-1);
   margin-top: var(--hub-space-1);
+}
+
+/* ==================================================================
+   Modale de dépôt split-view (design 2026-12-03-modale-depot-splitview)
+   Vue 2 colonnes side-by-side + habillage de l'exemple validé — tokens
+   HUBCSS uniquement, responsive < 780px, aucune animation décorative.
+   ================================================================== */
+
+/* Largeur confortable pour le side-by-side (motif .hub-modal--lg) */
+.ged-upload-modal {
+  max-width: 960px;
+}
+
+/* Header : badge icône + sous-titre limites */
+.ged-upload-header-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-hub);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ged-upload-subtitle {
+  color: var(--hub-color-muted);
+  font-size: var(--hub-font-size-xs);
+}
+
+/* Grille side-by-side (1 colonne < 780px, bordure passe en bas) */
+.ged-upload-grid {
+  display: grid;
+  grid-template-columns: 1.05fr 1fr;
+}
+
+.ged-upload-col-files {
+  padding: var(--hub-space-4);
+  border-right: 1px solid var(--hub-color-border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--hub-space-3);
+  min-width: 0;
+  background: color-mix(in srgb, var(--hub-color-surface-muted) 35%, transparent);
+}
+
+.ged-upload-col-meta {
+  padding: var(--hub-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--hub-space-4);
+  min-width: 0;
+}
+
+/* File d'attente : pilule compteur + « Tout vider » ghost (hover danger) */
+.ged-upload-queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hub-space-2);
+  padding-bottom: var(--hub-space-2);
+  border-bottom: 1px solid var(--hub-color-border);
+}
+
+.ged-upload-queue-stats {
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-2);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-muted);
+}
+
+.ged-upload-queue-pill {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+  padding: 1px 8px;
+  border-radius: var(--radius-hub-full);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+}
+
+.ged-upload-queue-clear {
+  border: none;
+  background: none;
+  color: var(--hub-color-muted);
+  cursor: pointer;
+  font-size: var(--hub-font-size-xs);
+  padding: 2px 6px;
+  border-radius: var(--radius-hub-sm);
+}
+
+.ged-upload-queue-clear:hover:not(:disabled) {
+  color: var(--hub-color-danger);
+  background: var(--hub-color-danger-soft);
+}
+
+.ged-upload-queue-clear:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* État vide de la file (toujours visible, comme l'exemple) */
+.ged-upload-empty {
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  background: color-mix(in srgb, var(--hub-color-surface-muted) 40%, transparent);
+  color: var(--hub-color-muted);
+  text-align: center;
+  font-size: var(--hub-font-size-sm);
+  padding: var(--hub-space-6) var(--hub-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--hub-space-1);
+}
+
+/* Cartes fichier : icône extension carrée + nom + méta + select compact */
+.ged-upload-file-card {
+  background: var(--hub-color-surface);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  padding: var(--hub-space-2) var(--hub-space-3);
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-3);
+}
+
+.ged-upload-file-card:hover {
+  border-color: var(--hub-color-muted);
+}
+
+.ged-upload-file-card--override {
+  border-left: 3px solid var(--hub-color-primary);
+}
+
+.ged-upload-file-ext {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-hub-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-bold);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.ged-upload-file-ext--pdf {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+}
+
+.ged-upload-file-ext--doc {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+}
+
+.ged-upload-file-ext--xls {
+  background: var(--hub-color-warning-soft);
+  color: var(--hub-color-warning);
+}
+
+.ged-upload-file-ext--image {
+  background: var(--hub-color-success-soft);
+  color: var(--hub-color-success);
+}
+
+.ged-upload-file-ext--autre {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.ged-upload-file-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.ged-upload-file-name {
+  font-size: var(--hub-font-size-sm);
+  font-weight: var(--hub-font-weight-medium);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: block;
+}
+
+.ged-upload-file-meta {
+  font-size: var(--hub-font-size-xs);
+  color: var(--hub-color-muted);
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-2);
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+
+.ged-upload-file-tag {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.ged-upload-file-tag--custom {
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary);
+}
+
+.ged-upload-file-select {
+  min-height: 30px;
+  font-size: var(--hub-font-size-xs);
+  width: auto;
+  max-width: 150px;
+  padding: 0 24px 0 8px;
+}
+
+.ged-upload-file-remove {
+  border: none;
+  background: none;
+  color: var(--hub-color-muted);
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-hub-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ged-upload-file-remove:hover:not(:disabled) {
+  background: var(--hub-color-danger-soft);
+  color: var(--hub-color-danger);
+}
+
+.ged-upload-file-remove:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Ligne de label : label à gauche, helper ou chips à droite */
+.ged-upload-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--hub-space-2);
+}
+
+.ged-upload-helper {
+  font-size: var(--hub-font-size-xs);
+  color: var(--hub-color-muted);
+}
+
+/* Tooltip « ? » (hover + focus clavier, z au-dessus du hub-modal, sans animation) */
+.ged-upload-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--hub-color-muted);
+  cursor: help;
+}
+
+.ged-upload-tip-content {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: 260px;
+  z-index: var(--hub-z-toast);
+  background: var(--hub-color-surface-raised);
+  color: var(--hub-color-text);
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub);
+  box-shadow: var(--shadow-hub);
+  padding: var(--hub-space-2) var(--hub-space-3);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-normal);
+  text-transform: none;
+  letter-spacing: normal;
+  line-height: 1.4;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.ged-upload-tip:hover .ged-upload-tip-content,
+.ged-upload-tip:focus .ged-upload-tip-content,
+.ged-upload-tip:focus-within .ged-upload-tip-content {
+  opacity: 1;
+  visibility: visible;
+}
+
+/* Chips de dates dans la ligne de label (inputs natifs conservés) */
+.ged-upload-date-chip {
+  background: var(--hub-color-surface-muted);
+  border: 1px solid var(--hub-color-border);
+  color: var(--hub-color-muted);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: var(--radius-hub-sm);
+  cursor: pointer;
+}
+
+.ged-upload-date-chip:hover:not(:disabled) {
+  border-color: var(--hub-color-primary);
+  color: var(--hub-color-text);
+}
+
+.ged-upload-date-chip:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Résumé du pied (pousse les boutons à droite via margin auto) */
+.ged-upload-footer-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--hub-space-2);
+  font-size: var(--hub-font-size-sm);
+  color: var(--hub-color-muted);
+  flex-wrap: wrap;
+  margin-right: auto;
+}
+
+@media (max-width: 780px) {
+  .ged-upload-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ged-upload-col-files {
+    border-right: none;
+    border-bottom: 1px solid var(--hub-color-border);
+  }
 }
 
 /* Extrait de recherche surligné (snippet Meili, viewer PDF) : le fond
