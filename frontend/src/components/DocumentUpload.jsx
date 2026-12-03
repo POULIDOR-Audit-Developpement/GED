@@ -764,7 +764,7 @@ export default function DocumentUpload({
             onClick={submit}
             disabled={uploading || files.length === 0}
           >
-            {uploading ? `Envoi… ${progress} %` : files.length > 1 ? `Déposer ${files.length} documents` : 'Déposer le document'}
+            {uploading ? `Envoi… ${progress} %` : files.length > 1 ? `Déposer (${files.length})` : 'Déposer le document'}
           </button>
         </div>
       </div>

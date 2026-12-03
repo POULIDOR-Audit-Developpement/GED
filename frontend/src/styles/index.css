@@ -73,9 +73,14 @@
    HUBCSS uniquement, responsive < 780px, aucune animation décorative.
    ================================================================== */
 
-/* Largeur confortable pour le side-by-side (motif .hub-modal--lg) */
+/* Largeur confortable pour le side-by-side (motif .hub-modal--lg) ;
+   ✕ du header ancré à droite (hub-modal-header n'impose pas de justify) */
 .ged-upload-modal {
   max-width: 960px;
+}
+
+.ged-upload-modal .hub-modal-header {
+  justify-content: space-between;
 }
 
 /* Header : badge icône + sous-titre limites */
