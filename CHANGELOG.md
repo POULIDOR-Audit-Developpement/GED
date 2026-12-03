@@ -1,3 +1,31 @@
+## [0.27.0] - 3 décembre 2026
+
+### ⚡ Modale de dépôt : refonte split-view (2 colonnes, habillage exemple)
+
+- **Vue side-by-side** : colonne gauche (dropzone compacte + file d'attente), colonne
+  droite (identité, type, titre, dates, notes) — `.ged-upload-grid` 1.05fr/1fr, modale
+  élargie à 960px (`.ged-upload-modal`), responsive 1 colonne < 780px
+- **Header** : badge icône + sous-titre limites (« Importation unitaire ou par lot
+  (jusqu'à 1000 fichiers • 50 Mo max/fichier) ») + bouton ✕ ancré à droite (disabled
+  pendant l'envoi)
+- **Cartes fichier** (remplacent les lignes v0.26) : icône extension carrée par famille
+  (PDF/DOC/XLS/image/neutre, tokens soft), nom ellipsis, méta « volume • tag » — tag
+  « Type spécifique » + liseré primaire si override explicite, « Lot : {libellé} » si
+  type global actif, « Non typé » sinon (miroir `type_ids` inchangé) ; select compact
+  avec option « Défaut ({libellé}) » ; retrait hover danger
+- **File d'attente toujours visible** : pilule compteur + volume total + « Tout vider »
+  (ghost, hover danger, disabled file vide) + état vide « Aucun document dans la file »
+- **Identité liée** : tooltip « ? » focusable (remplace les 2 paragraphes verbeux) +
+  badge d'état sur la ligne de label (« Document général » neutre / kind en succès)
+- **Type (par défaut)** : helper « Appliqué aux fichiers non typés » sur la ligne de label ;
+  bouton d'envoi « Déposer (N) » (aligné maquette validée)
+- **Dates** : chips « Aujourd'hui » / « +1 an » déplacées dans la ligne de label (inputs
+  natifs type=date conservés — choix utilisateur) ; libellé « Échéance »
+- **Pied** : résumé « Prêt : N document(s) » + badge « Dépôt général » / « Lié à {nom} »
+- CSS tokens uniquement (nouvelles classes `ged-upload-*`, classes v0.26 mortes
+  supprimées après grep) ; logique métier, hook d'upload, sous-lots et doublons
+  intouchés ; revue de branche fresh-context (1 Important fixé : ancre ✕)
+
 ## [0.26.0] - 3 décembre 2026
 
 ### ⚡ Modale de dépôt : file d'attente lisible + raccourcis de dates
