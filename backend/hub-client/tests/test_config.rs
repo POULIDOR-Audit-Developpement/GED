@@ -65,7 +65,7 @@ fn test_defaults_match_socle() {
     assert_eq!(cfg.m2m_client_secret, None);
     // Hub Transfert (config.py:157-158)
     assert!(!cfg.hub_transfert_enabled);
-    assert_eq!(cfg.hub_transfert_slug, "file-transfert");
+    assert_eq!(cfg.hub_transfert_slug, "exemple-app");
     // Storage / environnement (config.py:161-179)
     assert_eq!(cfg.uploads_dir, "/app/uploads");
     assert!(!cfg.debug);

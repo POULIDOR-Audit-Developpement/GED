@@ -1,3 +1,22 @@
+## [0.28.0] - 4 décembre 2026
+
+### 🧱 Socle 2.45.1 (resync crate hub-client 0.2.0)
+
+- **Pin socle** : `APP_SOCLE_TARGET` 2.41.0 → 2.45.1, `APP_HUB_CLIENT_VERSION` 0.1.0 →
+  0.2.0 (`.env` + `.env.example`) — exposé au runtime (`socle_version`).
+- **Re-vendor hub-client 0.2.0** depuis `HUBsocle/rust/hub-client` : fin du deadlock
+  M2M post-approbation (403 « SA désactivé » : credentials conservées, cooldown
+  exponentiel cap 300 s, rétablissement ≤ 5 min après approbation) — boucle de
+  re-sonde M2M au boot (parité `hub_reconnection_loop`), re-poussée de l'état déclaré
+  (`depends.yaml` + `is_shared`) après rétablissement, `M2M::is_m2m_unavailable()`
+  (health `hub_connected` véridique), `M2mError::Shutdown` (arrêt immédiat au
+  shutdown) — parité socle Python 2.44.0.
+- Adaptation locale préservée : défaut `HUB_TRANSFERT_SLUG=file-transfert` (posé à la
+  génération) ; commentaires anonymisés par le socle adoptés tels quels.
+- **Suivi M2M (hors campagne)** : ged-am appelle doc-ia (en migration parallèle) —
+  sonde d'appel réel doc-ia à rejouer après relance des deux apps sur 2.45.1.
+- cargo test : 100 % vert (toutes suites, 0 failed).
+
 ## [0.27.0] - 3 décembre 2026
 
 ### ⚡ Modale de dépôt : refonte split-view (2 colonnes, habillage exemple)
