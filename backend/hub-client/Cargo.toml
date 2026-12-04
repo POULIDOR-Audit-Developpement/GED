@@ -2,7 +2,7 @@
 # Les deps reqwest/sqlx/axum/etc. arrivent avec les tâches suivantes du plan.
 [package]
 name = "hub-client"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Contrat Hub en Rust — parité stricte avec le socle Python HUBsocle"
@@ -17,7 +17,7 @@ chrono = "0.4"
 tracing = "0.1"
 # NB : la feature se nomme `fmt` (pas `format`) dans tracing-subscriber 0.3.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-# Contrat Hub sortant (registry + M2M) — deps alignées dataplane proxy-metier :
+# Contrat Hub sortant (registry + M2M) — deps alignées dataplane exemple-app :
 # reqwest rustls (pas de native-tls), flock anti-registrations concurrentes ;
 # multipart requis par backup sync-to-hub (fichier ZIP au Hub).
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
