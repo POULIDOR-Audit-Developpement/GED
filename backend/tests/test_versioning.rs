@@ -438,7 +438,7 @@ async fn cycle_guard_422() {
 async fn versions_filtered_by_domain() {
     let Some(ctx) = mount().await else { return };
 
-    // Chaîne mixte : contrat (both) ← document médico-social (type dédié).
+    // Chaîne mixte : contrat (both) ← document Social (type dédié).
     let medico_type = insert_type(&ctx, "dossier-med", "medicosocial").await;
     let (status, body) =
         upload_doc(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"mix-1", None).await;
@@ -490,13 +490,13 @@ async fn versions_filtered_by_domain() {
 /// Le root d'une chaîne n'est renvoyé (`root_id`) QUE s'il figure parmi les
 /// items visibles (filtrés domaine) — sinon `null`. Sinon un user habilité
 /// rh remontant depuis un maillon visible apprendrait l'uuid du root
-/// médico-social (fuite d'identifiant hors domaine). La remontée elle-même
+/// Social (fuite d'identifiant hors domaine). La remontée elle-même
 /// est `fetch_optional` → 404 propre si la chaîne est introuvable.
 #[tokio::test]
 async fn versions_root_id_visible_only() {
     let Some(ctx) = mount().await else { return };
 
-    // Chaîne : root MÉDICO-social ← enfant contrat (both). L'utilisateur
+    // Chaîne : root Social ← enfant contrat (both). L'utilisateur
     // rh-only vise l'ENFANT (visible) : l'ascension traverse le root
     // invisible, filtré des items — root_id doit être null, jamais l'uuid
     // du maillon hors domaine.
@@ -524,14 +524,14 @@ async fn versions_root_id_visible_only() {
     let (status, body) = versions_of(&ctx, &rh_user, &enfant).await;
     assert_eq!(status, 200, "{body}");
     let items = body["items"].as_array().expect("items");
-    assert_eq!(items.len(), 1, "root médico filtré : {body}");
+    assert_eq!(items.len(), 1, "root Social filtré : {body}");
     assert_eq!(items[0]["id"], json!(enfant), "{body}");
     assert!(
         body["root_id"].is_null(),
-        "root_id null : le root (médico) n'est pas un item visible — {body}"
+        "root_id null : le root (Social) n'est pas un item visible — {body}"
     );
 
-    // Admin (bypass) : la chaîne complète, root_id = le root médico.
+    // Admin (bypass) : la chaîne complète, root_id = le root Social.
     let (status, body) = versions_of(&ctx, &ctx.admin, &enfant).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["items"].as_array().expect("items").len(), 2, "{body}");
@@ -550,7 +550,7 @@ async fn versions_root_id_visible_only() {
 // ---------------------------------------------------------------------------
 
 /// Un manager habilité rh ne peut PAS chaîner un avenant sur un document
-/// médico-social (invisible pour lui) — 403 « Domaine non habilité » AVANT
+/// Social (invisible pour lui) — 403 « Domaine non habilité » AVANT
 /// toute écriture, rien créé (miroir des autres écritures). Le nouveau
 /// document vise un type « both » (avenant) pour que le 403 ne puisse venir
 /// que de la garde PARENT, pas du cloisonnement du type cible.
@@ -558,7 +558,7 @@ async fn versions_root_id_visible_only() {
 async fn parent_outside_domain_403() {
     let Some(ctx) = mount().await else { return };
 
-    // Parent actif sur un type médico-social (invisible pour un rh).
+    // Parent actif sur un type Social (invisible pour un rh).
     let med_type = insert_type(&ctx, "dossier-med", "medicosocial").await;
     let parent = insert_chain_doc(&ctx, None, &med_type).await;
 

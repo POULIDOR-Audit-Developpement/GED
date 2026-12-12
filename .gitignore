@@ -129,3 +129,8 @@ backend/target/
 
 # Artefacts de session OpenChamber (screenshots, état local)
 .openchamber/
+
+# Locaux uniquement (publication OSS)
+.superpowers/
+data/
+exports/

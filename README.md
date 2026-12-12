@@ -2,7 +2,7 @@
 
 GED documents clients et salariés.
 
-App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend **Rust** (axum + sqlx + hub-client embarqué).
+App fine générée par **INITIALISE v2** — socle POULIDOR `2.45.1`, backend **Rust** (axum + sqlx + hub-client embarqué).
 
 - API : `http://localhost:46903` (port alloué, cf. `make sync-env`)
 - Front : `http://localhost:46956` (React + @poulidor/hub-socle + HUBCSS)
@@ -17,7 +17,7 @@ App fine générée par **INITIALISE v2** — socle POULIDOR `2.38.0`, backend *
 
 ## Fonctionnalités (v2 — recherche, cloisonnement, cycle de vie)
 
-- **Cloisonnement RH / médico-social** : chaque type de document porte un domaine
+- **Cloisonnement RH / Social** : chaque type de document porte un domaine
   (`rh` | `medicosocial` | `both`), les habilitations par utilisateur sont gérées en
   base (`user_domains`, routes `/api/admin/domains` réservées admin). Le
   cloisonnement est **fail-closed** (aucune habilitation = ne voit rien) et appliqué
@@ -262,5 +262,5 @@ même texte, la sync re-push la même ligne Meili).
 ## Développement
 
 - Tests backend : `cargo test` (harnass RSA+wiremock+PG : `HUB_TEST_DATABASE_URL`)
-- Vérification : skill app `verify-feature` ; conventions socle : `HUBsocle/docs/REFERENCE-APP-FINE.md`
-- Mise à jour hub-client : `make sync-env` (script `sync_hub_client.py`) + matrice `HUBsocle/rust/CHANGELOG.md` — **jamais** `migrate-app-to-socle`.
+- Vérification : cycle Docker/Make de l'app (build → health → tests → API)
+- Mise à jour hub-client : `make sync-env` (script `sync_hub_client.py`)

@@ -899,7 +899,7 @@ async fn upload_documents(
             // hors habilitations ne peut pas servir de racine de version —
             // 403 « Domaine non habilité » AVANT toute écriture (miroir
             // download/PUT ; sinon un manager rh chaînerait un avenant sur
-            // un doc médico invisible). La garde prend le TYPE du parent
+            // un doc Social invisible). La garde prend le TYPE du parent
             // (même contrat que download/PUT) ; parent SANS type → visible
             // par tous (garde `None` → Ok).
             if let Err(response) = ensure_document_allowed(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Tests du cloisonnement RH / médico-social (Task 3, plan
+//! Tests du cloisonnement RH / Social (Task 3, plan
 //! 2026-11-22-ged-am-v2) — spec v2, fail-closed systématique.
 //!
 //! Pinés (Review Focus 5 du plan) :
@@ -9,7 +9,7 @@
 //!   → 409, sub vide / domain hors {rh, medicosocial} → 422, GET liste
 //!   ordonnée, DELETE 200/404 ;
 //! - utilisateur SANS habilitation → listes 200 VIDES (jamais 500) ;
-//! - `u-rh` (habilité rh) ne voit PAS un document médico-social : ni dans la
+//! - `u-rh` (habilité rh) ne voit PAS un document Social : ni dans la
 //!   liste, ni en GET direct download (**403**, pas 404), ni dans
 //!   /api/deadlines ; les types `both` restent visibles ;
 //! - upload vers un type hors habilitation → 403 « Domaine non habilité »,
@@ -413,7 +413,7 @@ async fn user_without_domains_sees_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// u-rh ne voit PAS le médico-social : liste, GET direct (403), échéances
+// u-rh ne voit PAS le Social : liste, GET direct (403), échéances
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -422,9 +422,9 @@ async fn rh_cannot_see_medicosocial() {
     grant_domains(&ctx.state.pool, "u-rh", &["rh"]).await;
     let med_id = insert_type(&ctx, "dossier-med", "medicosocial").await;
 
-    // Seed : un doc contrat (type both, visible) et un doc médico-social,
+    // Seed : un doc contrat (type both, visible) et un doc Social,
     // tous deux créés par l'ADMIN (bypass), sans date_fin (hors échéances)
-    // puis un troisième médico-social AVEC date_fin proche pour la vue
+    // puis un troisième Social AVEC date_fin proche pour la vue
     // /api/deadlines.
     // Doc contrat DANS la fenêtre échéances aussi (date_fin < today+30) :
     // il doit remonter seul dans /api/deadlines pour u-rh (type both).
@@ -447,7 +447,7 @@ async fn rh_cannot_see_medicosocial() {
     assert_eq!(status, 201, "{body}");
     let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
 
-    // Doc médico-social DANS la fenêtre échéances (date_fin < today+30) :
+    // Doc Social DANS la fenêtre échéances (date_fin < today+30) :
     // sans cloisonnement il remonterait dans /api/deadlines pour u-rh.
     let parts = [
         file_part("files", "med-echeance.pdf", "application/pdf", b"me".to_vec()),
@@ -471,13 +471,13 @@ async fn rh_cannot_see_medicosocial() {
     .await;
     assert_eq!(list_len(&list), 3, "{list}");
 
-    // Liste u-rh : le contrat (both) oui, les médico-social NON.
+    // Liste u-rh : le contrat (both) oui, les Social NON.
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&rh), None),
     )
     .await;
-    assert_eq!(list_len(&list), 1, "u-rh ne voit pas le médico-social : {list}");
+    assert_eq!(list_len(&list), 1, "u-rh ne voit pas le Social : {list}");
     assert_eq!(list["items"][0]["id"], contrat_id, "{list}");
 
     // GET direct (download) du doc hors domaine → 403, PAS 404.
@@ -507,7 +507,7 @@ async fn rh_cannot_see_medicosocial() {
     .await;
     assert_eq!(status, 404);
 
-    // Échéances : aucun doc médico-social (même à échéance proche), le
+    // Échéances : aucun doc Social (même à échéance proche), le
     // contrat (both) remonte seul.
     let (_, body) = serve(
         ctx.router.clone(),
@@ -566,7 +566,7 @@ async fn upload_type_outside_domain_403() {
 async fn admin_and_service_bypass() {
     let Some(ctx) = mount().await else { return };
     let med_id = insert_type(&ctx, "dossier-med", "medicosocial").await;
-    // Doc médico-social AVEC date_fin dans la fenêtre échéances : visible
+    // Doc Social AVEC date_fin dans la fenêtre échéances : visible
     // des bypass (admin/service), filtré pour u-rh.
     let parts = [
         file_part("files", "med.pdf", "application/pdf", b"m".to_vec()),
@@ -659,7 +659,7 @@ async fn list_filters_domain_and_ext_kind() {
     let rh_id = insert_type(&ctx, "dossier-rh", "rh").await;
 
     // Seed : contrat (both) sur identité client, rh sur identité salarié,
-    // médico sur identité client — tous déposés par l'ADMIN (bypass
+    // Social sur identité client — tous déposés par l'ADMIN (bypass
     // cloisonnement au dépôt, le test cible la LECTURE).
     let (status, body) = upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "both.pdf", b"a").await;
     assert_eq!(status, 201, "{body}");
@@ -676,7 +676,7 @@ async fn list_filters_domain_and_ext_kind() {
 
     let rh = ctx.token_for("u-rh", "user");
 
-    // u-rh sans filtre : contrat (both) + rh — le médico reste invisible.
+    // u-rh sans filtre : contrat (both) + rh — le domaine Social reste invisible.
     let (_, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&rh), None),
@@ -701,7 +701,7 @@ async fn list_filters_domain_and_ext_kind() {
     assert_eq!(body["items"][0]["id"], both_id, "{body}");
 
     // domain=medicosocial en user rh → VIDE (habilitation intersectée,
-    // fail-closed) ; en admin (bypass) → le doc médico seul.
+    // fail-closed) ; en admin (bypass) → le doc Social seul.
     let (_, body) = serve(
         ctx.router.clone(),
         request(
@@ -727,7 +727,7 @@ async fn list_filters_domain_and_ext_kind() {
     assert_eq!(body["items"][0]["id"], med_doc_id, "{body}");
 
     // ext_kind=salarie → le doc de l'identité salarié seul ;
-    // ext_kind=client en u-rh → le contrat (le médico est masqué).
+    // ext_kind=client en u-rh → le contrat (le Social est masqué).
     let (_, body) = serve(
         ctx.router.clone(),
         request(

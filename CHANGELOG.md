@@ -1,3 +1,21 @@
+## [0.28.1] - 12 décembre 2026
+
+### 🌐 Préparation publication open source
+
+- **Neutralisation secteur** : le libellé du domaine `medicosocial` devient « Social »
+  (UI : `AdminView`, `BadgeFilter`) — codes internes `rh` / `medicosocial` / `both`
+  inchangés, cloisonnement fail-closed strictement identique ; README, CHANGELOG,
+  commentaires backend/tests et docs de plans alignés sur la même dénomination.
+- **Anonymisation doc publique** : exemple d'URL Hub `hub.admr50.fr` →
+  `hub.example.com` (`docs/BACKUP_RESTORE.md`) ; chemins de développement locaux
+  retirés des plans (`docs/superpowers/plans/`).
+- **Licence** : ajout `LICENSE` (MIT, aligné sur les en-têtes SPDX du code) et
+  `SECURITY.md` (signalement privé, périmètre, bonnes pratiques de déploiement).
+- **Hygiène dépôt** : `.gitignore` complète (`.superpowers/`, `data/`, `exports/`) ;
+  README : référence interne `HUBsocle/…` retirée, version de socle corrigée (`2.45.1`).
+- Fixtures de test : texte « Rapport de visite a domicile » neutralisé
+  (« Rapport de visite ») — données seedées et assertions inchangées.
+
 ## [0.28.0] - 4 décembre 2026
 
 ### 🧱 Socle 2.45.1 (resync crate hub-client 0.2.0)
@@ -964,7 +982,7 @@
 
 ---
 
-# Changelog - GED Aide à Domicile
+# Changelog - GED
 
 Historique des modifications de l'application.
 
@@ -1006,13 +1024,13 @@ et ce projet adhère au [Semantic Versioning](https://semver.org/lang/fr/).
 
 ## [0.2.0] - 22 novembre 2026
 
-### ⚡ GED v2 — conformité checklist (cloisonnement RH/médico, OCR, Meilisearch, versioning, RGPD)
+### ⚡ GED v2 — conformité checklist (cloisonnement RH/Social, OCR, Meilisearch, versioning, RGPD)
 
 Fond v1 (branche feat/ged-v1) : fiches clients/salariés, types paramétrables,
 upload streamé anti-OOM, stockage externe confiné, échéances, partages
 FileTransfert (M2M). V2 ci-dessous.
 
-- **Cloisonnement RH / médico-social fail-closed** : table `user_domains`
+- **Cloisonnement RH / Social fail-closed** : table `user_domains`
   (admin CRUD `/api/admin/domains`), filtre domaine systématique dans toutes
   les requêtes documents/deadlines/ft_shares/recherche
   (`(t.domain='both' OR t.domain=ANY(...))`), 403 uniforme hors domaine,

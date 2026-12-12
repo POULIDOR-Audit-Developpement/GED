@@ -39,7 +39,7 @@ const ADMIN_TABS = [
   { id: 'settings', label: 'Paramètres' },
 ]
 
-const DOMAIN_LABELS = { rh: 'RH', medicosocial: 'Médico-social' }
+const DOMAIN_LABELS = { rh: 'RH', medicosocial: 'Social' }
 const HABILITABLE_DOMAINS = ['rh', 'medicosocial']
 
 // BUG-01 : le `code` d'un type alimente le chemin de stockage serveur
@@ -487,7 +487,7 @@ function TypesPanel() {
   )
 }
 
-// Onglet v2 — habilitations RH / médico-social (cloisonnement fail-closed) :
+// Onglet v2 — habilitations RH / Social (cloisonnement fail-closed) :
 // un sub SANS ligne ne voit AUCUN document de domaine (les types « both »
 // non plus,cf. type_allowed strict). Admin et tokens service BYPASSent.
 function DomainsPanel() {

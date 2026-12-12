@@ -1931,7 +1931,7 @@ async fn skipped_invisible_doc_redacted() {
     assert_eq!(status, 201, "{body}");
     let conf_titre = body["items"][0]["titre"].as_str().unwrap().to_string();
 
-    // bob (manager habilité MÉDICOSOCIAL SEULEMENT — design
+    // bob (manager habilité medicosocial (code) seulement — design
     // 2026-12-02-fiche-personne : un déposant aux habilitations VIDES est
     // désormais 403 « Domaine non habilité » avant tout traitement, cf.
     // test_role_thresholds) dépose le même contenu SANS type → 201, ignoré
