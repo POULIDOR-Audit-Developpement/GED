@@ -45,7 +45,7 @@ confirmée par l'utilisateur en 1 clic.
   ne contient que l'identité détectée (nom/prénom), jamais de contenu dérivé.
 - **Template** : Rust/Axum + sqlx (migrations numérotées app 001-08x), React +
   TanStack Query, tokens `--hub-*`, classes conventionnées, Lucide icons.
-- **Habilitations** : le fail-closed domaine (rh/médico-social) est inchangé.
+- **Habilitations** : le fail-closed domaine (rh/Social) est inchangé.
 - **Migration 017** appliquée au boot (socle 090+ / app 001-08x, table
   `schema_migrations`) — zéro donnée à porter (cache vide, 0 doc rattaché).
 

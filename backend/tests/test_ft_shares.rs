@@ -720,7 +720,7 @@ async fn ft_shares_domain_scoped() {
     let Some(ctx) = mount().await else { return };
     let med_id = insert_med_type(&ctx).await;
 
-    // Document médico-social créé + partagé par l'ADMIN (bypass) — le push
+    // Document Social créé + partagé par l'ADMIN (bypass) — le push
     // FT réussit (2xx) donc la ligne ft_shares existe.
     let parts: Vec<MpPart> = vec![
         file_part("files", "med.pdf", "application/pdf", b"m".to_vec()),

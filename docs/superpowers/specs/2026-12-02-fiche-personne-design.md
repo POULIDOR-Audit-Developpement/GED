@@ -14,7 +14,7 @@ Documents ne permet plus de filtrer par fiche précise (ext_id retiré de l'UI, 
 Décisions utilisateur (maquette + ajustements) :
 - **Fiche dédiée, variante « bandeau + tableau plein largeur »** (maquette approuvée)
 - Entrée principale : **résultats de recherche d'identité** (PersonSearchField) → chip « fiche »
-- **Consultation ouverte à tout utilisateur habilité** (rh/médico-social), pas seulement MANAGER
+- **Consultation ouverte à tout utilisateur habilité** (rh/Social), pas seulement MANAGER
 - **4 seuils de rôles configurables dans l'UI des settings** par l'admin : lookup / dépôt /
   édition / CRUD persons — défauts : lookup=USER, dépôt=USER, édition=MANAGER,
   CRUD persons=MANAGER (CRUD **pas de changement** vs aujourd'hui ; lookup et dépôt abaissés)

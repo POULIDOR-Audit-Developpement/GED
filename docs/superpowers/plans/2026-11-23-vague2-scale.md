@@ -21,7 +21,7 @@
 - Compose : service `worker` (même image, `GED_WORKER_ONLY=1`, `memory: 2G`, pas de healthcheck, pas de ports) ; `api` passe `GED_WORKER_ENABLED=0` (reste 512M).
 - Breaking pagination documenté dans CHANGELOG (release 0.6.0, faite hors plan par `release-on-main`).
 - Commandes de test (worktree) :
-  `cd backend && DATABASE_URL='postgres://postgres:test@localhost:54329/postgres' CARGO_TARGET_DIR=/home/kkleskk/MyCOMPANY/HUB_stack/POULIDOR/APPS/ged-am/backend/target cargo test …`
+  `cd backend && DATABASE_URL='postgres://postgres:test@localhost:54329/postgres' CARGO_TARGET_DIR=…/backend/target cargo test …`
 - Harness de test : `tests/common/mod.rs` (`setup_test_db`, `fresh_pool`, `apply_app_migrations`, `state_with_jwks`, `app_router`, `request`, `serve`, `mount_meili`, `minimal_pdf`, `has_bin`) — réutiliser, ne rien dupliquer.
 
 ## Review Focus

@@ -703,7 +703,7 @@ async fn candidate_doc_ia_creates_suggestion() {
     let doc = insert_doc_for_doc_ia(
         &ctx,
         Some(SEED_CONTRAT),
-        "Rapport de visite a domicile, dossier 2026-042, aucun nom connu.",
+        "Rapport de visite, dossier 2026-042, aucun nom connu.",
     )
     .await;
 
@@ -873,7 +873,7 @@ async fn doc_ia_unreachable_means_nothing() {
     let doc = insert_doc_for_doc_ia(
         &ctx,
         Some(SEED_CONTRAT),
-        "Rapport de visite a domicile, dossier 2026-042.",
+        "Rapport de visite, dossier 2026-042.",
     )
     .await;
 
@@ -910,7 +910,7 @@ async fn ai_disabled_means_no_doc_ia_call() {
     let sans_match = insert_doc_for_doc_ia(
         &ctx,
         Some(SEED_CONTRAT),
-        "Rapport de visite a domicile, dossier 2026-042.",
+        "Rapport de visite, dossier 2026-042.",
     )
     .await;
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &sans_match).await;

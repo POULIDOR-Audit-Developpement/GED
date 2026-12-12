@@ -92,7 +92,7 @@ Le système utilise des requêtes spécifiques PostgreSQL :
 
 | Variable | Description | Exemple |
 |----------|-------------|---------|
-| `HUB_URL` | URL du Hub central | `https://hub.admr50.fr` |
+| `HUB_URL` | URL du Hub central | `https://hub.example.com` |
 | `HUB_SERVICE_ACCOUNT_FILE` | Chemin du fichier credentials | `/app/secrets/service_account.json` |
 | `IS_SHARED` | Mode partagé (backup activé) | `true` |
 | `APP_SLUG` | Identifiant unique de l'app | `liste-services` |

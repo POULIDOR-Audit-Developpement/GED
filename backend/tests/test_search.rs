@@ -469,8 +469,8 @@ async fn search_degraded_fallback() {
 async fn search_degraded_fallback_applies_domain_and_ext_kind() {
     let Some(ctx) = mount().await else { return };
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
-    // Seed SQL : un type rh, un type médico ; un document rh sur identité
-    // salarié, un document both sur identité client, un document médico.
+    // Seed SQL : un type rh, un type Social ; un document rh sur identité
+    // salarié, un document both sur identité client, un document Social.
     let med_type = {
         let id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
@@ -555,7 +555,7 @@ async fn search_degraded_fallback_applies_domain_and_ext_kind() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["total"], 0, "habilitation intersectée : {body}");
 
-    // domain=medicosocial en admin (bypass) → le document médico seul.
+    // domain=medicosocial en admin (bypass) → le document Social seul.
     let (status, body) = serve(
         ctx.router.clone(),
         request(

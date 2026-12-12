@@ -41,7 +41,7 @@ pub fn detail_response(status: StatusCode, detail: String) -> Response {
 
 /// Routeur métier GED — fusion des modules métier (Tasks 5-9 : persons,
 /// document_types, documents, deadlines, ft_shares) + admin habilitations
-/// domaines (Task 3 v2 : cloisonnement RH / médico-social). Passé en
+/// domaines (Task 3 v2 : cloisonnement RH / Social). Passé en
 /// `extra` à [`hub_client::app::create_router`] par main.rs (routes socle
 /// d'abord, métier EN DERNIER — miroir de l'assemblage items du squelette).
 pub fn ged_router(state: Arc<AppState>, ged: Arc<GedSettings>) -> Router {

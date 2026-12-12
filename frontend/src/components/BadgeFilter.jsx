@@ -1,7 +1,7 @@
 // Filtres badges cliquables et COMBINABLES (spec §6 + v2 §5, pattern
 // badge-search du parc) : type de document (dont « Sans type » — v3 Task 6,
 // type nullable), statut de cycle de vie (4 états v2), domaine
-// RH/Médico-social et identité client/salarié (ext_kind —
+// RH/Social et identité client/salarié (ext_kind —
 // Task 9 : plus de chip fiche, les documents portent leur identité en
 // ext_kind/ext_id) — combinés avec la recherche q côté serveur.
 //
@@ -36,7 +36,7 @@ const STATUS_FILTERS = [
 
 const DOMAIN_FILTERS = [
   { value: 'rh', label: 'RH' },
-  { value: 'medicosocial', label: 'Médico-social' },
+  { value: 'medicosocial', label: 'Social' },
 ]
 
 // Identité externe (Task 9) : kind client|salarie — miroir LIST_EXT_KINDS

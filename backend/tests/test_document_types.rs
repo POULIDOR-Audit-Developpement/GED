@@ -804,7 +804,7 @@ async fn list_types_requires_user() {
 // PUT domain (review finale I4, spec §9/§10) — classification éditable admin
 // ---------------------------------------------------------------------------
 
-/// L'admin peut voir ET corriger la classification RH/médico d'un type :
+/// L'admin peut voir ET corriger la classification RH/Social d'un type :
 /// `type_json` expose `domain` + `retention_years` (lecture), le PUT
 /// accepte `domain` (enum rh/medicosocial/both → 422 sinon), absent =
 /// inchangé. Les habilitations s'appliquent immédiatement (lecture live,

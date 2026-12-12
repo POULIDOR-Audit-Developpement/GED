@@ -2,7 +2,7 @@
 -- EXACT de la spec v2 §4 : domaines métier + rétention (document_types),
 -- extraction/rétention/metadata/versioning/4 statuts (documents), index
 -- (dont GIN jsonb_path_ops), file de jobs du worker, habilitations par
--- domaine (cloisonnement RH / médico-social), journal des purges RGPD,
+-- domaine (cloisonnement RH / Social), journal des purges RGPD,
 -- seed des domaines/durées par défaut. Appliquée au boot par
 -- hub_client::database.apply_migrations (comme 001_).
 -- Conventions socle : ids VARCHAR(36) (uuid4), TIMESTAMPTZ NOT NULL DEFAULT
@@ -49,7 +49,7 @@ CREATE TABLE jobs (
 );
 CREATE INDEX idx_jobs_state ON jobs (state, created_at) WHERE state IN ('pending','running');
 
--- habilitations par domaine (cloisonnement RH / médico-social)
+-- habilitations par domaine (cloisonnement RH / Social)
 CREATE TABLE user_domains (
   sub VARCHAR(100) NOT NULL,
   domain TEXT NOT NULL CHECK (domain IN ('rh','medicosocial')),

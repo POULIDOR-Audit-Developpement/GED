@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
-//! Cloisonnement RH / médico-social (Task 3, plan 2026-11-22-ged-am-v2),
+//! Cloisonnement RH / Social (Task 3, plan 2026-11-22-ged-am-v2),
 //! spec v2 — fail-closed, systématique.
 //!
 //! - [`allowed_domains`] : `None` = bypass (token service **ou** rôle app

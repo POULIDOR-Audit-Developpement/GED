@@ -104,7 +104,7 @@ git commit -m "feat(ui): helpers depot — plusOneYearISO + familles d'extension
   `socle` (gitignored, cible `../../HUBsocle` vue du checkout principal) :
 
 ```bash
-ln -s /home/kkleskk/MyCOMPANY/HUB_stack/POULIDOR/HUBsocle socle
+ln -s …/HUBsocle socle
 cd frontend && npm ci && cd ..
 ```
   Expected : install sans erreur (`file:../socle/frontend` résout via le symlink).

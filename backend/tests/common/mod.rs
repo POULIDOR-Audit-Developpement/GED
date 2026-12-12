@@ -525,7 +525,7 @@ pub fn base_url() -> String {
         .unwrap_or_default()
 }
 
-/// Habilitations domaines d'un sub (cloisonnement RH / médico-social v2,
+/// Habilitations domaines d'un sub (cloisonnement RH / Social v2,
 /// Task 3) — INSERT `user_domains` (idempotent). Les tokens admin/service
 /// restent en bypass : aucune ligne à leur sub. Les tests v1 dont les
 /// fixtures attendent une visibilité complète passent par
