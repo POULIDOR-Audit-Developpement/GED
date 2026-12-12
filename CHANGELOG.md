@@ -6,8 +6,8 @@
   (UI : `AdminView`, `BadgeFilter`) — codes internes `rh` / `medicosocial` / `both`
   inchangés, cloisonnement fail-closed strictement identique ; README, CHANGELOG,
   commentaires backend/tests et docs de plans alignés sur la même dénomination.
-- **Anonymisation doc publique** : exemple d'URL Hub `hub.admr50.fr` →
-  `hub.example.com` (`docs/BACKUP_RESTORE.md`) ; chemins de développement locaux
+- **Anonymisation doc publique** : exemple d'URL Hub client → `hub.example.com`
+  (`docs/BACKUP_RESTORE.md`) ; chemins de développement locaux
   retirés des plans (`docs/superpowers/plans/`).
 - **Licence** : ajout `LICENSE` (MIT, aligné sur les en-têtes SPDX du code) et
   `SECURITY.md` (signalement privé, périmètre, bonnes pratiques de déploiement).
