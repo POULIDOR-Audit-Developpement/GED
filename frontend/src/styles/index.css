@@ -59,6 +59,13 @@
   color: var(--hub-color-muted);
 }
 
+/* Rayon des pills de filtres : carré Hub (retour utilisateur 13/12 — les
+   pilules plein-round sont jugées laides). Variante locale du hub-badge :
+   override après le design system, même mécanique que le bloc ci-dessus. */
+.ged-filter-badge {
+  border-radius: var(--radius-hub-sm);
+}
+
 /* Suivi des envois FileTransfert (spec §7) : badge neutre du statut
    « queued » — variante locale des classes hub-badge (tokens HUBCSS) ;
    sending = hub-badge (info), sent = hub-badge-success, dead = hub-badge-danger. */
@@ -858,6 +865,14 @@
    Échap), tokens HUBCSS uniquement. */
 .ged-doc-row:hover td {
   background: var(--hub-color-surface-muted);
+}
+/* Ligne document en retard (échéance dépassée) : fond rouge doux porté par
+   la LIGNE — le badge pill « En retard » est retiré (retour utilisateur
+   13/12 : ne pas saturer l'interface de pills). Token soft : bascule dark
+   automatique. Posé APRÈS le :hover (spécificité égale, l'ordre gagne) pour
+   que l'alerte reste visible au survol. */
+.ged-doc-row.ged-row-overdue td {
+  background: var(--hub-color-danger-soft);
 }
 .ged-actions-menu-anchor {
   position: relative;

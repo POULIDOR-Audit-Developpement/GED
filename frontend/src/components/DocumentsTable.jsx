@@ -97,7 +97,25 @@ export function menuEntries(doc, handlers) {
 /// (mousedown) et Échap, tokens HUBCSS (styles dans styles/index.css).
 function ActionsMenu({ entries, label = 'Autres actions', title = 'Autres actions' }) {
   const [open, setOpen] = useState(false)
+  const [pos, setPos] = useState(null)
   const anchorRef = useRef(null)
+
+  const toggle = () => {
+    // Position FIXE viewport (même pattern que le menu contextuel clic droit,
+    // plus bas) calculée à l'ouverture : le popover est rendu dans le
+    // conteneur de table `overflow-x: auto`, qui clippait le menu en
+    // `absolute` (retour utilisateur 13/12 : menu « … » coupé + ascenseur
+    // parasite). Ouverture vers le bas, bascule au-dessus du bouton si le
+    // bas de viewport est trop court ; clamp horizontal 8px.
+    if (!open && anchorRef.current) {
+      const rect = anchorRef.current.getBoundingClientRect()
+      const height = entries.length * 36 + 8
+      let top = rect.bottom + 4
+      if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - 4)
+      setPos({ top, left: Math.max(8, Math.min(rect.right - 240, window.innerWidth - 248)) })
+    }
+    setOpen((value) => !value)
+  }
 
   useEffect(() => {
     if (!open) return undefined
@@ -125,12 +143,16 @@ function ActionsMenu({ entries, label = 'Autres actions', title = 'Autres action
         aria-haspopup="menu"
         aria-expanded={open}
         title={title}
-        onClick={() => setOpen((value) => !value)}
+        onClick={toggle}
       >
         <MoreHorizontal size={14} />
       </button>
-      {open && (
-        <div className="ged-actions-menu-popover" role="menu">
+      {open && pos && (
+        <div
+          className="ged-actions-menu-popover"
+          role="menu"
+          style={{ position: 'fixed', top: pos.top, left: pos.left, right: 'auto' }}
+        >
           {entries.map((entry) => (
             <MenuItem
               key={entry.label}
@@ -422,7 +444,7 @@ export default function DocumentsTable({
             return (
               <tr
                 key={doc.id}
-                className="ged-doc-row"
+                className={`ged-doc-row${overdue ? ' ged-row-overdue' : ''}`}
                 tabIndex={0}
                 title="Cliquer pour visualiser"
                 onClick={(event) => {
@@ -514,10 +536,11 @@ export default function DocumentsTable({
                       {formatDate(doc.date_fin)}
                       {/* Mode compact (viewer) : badges d'alerte retirés — la
                          date seule, densité maximale (retour utilisateur
-                         30/11) ; visibles en mode normal et dans le panneau. */}
-                      {!compact && overdue && (
-                        <span className="hub-badge hub-badge-danger">En retard</span>
-                      )}
+                         30/11) ; visibles en mode normal et dans le panneau.
+                         13/12 : le badge « En retard » est retiré PARTOUT —
+                         la ligne entière porte l'alerte (fond rouge doux,
+                         `.ged-row-overdue`) ; « J-X » et « Bientôt purgeable »
+                         restent (info actionnable, pas de doublon). */}
                       {!compact && !overdue && days !== null && days <= 30 && (
                         <span className="hub-badge hub-badge-warning">J-{days}</span>
                       )}
