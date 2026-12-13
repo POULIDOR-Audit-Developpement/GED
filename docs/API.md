@@ -1,6 +1,6 @@
 # 📚 Documentation API - HUBapp Template
 
-![Version](https://img.shields.io/badge/version-0.28.1-blue)
+![Version](https://img.shields.io/badge/version-0.28.2-blue)
 Cette documentation décrit tous les endpoints de l'API REST du template HUBapp.
 
 ## 🔗 Accès à la documentation interactive
@@ -493,7 +493,7 @@ PUT /api/preferences
 ## 🗂️ GED v2 (Documents)
 
 GED documents clients et salariés — backend Rust (axum + sqlx).
-Base commune : `http://localhost:46903` (port alloué, cf. `make sync-env`).
+Base commune : `http://localhost:$API_PORT` (port alloué par le Hub, cf. `make sync-env`).
 
 ### Concepts v2
 
@@ -636,7 +636,7 @@ gardé). Un lot 100 % doublon → `items: []` sans erreur.
 **Exemple avec cURL**
 
 ```bash
-curl -X POST http://localhost:46903/api/documents \
+curl -X POST "http://localhost:$API_PORT/api/documents" \
   -H "Authorization: Bearer $TOKEN" \
   -F "files=@contrat.pdf;type=application/pdf" \
   -F "type_id=e5f6a7b8-…" \
@@ -951,7 +951,7 @@ locale sont à `null` (`extId` = id de la fiche locale) :
 
 ```bash
 curl -H "Authorization: Bearer $USER_TOKEN" \
-  "http://localhost:46903/api/persons/lookup?q=martin&kind=client&limit=15"
+  "http://localhost:$API_PORT/api/persons/lookup?q=martin&kind=client&limit=15"
 ```
 
 ### Détail d'un document
@@ -1555,37 +1555,37 @@ journalise des documents, pas des fiches.)
 ```bash
 # Recherche à facettes (utilisateur habilité RH)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents/search?q=contrat&domain=rh&page=1"
+  "http://localhost:$API_PORT/api/documents/search?q=contrat&domain=rh&page=1"
 
 # Documents d'une identité externe (liste + recherche)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents?ext_kind=client&ext_id=0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f"
+  "http://localhost:$API_PORT/api/documents?ext_kind=client&ext_id=0d7c2e3a-5f6a-4b7c-8d9e-1a2b3c4d5e6f"
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents/search?ext_kind=client"
+  "http://localhost:$API_PORT/api/documents/search?ext_kind=client"
 
 # Liste keyset : page 1 puis page suivante via le cursor (has_more=false = fin)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents?page_size=20"
+  "http://localhost:$API_PORT/api/documents?page_size=20"
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents?page_size=20&cursor=$NEXT_CURSOR"
+  "http://localhost:$API_PORT/api/documents?page_size=20&cursor=$NEXT_CURSOR"
 
 # Recherche d'identités locales (seuil persons_lookup, défaut user ;
 # `actif=false` liste les fiches désactivées — réactivation via PUT actif:true)
 curl -H "Authorization: Bearer $MANAGER_TOKEN" \
-  "http://localhost:46903/api/persons/lookup?q=martin&kind=client"
+  "http://localhost:$API_PORT/api/persons/lookup?q=martin&kind=client"
 
 # Filtrage metadata (containment JSONB)
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://localhost:46903/api/documents?meta=%7B%22numero%22%3A%22C-2026-042%22%7D"
+  "http://localhost:$API_PORT/api/documents?meta=%7B%22numero%22%3A%22C-2026-042%22%7D"
 
 # Prolonger la rétention (date future stricte)
-curl -X PUT http://localhost:46903/api/documents/$ID \
+curl -X PUT http://localhost:$API_PORT/api/documents/$ID \
   -H "Authorization: Bearer $MANAGER_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"retention_until": "2032-01-01"}'
 
 # Déposer un avenant (version chaînée)
-curl -X POST http://localhost:46903/api/documents \
+curl -X POST "http://localhost:$API_PORT/api/documents" \ \
   -H "Authorization: Bearer $MANAGER_TOKEN" \
   -F "files=@avenant_v2.pdf" -F "type_id=$AVENANT_ID" \
   -F "parent_document_id=$CONTRAT_ID"
