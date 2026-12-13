@@ -1,3 +1,20 @@
+## [0.28.3] - 13 décembre 2026
+
+### 🎨 UI — pills de filtres, ligne « en retard », menu « … »
+
+- **Menu « … » coupé (correctif)** : le popover d'actions passe en position
+  fixe viewport (même pattern que le menu contextuel clic droit) — il était
+  clippé par le conteneur de table `overflow-x: auto` (menu tronqué +
+  ascenseur parasite) ; ouverture vers le bas, bascule au-dessus du bouton
+  si le bas de viewport est court, clamp horizontal 8px.
+- **Pills de filtres** : rayon plein-round → `--radius-hub-sm` (4px,
+  retour utilisateur sur les pilules) ; fond, texte et tailles inchangés.
+- **Ligne « en retard »** : le badge pill rouge est retiré — la ligne entière
+  porte l'alerte via `.ged-row-overdue` (fond `--hub-color-danger-soft`,
+  bascule dark automatique, reste visible au survol) ; « J-X » et « Bientôt
+  purgeable » conservés ; le regroupement « En retard » de l'onglet
+  Échéances reste la navigation.
+
 ## [0.28.2] - 13 décembre 2026
 
 ### 📝 Doc publique — allocation de ports Hub
