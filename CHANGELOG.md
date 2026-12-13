@@ -1,3 +1,15 @@
+## [0.28.2] - 13 décembre 2026
+
+### 📝 Doc publique — allocation de ports Hub
+
+- README, `.env.example` et `docs/API.md` : les ports hérités du sweep INITIALISE v2
+  (46903/46956/46957) cèdent la place à la convention réelle — ports alloués par le Hub
+  au premier `make sync-env` (pool API 9000–9499, frontend 4200–4699, pas de 2 :
+  `FRONTEND_HTTPS_PORT = FRONTEND_PORT + 1`) ; exemples `.env.example` recalés sur
+  9000/4200/4201 ; exemples cURL d'`API.md` paramétrés sur `$API_PORT`.
+- Les fallbacks `docker-compose.yml` restent inchangés (inertes tant que le `.env`
+  définit les valeurs — `sync-env` ne réalloue que si absentes).
+
 ## [0.28.1] - 12 décembre 2026
 
 ### 🌐 Préparation publication open source

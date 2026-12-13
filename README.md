@@ -4,8 +4,8 @@ GED documents clients et salariés.
 
 App fine générée par **INITIALISE v2** — socle POULIDOR `2.45.1`, backend **Rust** (axum + sqlx + hub-client embarqué).
 
-- API : `http://localhost:46903` (port alloué, cf. `make sync-env`)
-- Front : `http://localhost:46956` (React + @poulidor/hub-socle + HUBCSS)
+- API : port alloué par le Hub au premier `make sync-env` (pool API 9000–9499, variable `API_PORT`)
+- Front : port alloué par le Hub (pool 4200–4699, HTTPS = `FRONTEND_PORT + 1`) (React + @poulidor/hub-socle + HUBCSS)
 
 ## Fonctionnalités (v1 « documents »)
 
