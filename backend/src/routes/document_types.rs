@@ -93,10 +93,13 @@ struct DocumentType {
     /// kind ∈ text|number|date}] (validé à l'écriture). Préremplit l'éditeur
     /// de métadonnées et alimente le prompt du job `meta` (Task 5).
     meta_schema: Option<serde_json::Value>,
+    /// Champ affiché en liste (design 2026-12-14-preview-key) — NULL = Auto
+    /// (premier champ utile du meta_schema, comportement historique) ; sinon
+    /// une clé du meta_schema, validée à l'écriture.
+    preview_key: Option<String>,
 }
 
-const TYPE_COLUMNS: &str =
-    "id, code, libelle, applies_to, sort_order, actif, domain, retention_years, meta_schema";
+const TYPE_COLUMNS: &str = "id, code, libelle, applies_to, sort_order, actif, domain, retention_years, meta_schema, preview_key";
 
 fn type_json(t: &DocumentType) -> Value {
     json!({
@@ -109,6 +112,9 @@ fn type_json(t: &DocumentType) -> Value {
         "domain": t.domain,
         "retention_years": t.retention_years,
         "meta_schema": t.meta_schema,
+        // Champ affiché en liste (design 2026-12-14-preview-key) : NULL =
+        // Auto (premier champ utile du meta_schema).
+        "preview_key": t.preview_key,
         // Base par défaut disponible pour ce code (design 2026-12-01-meta-
         // schema-defaults) : le front n'affiche le bouton « Réinitialiser »
         // que pour les types seedés (types personnalisés → false).
@@ -170,6 +176,11 @@ struct TypeInput {
     /// sémantique `dual_option` miroir de `retention_years`.
     #[serde(default, deserialize_with = "dual_option_value")]
     meta_schema: Option<Option<serde_json::Value>>,
+    /// Champ affiché en liste (design 2026-12-14-preview-key) : absent =
+    /// inchangé (PUT) / NULL (POST), null = NULL (Auto), valeur = clé du
+    /// meta_schema (422 sinon) — sémantique `dual_option` miroir.
+    #[serde(default, deserialize_with = "dual_option_string")]
+    preview_key: Option<Option<String>>,
 }
 
 /// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
@@ -188,6 +199,50 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<i32>::deserialize(deserializer).map(Some)
+}
+
+/// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
+fn dual_option_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Clés du meta_schema (design 2026-12-14-preview-key) — `preview_key`
+/// doit appartenir au schéma effectif du type (422 sinon).
+fn schema_keys_of(schema: &Option<serde_json::Value>) -> Vec<String> {
+    schema
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("key").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Validation `preview_key` : Some(Some(key)) exige que `key` soit une des
+/// clés du meta_schema effectif (422 « hors schéma » sinon).
+fn validate_preview_key(
+    preview_key: &Option<Option<String>>,
+    schema: &Option<serde_json::Value>,
+) -> Result<(), Response> {
+    let Some(Some(key)) = preview_key else {
+        return Ok(()); // absent / null : toujours valides (inchangé / Auto)
+    };
+    if schema_keys_of(schema).iter().any(|k| k == key) {
+        Ok(())
+    } else {
+        Err(detail_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "preview_key invalide : « {key} » ne correspond à aucun champ du meta_schema du type"
+            ),
+        ))
+    }
 }
 
 /// Format autorisé du `code` — BUG-01 : le code alimente le chemin de
@@ -434,9 +489,15 @@ async fn create_document_type(
     // meta_schema (Task 1) : absent → NULL (POST v1-inchangé), null → NULL,
     // valeur → schéma (déjà validé).
     let new_meta_schema = input.meta_schema.flatten();
+    // preview_key (design 2026-12-14-preview-key) : la clé doit appartenir
+    // au meta_schema EFFECTIF du POST (422 sinon) ; NULL = Auto.
+    if let Err(response) = validate_preview_key(&input.preview_key, &new_meta_schema) {
+        return response;
+    }
+    let new_preview_key = input.preview_key.flatten();
     let created = sqlx::query_as::<_, DocumentType>(&format!(
         "INSERT INTO document_types (id, code, libelle, applies_to, sort_order, domain, \
-         retention_years, meta_schema) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         retention_years, meta_schema, preview_key) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
          RETURNING {TYPE_COLUMNS}"
     ))
     .bind(&type_id)
@@ -447,6 +508,7 @@ async fn create_document_type(
     .bind(&new_domain)
     .bind(new_retention)
     .bind(new_meta_schema.clone())
+    .bind(new_preview_key)
     .fetch_one(&state.pool)
     .await;
     match created {
@@ -491,20 +553,22 @@ async fn update_document_type(
     // Durée actuelle (pour détecter le CHANGEMENT → hook recompute) et
     // valeur effective (absent = inchangé) ; domaine courant pour la même
     // sémantique ; meta_schema courant pour la dual_option (Task 1).
-    let current: (Option<i32>, String, Option<serde_json::Value>) = match sqlx::query_as::<
-        _,
-        (Option<i32>, String, Option<serde_json::Value>),
-    >(
-        "SELECT retention_years, domain, meta_schema FROM document_types WHERE id = $1 AND actif = true",
-    )
-    .bind(&type_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(row)) => row,
-        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
-        Err(err) => return db_error("Édition lecture type", err),
-    };
+    let current: (Option<i32>, String, Option<serde_json::Value>, Option<String>) =
+        match sqlx::query_as::<
+            _,
+            (Option<i32>, String, Option<serde_json::Value>, Option<String>),
+        >(
+            "SELECT retention_years, domain, meta_schema, preview_key \
+             FROM document_types WHERE id = $1 AND actif = true",
+        )
+        .bind(&type_id)
+        .fetch_optional(&state.pool)
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+            Err(err) => return db_error("Édition lecture type", err),
+        };
     let current_retention = current.0;
     let new_retention = input.retention_years.unwrap_or(current_retention);
     let retention_changed = input.retention_years.is_some() && new_retention != current_retention;
@@ -515,13 +579,20 @@ async fn update_document_type(
         Some(value) => value.clone(),
         None => current.2,
     };
+    // preview_key (design 2026-12-14-preview-key) : absent = inchangé, null =
+    // NULL (Auto), valeur = clé — validée contre le meta_schema EFFECTIF
+    // (celui envoyé, sinon l'actuel).
+    if let Err(response) = validate_preview_key(&input.preview_key, &new_meta_schema) {
+        return response;
+    }
+    let new_preview_key = input.preview_key.unwrap_or(current.3);
 
     let sort_order = input.sort_order.unwrap_or(0);
     let updated = sqlx::query_as::<_, DocumentType>(
         "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
-         sort_order = $5, retention_years = $6, domain = $7, meta_schema = $8 \
+         sort_order = $5, retention_years = $6, domain = $7, meta_schema = $8, preview_key = $9 \
          WHERE id = $1 AND actif = true \
-         RETURNING id, code, libelle, applies_to, sort_order, actif, domain, retention_years, meta_schema",
+         RETURNING {TYPE_COLUMNS}",
     )
     .bind(&type_id)
     .bind(&input.code)
@@ -531,6 +602,7 @@ async fn update_document_type(
     .bind(new_retention)
     .bind(&new_domain)
     .bind(new_meta_schema)
+    .bind(new_preview_key)
     .fetch_optional(&state.pool)
     .await;
     match updated {
@@ -579,12 +651,29 @@ async fn reset_meta_schema(
             "Aucune base par défaut pour ce type".to_string(),
         );
     };
+    // preview_key (design 2026-12-14-preview-key) : conservé si la base par
+    // défaut contient encore la clé, NULL sinon (défense en profondeur —
+    // la validation PUT interdit déjà le hors-schéma).
+    let current_preview: Option<String> = match sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT preview_key FROM document_types WHERE id = $1 AND actif = true",
+    )
+    .bind(&type_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some((preview,))) => preview,
+        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => return db_error("Réinitialisation métadonnées (lecture preview)", err),
+    };
+    let base_keys = schema_keys_of(&Some(default_schema.clone()));
+    let new_preview = current_preview.filter(|key| base_keys.iter().any(|k| k == key));
     let updated = sqlx::query_as::<_, DocumentType>(&format!(
-        "UPDATE document_types SET meta_schema = $2 WHERE id = $1 AND actif = true \
+        "UPDATE document_types SET meta_schema = $2, preview_key = $3 WHERE id = $1 AND actif = true \
          RETURNING {TYPE_COLUMNS}"
     ))
     .bind(&type_id)
     .bind(default_schema)
+    .bind(new_preview)
     .fetch_optional(&state.pool)
     .await;
     match updated {

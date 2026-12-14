@@ -24,7 +24,7 @@ use common::{
     state_with_jwks,
     teardown_db, test_config,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use wiremock::MockServer;
 
 /// id du type seedé `contrat` (migration 001).
@@ -1481,6 +1481,149 @@ async fn meta_schema_roundtrip_and_validation() {
     assert!(
         body["meta_schema"].is_null(),
         "null = NULL (pas de champs suggérés) : {body}"
+    );
+
+    state.pool.close().await;
+    teardown_db(&db.name).await;
+}
+
+/// Design 2026-12-14-preview-key : l'admin choisit quel champ suggéré
+/// s'affiche en mini-fiche dans la liste. Pinés :
+/// - POST valide → 201 + `preview_key` renvoyé ;
+/// - POST hors schéma → 422 ;
+/// - PUT `null` → effacé (dual_option) ;
+/// - `reset-meta` : clé perso hors base par défaut → NULL.
+#[tokio::test]
+async fn preview_key_choix_et_validation() {
+    let Some(db) = setup_test_db().await else { return };
+    let server = MockServer::start().await;
+    let key = common::generate_key();
+    let pool = fresh_pool(&db.url).await;
+    apply_app_migrations(&pool).await;
+    let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    let router = app_router(state.clone());
+    let admin = common::token_for(&key, "root", "admin");
+
+    let schema = json!([
+        {"key": "nom_prenom", "label": "Nom Prenom", "kind": "text"},
+        {"key": "mois", "label": "Mois", "kind": "number"},
+    ]);
+
+    // 1. POST valide → 201 + preview_key renvoyé.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "type_preview_test",
+                "libelle": "Test preview",
+                "applies_to": "both",
+                "meta_schema": schema,
+                "preview_key": "nom_prenom",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        body["preview_key"], "nom_prenom",
+        "preview_key choisi renvoyé : {body}"
+    );
+    let type_id = body["id"].as_str().unwrap().to_string();
+
+    // 2. POST hors schéma → 422.
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            "/api/document-types",
+            Some(&admin),
+            Some(json!({
+                "code": "type_preview_bad",
+                "libelle": "Bad",
+                "applies_to": "both",
+                "meta_schema": schema,
+                "preview_key": "hors_schema",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "preview_key hors schéma refusé : {body}");
+
+    // 3. PUT null → effacé (dual_option : null = None).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{type_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "type_preview_test",
+                "libelle": "Test preview",
+                "applies_to": "both",
+                "meta_schema": schema,
+                "preview_key": Value::Null,
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["preview_key"].is_null(), "null → effacé : {body}");
+
+    // 4. reset-meta : la base par défaut de `facture` ne contient pas la clé
+    //    perso → preview_key NULL (conservé si elle y restait).
+    let (status, list) = serve(
+        router.clone(),
+        request("GET", "/api/document-types", Some(&admin), None),
+    )
+    .await;
+    assert_eq!(status, 200, "{list}");
+    let facture_id = list
+        .as_array()
+        .and_then(|types| {
+            types
+                .iter()
+                .find(|t| t["code"] == "facture")
+                .and_then(|t| t["id"].as_str())
+        })
+        .expect("type facture seedé")
+        .to_string();
+
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{facture_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "facture",
+                "libelle": "Facture",
+                "applies_to": "both",
+                "meta_schema": json!([{"key": "x_test", "label": "X", "kind": "text"}]),
+                "preview_key": "x_test",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["preview_key"], "x_test", "{body}");
+
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            &format!("/api/document-types/{facture_id}/reset-meta"),
+            Some(&admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["preview_key"].is_null(),
+        "reset : clé perso hors base par défaut → NULL : {body}"
     );
 
     state.pool.close().await;
