@@ -1,3 +1,30 @@
+## [0.29.4] - 14 décembre 2026
+
+### ✨ « Champ affiché en liste » — l'admin choisit la mini-fiche de la liste
+
+- **Nouveau** : dans la modale du type, un select « Champ affiché en liste »
+  (section Champs suggérés) — « Auto (premier champ) » (comportement
+  historique) ou une des clés du schéma. La mini-fiche de la colonne
+  MÉTADONNÉES affiche CE champ, « — » si sa valeur est encore vide sur un
+  document (pas de substitution silencieuse).
+- **Backend** : migration 020 (`document_types.preview_key TEXT NULL`) ;
+  POST/PUT dual_option (absent inchangé / null efface / valeur setter),
+  validation 422 « la clé doit appartenir au meta_schema du type » ; GET
+  renvoie `preview_key` ; `reset-meta` conserve la clé si la base par défaut
+  la contient, NULL sinon ; filtrage défense en profondeur si `meta_schema`
+  change sans `preview_key` (fix review).
+- **Fix review Critical** : le RETURNING du PUT interpolait `{TYPE_COLUMNS}`
+  hors `format!` → 500 sur chaque édition de type — corrigé (le test
+  d'intégration DB l'attrape désormais).
+- **Tests** : 7 sous-cas d'intégration (POST valide/hors schéma, PUT null /
+  absent inchangé, reset hors base / dans base, shape DocumentType +11
+  clés) — suite complète verte sur DB jetable (30 suites, mode séquentiel
+  pour la flakiness MockServer connue).
+- Fichiers : `backend/src/routes/document_types.rs`,
+  `frontend/src/components/AdminView.jsx`, `MetaChips.jsx`. Review
+  fresh-context : 1 Critical + 1 Important corrigés (fix pass), 2 Minors
+  traités.
+
 ## [0.29.3] - 14 décembre 2026
 
 ### ✨ Remontée de l'échec IA de la relance (fin du silence)
