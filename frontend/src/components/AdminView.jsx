@@ -44,11 +44,15 @@ const HABILITABLE_DOMAINS = ['rh', 'medicosocial']
 
 // BUG-01 : le `code` d'un type alimente le chemin de stockage serveur
 // ({kind}/{ext_id}/{type_code}/{YYYY}/{MM}) — même charset que la validation
-// API (^[A-Za-z0-9][A-Za-z0-9-]{0,63}$) : alnum ASCII + tiret, 1ᵉʳ caractère
-// alphanumérique, 64 max. Contrôle client (bouton désactivé + hint) en
-// complément du 422 serveur, jamais à la place.
-const CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
-const CODE_HINT = 'Lettres, chiffres et tirets — commence par une lettre ou un chiffre (64 max).'
+// API (^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$) : alnum ASCII + tiret + underscore,
+// 1ᵉʳ caractère alphanumérique, 64 max. BUG 2026-12-14 : `_` autorisé — les
+// types seedés portent des codes à underscore (migrations 006 :
+// `bulletin_salaire`, `piece_identite`), le charset sans `_` rendait le
+// bouton Enregistrer DISABLED sur ces types (aucun effet au clic). Contrôle
+// client (bouton désactivé + hint) en complément du 422 serveur, jamais à
+// la place.
+const CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const CODE_HINT = 'Lettres, chiffres, tirets et underscores — commence par une lettre ou un chiffre (64 max).'
 
 /// Genres de champs suggérés (design 2026-11-29-ged-corrections-ia-liste,
 /// section E) — miroir de la validation serveur (422 sinon).
@@ -182,7 +186,11 @@ function TypeForm({ type, onClose, focusSchema = false }) {
               value={code}
               onChange={(event) => setCode(event.target.value)}
               placeholder="ex. contrat"
-              pattern="[A-Za-z0-9][A-Za-z0-9-]{0,63}"
+              // Attribut pattern compilé par les navigateurs avec le flag
+              // `v` (spec HTML 2024) : le `-` littéral doit y être échappé
+              // (sinon Firefox « Unable to check <input pattern> » en
+              // console et ne valide pas le champ).
+              pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}"
               disabled={Boolean(type)}
               title={type ? 'Le code identifie le type — modifiable avec prudence (unicité).' : CODE_HINT}
             />

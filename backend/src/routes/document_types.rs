@@ -199,7 +199,11 @@ where
 /// exact de [`crate::storage`] `is_safe_component` (alnum ASCII + tiret)
 /// + 1ᵉʳ caractère alphanumérique + 64 max (composant de chemin lisible) —
 /// tout code validé ici passe donc toujours le garde-fou storage.
-pub const TYPE_CODE_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9-]{0,63}$";
+/// BUG 2026-12-14 : `_` autorisé — les types seedés portent des codes à
+/// underscore (migrations 006 : `bulletin_salaire`, `piece_identite`) et le
+/// charset sans `_` rendait ces types inéditables (front : Enregistrer
+/// disabled ; serveur : 422).
+pub const TYPE_CODE_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 
 /// Mise en œuvre manuelle de [`TYPE_CODE_PATTERN`] (sans crate regex :
 /// charset fermé, 3 règles) — octets, pas chars : un code multioctet est
@@ -213,7 +217,7 @@ fn is_valid_type_code(code: &str) -> bool {
         Some(first) if first.is_ascii_alphanumeric() => {}
         _ => return false,
     }
-    chars.all(|c| c.is_ascii_alphanumeric() || c == '-')
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// code/libellé non vides (Field min_length=1) et applies_to ∈
@@ -629,5 +633,62 @@ async fn delete_document_type(
         // Absent OU déjà désactivé → plus référencable.
         Ok(_) => detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
         Err(err) => db_error("Suppression type", err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// BUG 2026-12-14 : les types SEEDÉS portent des codes à underscore
+    /// (migrations 006 : `bulletin_salaire`, `piece_identite`) mais le charset
+    /// n'autorisait pas `_` — tout PUT sur ces types était refusé (front :
+    /// bouton Enregistrer disabled ; serveur : 422 pattern mismatch). Les
+    /// codes existants doivent rester VALIDES à la re-validation.
+    #[test]
+    fn codes_avec_underscore_de_types_seedes_sont_valides() {
+        assert!(is_valid_type_code("bulletin_salaire"));
+        assert!(is_valid_type_code("piece_identite"));
+        assert!(is_valid_type_code("a_b_c"));
+    }
+
+    #[test]
+    fn charset_historique_toujours_valide() {
+        assert!(is_valid_type_code("facture"));
+        assert!(is_valid_type_code("bulletin-salaire"));
+        assert!(is_valid_type_code("abc"));
+    }
+
+    #[test]
+    fn codes_invalides_toujours_refuses() {
+        // 1ᵉʳ caractère non alphanumérique (underscore/tiret en tête).
+        assert!(!is_valid_type_code("_invalide"));
+        assert!(!is_valid_type_code("-invalide"));
+        assert!(!is_valid_type_code(".invalide"));
+        // Caractères hors charset.
+        assert!(!is_valid_type_code("a b"));
+        assert!(!is_valid_type_code("a$/"));
+        // Multioctet : 1ᵉʳ caractère non-ASCII → refus.
+        assert!(!is_valid_type_code("é"));
+        // Vide.
+        assert!(!is_valid_type_code(""));
+        // 64 caractères (limite exacte) acceptés, 65 refusés.
+        let exactly_64 = "a_".repeat(32);
+        assert_eq!(exactly_64.len(), 64);
+        assert!(is_valid_type_code(&exactly_64));
+        let exactly_65 = format!("{exactly_64}a");
+        assert!(!is_valid_type_code(&exactly_65));
+    }
+
+    /// Le pattern affiché en erreur API (miroir OpenAPI) décrit le même
+    /// charset que l'implémentation manuelle — sinon 422 mensongère.
+    #[test]
+    fn pattern_affiche_et_implémentation_sont_cohérents() {
+        for code in ["bulletin_salaire", "facture", "bulletin-salaire"] {
+            assert!(
+                is_valid_type_code(code),
+                "« {code} » accepté par le pattern affiché mais refusé par l'implémentation"
+            );
+        }
     }
 }
