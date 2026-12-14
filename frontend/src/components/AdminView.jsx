@@ -84,6 +84,10 @@ function TypeForm({ type, onClose, focusSchema = false }) {
   // Champs de métadonnées suggérés (Task 8, design 2026-11-29) — éditeur
   // simple clé | libellé | genre ; vide au POST/PUT = null (pas de champs).
   const [metaRows, setMetaRows] = useState(() => toSchemaRows(type?.meta_schema))
+  // Champ affiché en liste (design 2026-12-14-preview-key) : '' = Auto
+  // (premier champ utile, comportement historique) — sinon une clé du
+  // schéma en cours d'édition.
+  const [previewKey, setPreviewKey] = useState(type?.preview_key ?? '')
   // Design 2026-11-30-refonte-vues-ged : ouvert depuis le compteur « Champs
   // IA » du tableau → focus direct sur le premier champ de la section.
   const schemaSectionRef = useRef(null)
@@ -94,6 +98,14 @@ function TypeForm({ type, onClose, focusSchema = false }) {
     // repli, le focus restait derrière l'overlay.
     schemaSectionRef.current?.querySelector('input, button')?.focus()
   }, [focusSchema])
+
+  // Re-sync (design 2026-12-14-preview-key) : la clé choisie retirée du
+  // schéma (ligne supprimée) retombe en Auto — le backend refuserait le
+  // hors-schéma (422).
+  useEffect(() => {
+    const keys = metaRows.map((row) => row.key.trim()).filter(Boolean)
+    if (previewKey && !keys.includes(previewKey)) setPreviewKey('')
+  }, [metaRows, previewKey])
 
   const invalidate = [['document-types']]
   const createType = useApiMutation({
@@ -150,6 +162,10 @@ function TypeForm({ type, onClose, focusSchema = false }) {
       // toujours la valeur stockée telle quelle (jamais éditable ici).
       sort_order: type?.sort_order ?? 0,
       meta_schema: schema.length > 0 ? schema : [],
+      // Champ affiché en liste (design 2026-12-14-preview-key) : '' = Auto
+      // → null (efface) ; clé du schéma sinon. Toujours envoyé : le
+      // select reflète l'état voulu complet.
+      preview_key: previewKey.trim() ? previewKey.trim() : null,
     }
     if (type) updateType.mutate({ id: type.id, body })
     else createType.mutate(body)
@@ -283,6 +299,33 @@ function TypeForm({ type, onClose, focusSchema = false }) {
                 <Plus size={14} /> Ajouter un champ
               </span>
             </button>
+            {/* Champ affiché en liste (design 2026-12-14-preview-key) :
+                parmi les champs suggérés, celui affiché en mini-fiche dans
+                la colonne Métadonnées de la liste. '' = Auto (premier
+                champ utile). Re-sync sur retrait de ligne ci-dessus. */}
+            {metaRows.length > 0 && (
+              <label className="hub-field" style={{ marginTop: 'var(--hub-space-2)' }}>
+                <span className="hub-label">Champ affiché en liste</span>
+                <select
+                  className="hub-select"
+                  value={previewKey}
+                  onChange={(event) => setPreviewKey(event.target.value)}
+                >
+                  <option value="">Auto (premier champ)</option>
+                  {metaRows
+                    .filter((row) => row.key.trim())
+                    .map((row) => (
+                      <option key={row.id} value={row.key.trim()}>
+                        {row.key.trim()} — {row.label.trim() || row.key.trim()}
+                      </option>
+                    ))}
+                </select>
+                <span className="text-muted text-xs">
+                  Mini-fiche de la colonne Métadonnées (la valeur « — » si le champ est
+                  encore vide sur un document).
+                </span>
+              </label>
+            )}
             {/* Base par défaut (design 2026-12-01-meta-schema-defaults) :
                 seulement en édition et seulement si le CODE du type a une
                 base définie (has_default_meta — types personnalisés → caché). */}

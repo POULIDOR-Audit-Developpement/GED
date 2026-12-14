@@ -118,10 +118,26 @@ export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE, l
   const entries = orderedKeys
     .map((key) => ({ key, label: labels.get(key) ?? key, value: metadata[key] }))
     .filter((entry) => entry.value !== null && entry.value !== undefined && entry.value !== '')
-  if (entries.length === 0 && !leading) return <span className="ged-meta-empty">—</span>
+  // Champ affiché en liste (design 2026-12-14-preview-key) : si le type
+  // porte un preview_key PRÉSENT DANS SON SCHÉMA, la mini-fiche affiche CE
+  // champ — même sans valeur (« — » : pas de substitution silencieuse) ;
+  // clé hors schéma (champ retiré sans re-Enregistrer) → retombée Auto.
+  const previewKey = types.find((type) => type.id === doc.type_id)?.preview_key
+  const previewEntry =
+    previewKey && labels.has(previewKey)
+      ? {
+          key: previewKey,
+          label: labels.get(previewKey) ?? previewKey,
+          value: metadata[previewKey] ?? '—',
+        }
+      : null
+  const ordered = previewEntry
+    ? [previewEntry, ...entries.filter((entry) => entry.key !== previewKey)]
+    : entries
+  if (ordered.length === 0 && !leading) return <span className="ged-meta-empty">—</span>
 
-  const visible = entries.slice(0, maxVisible)
-  const hiddenCount = entries.length - visible.length
+  const visible = ordered.slice(0, maxVisible)
+  const hiddenCount = ordered.length - visible.length
 
   return (
     <div className="ged-meta-fields">
