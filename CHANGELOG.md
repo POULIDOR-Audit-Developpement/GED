@@ -1,3 +1,24 @@
+## [0.29.2] - 14 décembre 2026
+
+### 🐛 Types de documents — codes à underscore de nouveau éditables
+
+- **Correctif (retour utilisateur : « Enregistrer n'a aucun effet » sur
+  « Bulletin de salaire »)** : le charset du `code` de type n'autorisait pas
+  l'underscore, alors que des types **seedés** en portent (`bulletin_salaire`,
+  `piece_identite`, migrations 006) — l'éditeur gardait le bouton Enregistrer
+  **disabled** (contrôle client `CODE_PATTERN`) et le serveur répondait 422
+  (`TYPE_CODE_PATTERN`). Les deux validations acceptent désormais `_` en
+  charset (alnum ASCII + tiret + underscore, 1ᵉʳ caractère alphanumérique,
+  64 max — hors chemin de stockage, déjà toléré par le sanitize).
+- **Console Firefox** : l'attribut `pattern` HTML `[A-Za-z0-9-]` ne compilait
+  pas avec le flag `v` (tiret littéral non échappé) → « Unable to check
+  <input pattern> » ; corrigé en `[A-Za-z0-9_\-]` (compile en v-mode).
+- Backend : `is_valid_type_code` + pattern affiché (miroir OpenAPI) mis à jour
+  ensemble, 4 tests Rust ajoutés (codes seedés, charset historique, refus
+  inchangés, cohérence pattern/implémentation) — `cargo test` vert (30 suites).
+- Fichiers : `backend/src/routes/document_types.rs`,
+  `frontend/src/components/AdminView.jsx`.
+
 ## [0.29.1] - 14 décembre 2026
 
 ### ⚡ Livraison du front 0.29.0 + fixes de review
