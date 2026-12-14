@@ -120,7 +120,7 @@ function applyCurrentHighlight(overlay, rectIndex) {
 // couche de surlignage et navigation de page sautées (PDF uniquement).
 // Un Content-Type ni PDF ni image → erreur « Aperçu indisponible pour ce
 // format » existante.
-export default function PdfViewer({ doc, query, onClose, onDownload, types = [], onEditMetadata = null }) {
+export default function PdfViewer({ doc, query, onClose, onDownload, types = [], metaFailedIds = undefined, onEditMetadata = null }) {
   const { authFetch } = useAuth()
   const [status, setStatus] = useState('loading') // 'loading' | 'error' | 'ready'
   const [errorMsg, setErrorMsg] = useState(null)
@@ -786,7 +786,7 @@ export default function PdfViewer({ doc, query, onClose, onDownload, types = [],
       {/* Task 5 (design 2026-11-30) : panneau métadonnées sous la
           prévisualisation — lecture seule, badges IA par champ. HORS du
           bloc `ready` : visible même pendant le chargement de la page. */}
-      <DocumentMetaPanel docId={doc?.id} types={types} onEditMetadata={onEditMetadata} />
+      <DocumentMetaPanel docId={doc?.id} types={types} metaFailedIds={metaFailedIds} onEditMetadata={onEditMetadata} />
     </section>
   )
 }

@@ -267,8 +267,19 @@ const FICHE_FIELDS = [
   { key: 'date_fin', label: 'Date fin', field: 'date_fin' },
 ]
 
-export default function DocumentMetaPanel({ docId, types = [], onEditMetadata = null }) {
+export default function DocumentMetaPanel({ docId, types = [], metaFailedIds = undefined, onEditMetadata = null }) {
   const detail = useDocumentDetail(docId)
+
+  // Design 2026-12-14-meta-fail-visibility : relance IA échouée (dernier
+  // event = meta_failed, ticker ai-progress, épuré des ids actifs côté
+  // DocumentsView) — le bandeau remplace le silence du job best-effort.
+  // Disparaît dès qu'un job repart (exclu côté vue) ou qu'un event plus
+  // récent remplace l'échec (relance réussie / action humaine).
+  const metaFailedBanner = metaFailedIds?.has(docId) ? (
+    <div className="hub-alert hub-alert-warning" role="status">
+      Détection IA indisponible — relancez les métadonnées plus tard.
+    </div>
+  ) : null
 
   if (!detail.data) {
     return (
@@ -281,6 +292,7 @@ export default function DocumentMetaPanel({ docId, types = [], onEditMetadata = 
             </button>
           )}
         </div>
+        {metaFailedBanner}
         {/* Task 6 : carte suggestion d'identité — indépendante du détail,
             rendue dès que ai_suggestions porte une suggestion identity. */}
         <IdentitySuggestionCard docId={docId} />
@@ -350,6 +362,7 @@ export default function DocumentMetaPanel({ docId, types = [], onEditMetadata = 
           </button>
         )}
       </div>
+      {metaFailedBanner}
 
       {/* Task 6 : carte suggestion d'identité — au-dessus des sections
           métadonnées (sillage du badge IA live). */}

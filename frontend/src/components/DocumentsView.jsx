@@ -89,14 +89,30 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
   // Signal de fin (design 2026-12-01-ia-live-badge) : le set surveillé part
   // en `?ids=` (clé triée = ordre d'arrivée indifférent) et le tick renvoie
   // `active` — la phase d'une ligne n'existe QUE sur un id actif.
+  // Design 2026-12-14-meta-fail-visibility (review Critical 1) : le doc
+  // OUVERT dans le viewer reste dans `?ids=` même après la fin de son job —
+  // sinon le prune le retire au tick même où `meta_failed` devient
+  // disponible et le bandeau d'échec n'a jamais le temps de s'afficher.
   const watchedIdsKey = useMemo(
-    () => Array.from(watched.keys()).sort().join(','),
-    [watched],
+    () =>
+      Array.from(
+        new Set([...watched.keys(), viewerDoc?.id].filter(Boolean)),
+      )
+        .sort()
+        .join(','),
+    [watched, viewerDoc],
   )
   const ticker = useAiProgress({ idsKey: watchedIdsKey })
   // undefined = tick de ce set pas encore reçu → ids supposés actifs
   // (badge immédiat au dépôt, lib/aiLive).
   const activeIds = ticker.data?.active ? new Set(ticker.data.active) : undefined
+  // Design 2026-12-14-meta-fail-visibility : relances IA échouées (dernier
+  // event = meta_failed) — épurées des ids ACTIFS (pas d'alerte pendant un
+  // job en vol, le badge live suffit) ; undefined = tick pas reçu, aucune
+  // alerte supposée. Passé au viewer → panneau métadonnées.
+  const metaFailedIds = ticker.data?.meta_failed
+    ? new Set(ticker.data.meta_failed.filter((id) => !activeIds?.has(id)))
+    : undefined
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -273,8 +289,18 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
   // activeIds dans les dépendances : la fin d'un job (tick) pruned l'id dès
   // qu'il n'est plus actif, même sans refetch de la liste.
   useEffect(() => {
-    setWatched((prev) => pruneWatched(prev, visibleDocuments, Date.now(), activeIds))
-  }, [visibleDocuments, activeIds])
+    setWatched((prev) =>
+      pruneWatched(
+        prev,
+        visibleDocuments,
+        Date.now(),
+        activeIds,
+        // Design 2026-12-14-meta-fail-visibility : le doc ouvert au viewer
+        // n'est JAMAIS pruné tant qu'il est ouvert (bandeau d'échec IA).
+        viewerDoc?.id ? new Set([viewerDoc.id]) : undefined,
+      ),
+    )
+  }, [visibleDocuments, activeIds, viewerDoc])
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--hub-space-4)' }}>
@@ -387,6 +413,7 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
              Modifier (canWrite) rouvre le dialogue d'édition ancré
              « métadonnées » (même construction que le menu contextuel). */
           types={types}
+          metaFailedIds={metaFailedIds}
           onEditMetadata={
             canWrite
               ? () => actions.openEdit({ ...viewerDoc, _initialSection: 'metadata' })

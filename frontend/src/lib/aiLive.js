@@ -62,19 +62,35 @@ export function computeProcessing(documents, watched, now, activeIds) {
 }
 
 // Nettoyage du watched : retire finalisés (job terminé — phase null),
-// expirés et ids absents de la page affichée. Retourne l'instance
-// d'origine si rien à retirer (stabilité référentielle pour l'effet de
-// nettoyage DocumentsView).
-export function pruneWatched(watched, documents, now, activeIds) {
-  if (!(watched instanceof Map) || watched.size === 0) return watched
+// expirés et ids absents de la page affichée. `keepIds` (design
+// 2026-12-14-meta-fail-visibility) : ids à MAINTENIR même si phase null —
+// le document ouvert dans le viewer reste interrogé par le ticker quand le
+// job échoue (sinon l'id quitte `?ids=` au tick même où `meta_failed`
+// devient disponible et le bandeau d'échec n'a jamais le temps de
+// s'afficher — review Critical 1). Retourne l'instance d'origine si rien à
+// retirer (stabilité référentielle pour l'effet de nettoyage DocumentsView).
+export function pruneWatched(watched, documents, now, activeIds, keepIds = undefined) {
+  if (!(watched instanceof Map) || (watched.size === 0 && !(keepIds instanceof Set))) return watched
   const docs = Array.isArray(documents) ? documents : []
   let changed = false
   const next = new Map()
   for (const doc of docs) {
     const deadline = watched.get(doc.id)
     if (deadline === undefined) continue
-    if (aiPhase(doc, deadline, now, activeIds) !== null) next.set(doc.id, deadline)
+    const kept = keepIds instanceof Set && keepIds.has(doc.id)
+    if (kept || aiPhase(doc, deadline, now, activeIds) !== null) next.set(doc.id, deadline)
     else changed = true
+  }
+  // Un keepId jamais déposé cette session (doc ancien ouvert au viewer) :
+  // ajouté avec une deadline fraîche pour que le ticker l'interroge.
+  if (keepIds instanceof Set) {
+    for (const id of keepIds) {
+      if (!id) continue
+      if (!next.has(id)) {
+        next.set(id, now + AI_WATCH_MS)
+        changed = true
+      }
+    }
   }
   if (next.size !== watched.size) changed = true
   return changed ? next : watched
