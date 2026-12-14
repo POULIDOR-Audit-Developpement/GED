@@ -1071,7 +1071,7 @@ async fn create_type_accepts_domain_and_retention() {
 /// création/édition, un type au code hostile est CRÉABLE mais ses uploads
 /// échouent plus tard en 422 « Chemin hors du répertoire de stockage »
 /// (PathEscape) — détecté tard, côté utilisateur (BUG-01). L'API refuse donc
-/// tout code hors `^[A-Za-z0-9][A-Za-z0-9-]{0,63}$` (alnum ASCII + tiret :
+/// tout code hors `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (alnum ASCII + tiret :
 /// miroir `is_safe_component` storage.rs ; 1ᵉʳ caractère alphanumérique et
 /// 64 max : composant de chemin lisible) — 422 shape pydantic v2
 /// `string_pattern_mismatch`, au POST comme au PUT.
@@ -1116,9 +1116,9 @@ async fn type_code_charset_rejected() {
         json!({"detail": [{
             "type": "string_pattern_mismatch",
             "loc": ["body", "code"],
-            "msg": "String should match pattern '^[A-Za-z0-9][A-Za-z0-9-]{0,63}$'",
+            "msg": "String should match pattern '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'",
             "input": hostiles[0],
-            "ctx": {"pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,63}$"},
+            "ctx": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
         }]}),
         "shape pydantic v2 byte-exact : {body}"
     );

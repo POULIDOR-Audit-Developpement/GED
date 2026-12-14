@@ -550,6 +550,12 @@ pub async fn extract_meta(
         }
         info!("🤖 meta : suggestions appliquées pour {document_id}");
     }
+    // Design 2026-12-14-meta-fail-visibility (fix review Critical 2) : le
+    // SUCCÈS de la relance trace aussi — sans cet event, `meta_failed`
+    // resterait le dernier event après la remède même et le bandeau
+    // « Détection IA indisponible » ne disparaîtrait jamais. Tracé que
+    // `wrote` soit vrai ou non (l'IA a répondu : état sain).
+    record_event(pool, document_id, "meta_done", type_code.as_deref()).await;
     wrote
 }
 
