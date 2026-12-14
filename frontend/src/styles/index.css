@@ -560,21 +560,42 @@
   gap: 4px;
 }
 
-/* Design 2026-11-30-refonte-vues-ged : badge type + dot d'origine IA sur
-   une ligne — le dot remplace l'icône Bot (indicateur discret, tokens,
-   dark auto) ; survol natif title « Type suggéré par l'IA ». */
+/* Design 2026-11-30-refonte-vues-ged : badge type + indicateur IA sur une
+   ligne. Design 2026-12-14-type-meta-mini-fiche (option C, Visual
+   Companion) : étiquette type CARRÉE (retours 13/12 + 14/12 : plus de pills
+   plein-round) ; « Sans type » en neutre ; l'indicateur IA devient l'icône
+   Sparkles (motif « ✦ IA » de DocumentMetaPanel) — wrapper span porteur du
+   title natif. Dark mode automatique (tokens uniquement). */
 .ged-type-line {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
-.ged-ia-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: var(--radius-hub-full);
-  background: var(--hub-color-primary);
+.ged-type-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-hub-sm);
+  background: var(--hub-color-primary-soft);
+  color: var(--hub-color-primary-strong);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ged-type-chip--none {
+  background: var(--hub-color-surface-muted);
+  color: var(--hub-color-muted);
+}
+
+.ged-ia-spark {
+  display: inline-flex;
   flex: none;
+  color: var(--hub-color-primary);
 }
 
 /* Colonne Document : absorbe l'espace restant ; min-width: 0 permet au
@@ -794,11 +815,11 @@
   }
 
   .ged-viewer-split .ged-type-line,
-  .ged-viewer-split .ged-meta-chips {
+  .ged-viewer-split .ged-meta-fields {
     max-width: 100%;
   }
 
-  .ged-viewer-split .ged-type-line .hub-badge {
+  .ged-viewer-split .ged-type-chip {
     max-width: 100%;
     overflow: hidden;
     text-overflow: ellipsis;

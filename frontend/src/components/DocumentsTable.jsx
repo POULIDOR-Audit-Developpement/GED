@@ -508,7 +508,7 @@ export default function DocumentsTable({
                     ) : (
                       <span className="ged-type-line">
                         <span
-                          className="hub-badge hub-badge--pill"
+                          className={`ged-type-chip${doc.type_libelle ? '' : ' ged-type-chip--none'}`}
                           title={doc.aiSuggested && doc.type_libelle
                             ? 'Type proposé par l\'IA — modifiez le type pour valider'
                             : undefined}
@@ -516,7 +516,12 @@ export default function DocumentsTable({
                           {doc.type_libelle || 'Sans type'}
                         </span>
                         {doc.aiSuggested && doc.type_libelle && (
-                          <span className="ged-ia-dot" title="Type proposé par l'IA — modifiez le type pour valider" />
+                          <span
+                            className="ged-ia-spark"
+                            title="Type proposé par l'IA — modifiez le type pour valider"
+                          >
+                            <Sparkles size={12} className="hub-icon" aria-hidden="true" />
+                          </span>
                         )}
                       </span>
                     )}
