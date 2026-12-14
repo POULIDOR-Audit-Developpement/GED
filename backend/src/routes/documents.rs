@@ -1975,6 +1975,30 @@ async fn ai_progress(
             Err(err) => return db_error("Ticker ai-progress (ids)", err),
         }
     };
+    // Design 2026-12-14-meta-fail-visibility : ids surveillés dont le
+    // DERNIER event IA est `meta_failed` (relance IA échouée : doc-ia
+    // indisponible / status error / timeout) — le bandeau du panneau
+    // métadonnées s'appuie dessus ; un event plus récent (relance réussie,
+    // action humaine) fait sortir l'id naturellement. `sync` ne concerne
+    // pas ai_events : aucune valeur ici hors échec meta.
+    let meta_failed: Vec<String> = if ids.is_empty() {
+        Vec::new()
+    } else {
+        match sqlx::query_scalar(
+            "SELECT document_id FROM ( \
+               SELECT DISTINCT ON (document_id) document_id, event \
+               FROM ai_events WHERE document_id = ANY($1) \
+               ORDER BY document_id, created_at DESC \
+             ) latest WHERE event = 'meta_failed'",
+        )
+        .bind(&ids)
+        .fetch_all(&state.pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => return db_error("Ticker ai-progress (meta_failed)", err),
+        }
+    };
     match sqlx::query_as::<
         _,
         (
@@ -2003,6 +2027,7 @@ async fn ai_progress(
                 "last_doc_change": last_doc_change,
                 "docs_at_max": docs_at_max,
                 "active": active,
+                "meta_failed": meta_failed,
             }))
             .into_response()
         }
