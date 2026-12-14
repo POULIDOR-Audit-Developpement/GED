@@ -612,34 +612,65 @@
   width: 1%;
 }
 
-.ged-meta-chips {
+/* Design 2026-12-14-type-meta-mini-fiche (option C, Visual Companion) :
+   mini-fiche clé/valeur — libellé en capitales au-dessus, VALEUR en dessous
+   (l'ancienne pill n'affichait que le label) ; 1 champ visible puis « +N »
+   carré bordé (span cliquable : le clic traverse le garde de ligne et ouvre
+   le viewer, cf. en-tête MetaChips.jsx). Coins carrés (retours 13/12 +
+   14/12 : plus de pills plein-round). Tokens uniquement → dark auto. */
+.ged-meta-fields {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.ged-meta-chip {
-  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 8px;
-  border-radius: var(--radius-hub-full);
-  background: var(--hub-color-primary-soft);
-  color: var(--hub-color-primary);
-  font-size: var(--hub-font-size-xs);
-  font-weight: var(--hub-font-weight-semibold);
-  cursor: default;
+  flex-wrap: wrap;
+  gap: var(--hub-space-2);
+  min-width: 0;
 }
 
-.ged-meta-chip-label {
-  max-width: 140px;
+.ged-meta-field {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  cursor: default;
+  border-radius: var(--radius-hub-sm);
+}
+
+.ged-meta-field-key {
+  font-size: 11px;
+  font-weight: var(--hub-font-weight-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--hub-color-muted);
+  max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.ged-meta-chip--more {
-  background: var(--hub-color-surface-muted);
+.ged-meta-field-value {
+  font-size: var(--hub-font-size-sm);
+  font-weight: var(--hub-font-weight-semibold);
+  color: var(--hub-color-text);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ged-meta-more {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--hub-color-border);
+  border-radius: var(--radius-hub-sm);
+  color: var(--hub-color-muted);
+  font-size: var(--hub-font-size-xs);
+  font-weight: var(--hub-font-weight-semibold);
+  cursor: default;
+}
+
+.ged-meta-empty {
   color: var(--hub-color-muted);
 }
 
@@ -654,7 +685,7 @@
   }
 }
 
-.ged-meta-chip-tip {
+.ged-meta-tip {
   position: fixed;
   background: var(--hub-color-text);
   color: var(--hub-color-surface);
@@ -825,7 +856,8 @@
     text-overflow: ellipsis;
   }
 
-  .ged-viewer-split .ged-meta-chip-label {
+  .ged-viewer-split .ged-meta-field-key,
+  .ged-viewer-split .ged-meta-field-value {
     max-width: 90px;
   }
 

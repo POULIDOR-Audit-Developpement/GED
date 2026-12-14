@@ -1,20 +1,20 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
-// Étiquettes de métadonnées sur la ligne document (design 2026-11-30-
-// ia-en-direct, choix Visual Companion : style bleu, ≤ 3 étiquettes
-// puis « +N ») : nom du champ visible, VALEUR en infobulle au survol ET au
-// focus. L'infobulle est portée au body via createPortal + position fixed
-// calculée : un tooltip CSS absolu serait CLIPPÉ par le wrapper
-// `overflow-x: auto` du tableau — et coupé aux bords en split view étroit
-// (contrainte utilisateur forte, cf. spec). « +N » est un SPAN (pas un
+// Mini-fiche de métadonnées sur la ligne document (design 2026-12-14-
+// type-meta-mini-fiche, option C validée Visual Companion) : PLUS de pills
+// à bord rond — le premier champ utile est présenté en mini-fiche (libellé
+// en capitales au-dessus, VALEUR en dessous, ce que les anciennes étiquettes
+// ne montraient pas), puis « +N » carré bordé. « +N » reste un SPAN (pas un
 // bouton) : le clic traverse le garde `closest('button, …')` de la ligne et
 // ouvre le viewer, où DocumentMetaPanel liste tous les champs.
 //
-// Design 2026-11-30-refonte-vues-ged : les étiquettes vivent dans leur
-// colonne « Métadonnées » dédiée (plus dans la colonne Type) et ne portent
-// plus d'icône d'origine IA — la provenance IA se lit sur le dot du badge
-// type et le badge « ✦ IA » du panneau viewer (DocumentMetaPanel).
+// La valeur complète reste disponible au survol ET au focus clavier via le
+// tooltip portal (valeur tronquée par ellipsis, focus clavier). Le tooltip
+// est porté au body via createPortal + position fixed calculée : un tooltip
+// CSS absolu serait CLIPPÉ par le wrapper `overflow-x: auto` du tableau —
+// et coupé aux bords en split view étroit (contrainte utilisateur forte,
+// cf. spec 2026-11-30).
 //
 // Ordre d'affichage : miroir exact de DocumentMetaPanel.jsx — clés du
 // meta_schema du type d'abord (ordre du schéma), extras (clés hors schéma
@@ -22,7 +22,10 @@ import { createPortal } from 'react-dom'
 // l'installation du nœud DOM (opacity + transform uniquement) : une clé qui
 // apparaît après un tour de polling s'anime, les re-rendus suivants non
 // (React conserve le nœud).
-const MAX_VISIBLE = 3
+//
+// Document SANS métadonnées exploitable : « — » muted (miroir de la colonne
+// Échéance vide), jamais une fiche vide.
+const MAX_VISIBLE = 1
 
 const isObjectMap = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -41,7 +44,7 @@ function orderedEntries(doc, types) {
   return { metadata, labels, orderedKeys }
 }
 
-function Chip({ label, value }) {
+function MetaField({ label, value }) {
   const [open, setOpen] = useState(false)
   const anchorRef = useRef(null)
   const tipRef = useRef(null)
@@ -74,7 +77,7 @@ function Chip({ label, value }) {
     <>
       <span
         ref={anchorRef}
-        className="ged-meta-chip ged-chip-in"
+        className="ged-meta-field ged-chip-in"
         tabIndex={0}
         aria-label={`${label} : ${value}`}
         onMouseEnter={() => setOpen(true)}
@@ -85,13 +88,14 @@ function Chip({ label, value }) {
           if (event.key === 'Escape') setOpen(false)
         }}
       >
-        <span className="ged-meta-chip-label">{label}</span>
+        <span className="ged-meta-field-key">{label}</span>
+        <span className="ged-meta-field-value">{value}</span>
       </span>
       {open &&
         createPortal(
           <div
             ref={tipRef}
-            className="ged-meta-chip-tip"
+            className="ged-meta-tip"
             role="tooltip"
             style={pos ? { left: pos.left, top: pos.top } : { visibility: 'hidden' }}
           >
@@ -104,26 +108,26 @@ function Chip({ label, value }) {
 }
 
 // `leading` (design 2026-12-01-ia-live-badge) : nœud rendu en TÊTE des
-// étiquettes — le badge d'étape « Métadonnées en cours… » pendant la phase
-// `meta` : il prend la place des étiquettes à venir SANS masquer celles
-// déjà posées (relance des métadonnées IA sur un document enrichi).
+// métadonnées — le badge d'étape « Métadonnées en cours… » pendant la phase
+// `meta` : il prend la place de la fiche à venir SANS masquer celles déjà
+// posées (relance des métadonnées IA sur un document enrichi).
 export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE, leading = null }) {
   const { metadata, labels, orderedKeys } = orderedEntries(doc, types)
   // Valeurs null/' ' = information absente (contrat job IA « mets null,
-  // n'invente rien ») : pas d'étiquette vide.
+  // n'invente rien ») : pas de fiche vide.
   const entries = orderedKeys
     .map((key) => ({ key, label: labels.get(key) ?? key, value: metadata[key] }))
     .filter((entry) => entry.value !== null && entry.value !== undefined && entry.value !== '')
-  if (entries.length === 0 && !leading) return null
+  if (entries.length === 0 && !leading) return <span className="ged-meta-empty">—</span>
 
   const visible = entries.slice(0, maxVisible)
   const hiddenCount = entries.length - visible.length
 
   return (
-    <div className="ged-meta-chips">
+    <div className="ged-meta-fields">
       {leading}
       {visible.map((entry) => (
-        <Chip
+        <MetaField
           key={entry.key}
           label={entry.label}
           value={String(entry.value)}
@@ -131,7 +135,7 @@ export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE, l
       ))}
       {hiddenCount > 0 && (
         <span
-          className="ged-meta-chip ged-meta-chip--more"
+          className="ged-meta-more"
           title={`${hiddenCount} autre${hiddenCount > 1 ? 's' : ''} champ${hiddenCount > 1 ? 's' : ''} — cliquez pour tout voir`}
         >
           +{hiddenCount}
