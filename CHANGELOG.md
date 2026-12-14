@@ -1,3 +1,23 @@
+## [0.29.1] - 14 décembre 2026
+
+### ⚡ Livraison du front 0.29.0 + fixes de review
+
+- **Livraison effective du front manqué au merge 0.29.0** : les deux commits
+  front (`DocumentsTable.jsx`, `MetaChips.jsx`, `styles/index.css`) n'avaient pas
+  été poussés avant le merge initial — seuls les docs étaient arrivés. La branche
+  locale les référençait encore : réintégrés via `fix/type-meta-minors`. Le
+  bundle servi est désormais la mini-fiche TYPE & MÉTADONNÉES décrite en 0.29.0.
+- **Fixes review minors** (review APPROVED du 14/12) :
+  - commentaire JSX de la cellule TYPE à jour (l'indicateur IA est l'icône
+    Sparkles, plus le « dot discret ») ;
+  - icône IA rendue à sa taille réelle 12px — `.hub-icon` (1rem) prime sur les
+    attributs SVG : override porté par `.ged-ia-spark .hub-icon`, prop `size`
+    inerte retirée du JSX ;
+  - ellipsis réellement effectif sur le libellé de type — conteneur inline-flex
+    + enfant texte anonyme ne tronque pas : passage à un label interne
+    `.ged-type-chip-label` porteur des règles ellipsis (media query split
+    simplifiée en conséquence).
+
 ## [0.29.0] - 14 décembre 2026
 
 ### ⚡ Liste documents — TYPE & MÉTADONNÉES en mini-fiche (fin des pills rondes)
