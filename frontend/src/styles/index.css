@@ -582,6 +582,12 @@
   font-size: var(--hub-font-size-xs);
   font-weight: var(--hub-font-weight-semibold);
   max-width: 100%;
+}
+
+/* Fix review minor 3 : l'ellipsis est mort sur le conteneur inline-flex
+   (texte en enfant anonyme) — il est porté par ce label interne (flex item,
+   overflow ≠ visible ⇒ min-width: auto → 0, rétrécit correctement). */
+.ged-type-chip-label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -596,6 +602,14 @@
   display: inline-flex;
   flex: none;
   color: var(--hub-color-primary);
+}
+
+/* Fix review minor 2 : .hub-icon force 1rem (16px) et prime sur les
+   attributs SVG — l'icône IA du mockup (~12px) passe par cet override du
+   wrapper ; le JSX ne porte plus de prop size inerte. */
+.ged-ia-spark .hub-icon {
+  width: 12px;
+  height: 12px;
 }
 
 /* Colonne Document : absorbe l'espace restant ; min-width: 0 permet au
@@ -852,8 +866,6 @@
 
   .ged-viewer-split .ged-type-chip {
     max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 
   .ged-viewer-split .ged-meta-field-key,

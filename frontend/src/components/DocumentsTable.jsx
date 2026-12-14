@@ -489,18 +489,19 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td>
-                  {/* v3 Task 6 : type nullable — badge « Sans type » quand null.
-                      Design 2026-11-30-refonte-vues-ged : l'indicateur IA
-                      devient un DOT discret (plus d'icône Bot — survol :
-                      « Type suggéré par l'IA » ; toute modification humaine
-                      du type fait tomber aiSuggested côté API) et les
-                      étiquettes de métadonnées (MetaChips) vivent dans leur
-                      colonne dédiée. IA en direct (designs 2026-11-30 puis
-                      2026-12-01-ia-live-badge, choix Visual Companion) :
-                      le badge d'étape (points animés, libellé au survol —
-                      retour 01/12 : les en-têtes de colonnes suffisent)
-                      REMPLACE « Sans type » ICI (c'est le type qui se
-                      détermine) ; il vit dans la colonne Métadonnées en
+                  {/* v3 Task 6 : type nullable — étiquette « Sans type » quand null.
+                      Design 2026-11-30-refonte-vues-ged : indicateur IA discret
+                      (survol : « Type proposé par l'IA » ; toute modification
+                      humaine du type fait tomber aiSuggested côté API) et les
+                      métadonnées (MetaChips) vivent dans leur colonne dédiée.
+                      Design 2026-12-14-type-meta-mini-fiche : l'indicateur IA
+                      devient l'icône Sparkles (motif « ✦ IA » du panneau
+                      viewer, plus de dot rond). IA en direct (designs
+                      2026-11-30 puis 2026-12-01-ia-live-badge, choix Visual
+                      Companion) : le badge d'étape (points animés, libellé au
+                      survol — retour 01/12 : les en-têtes de colonnes
+                      suffisent) REMPLACE « Sans type » ICI (c'est le type qui
+                      se détermine) ; il vit dans la colonne Métadonnées en
                       phase `meta`, à la place des étiquettes. */}
                   <div className="ged-type-cell">
                     {phase === 'extract' ? (
@@ -513,14 +514,19 @@ export default function DocumentsTable({
                             ? 'Type proposé par l\'IA — modifiez le type pour valider'
                             : undefined}
                         >
-                          {doc.type_libelle || 'Sans type'}
+                          <span className="ged-type-chip-label">
+                            {doc.type_libelle || 'Sans type'}
+                          </span>
                         </span>
                         {doc.aiSuggested && doc.type_libelle && (
                           <span
                             className="ged-ia-spark"
                             title="Type proposé par l'IA — modifiez le type pour valider"
                           >
-                            <Sparkles size={12} className="hub-icon" aria-hidden="true" />
+                            {/* Pas de prop size : .hub-icon force 1rem en CSS,
+                                qui prime sur les attributs SVG — la taille
+                                réelle (12px) est portée par .ged-ia-spark. */}
+                            <Sparkles className="hub-icon" aria-hidden="true" />
                           </span>
                         )}
                       </span>
