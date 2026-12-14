@@ -1,3 +1,30 @@
+## [0.29.0] - 14 décembre 2026
+
+### ⚡ Liste documents — TYPE & MÉTADONNÉES en mini-fiche (fin des pills rondes)
+
+- **Cellule TYPE** : étiquette carrée `ged-type-chip` (fond `--hub-color-primary-soft`,
+  texte `--hub-color-primary-strong`, rayon `--radius-hub-sm` — alignée sur les
+  pills de filtres carrées du 13/12) ; « Sans type » en neutre (`surface-muted`/
+  `muted`) ; l'indicateur IA remplace le dot rond par l'icône Sparkles lucide
+  (wrapper `span` porteur du tooltip natif, même condition `aiSuggested`).
+- **Cellule MÉTADONNÉES** : `MetaChips` réécrit en mini-fiche clé/valeur —
+  libellé en capitales au-dessus, **valeur désormais visible dans la liste**
+  (avant : label seul, valeur au survol uniquement) ; `MAX_VISIBLE = 1` +
+  « +N » carré bordé (span cliquable, passage du garde de ligne → viewer
+  inchangé) ; « — » muted si aucune métadonnée exploitable ; tooltip portal
+  (survol + focus clavier, Escape, clamp viewport) et animation `.ged-chip-in`
+  (opacity/transform) conservés ; media queries split view adaptées
+  (ellipsis 160px, 90px en viewer compact).
+- **CSS** (`frontend/src/styles/index.css`) : nouveaux blocs
+  `ged-type-chip/--none`, `ged-ia-spark`, `ged-meta-fields/field/key/value/`,
+  `ged-meta-more`, `ged-meta-empty`, `ged-meta-tip` — tokens `--hub-*`
+  exclusivement (dark mode automatique) ; classes mortes retirées
+  (`.ged-meta-chip*`, `.ged-ia-dot`).
+- Fichiers : `frontend/src/components/DocumentsTable.jsx`,
+  `frontend/src/components/MetaChips.jsx`, `frontend/src/styles/index.css`.
+  Design + plan : `docs/superpowers/2026-12-14-type-meta-*`. Build Vite +
+  `lint:classes` verts ; review fresh-context APPROVED (3 minors déférés).
+
 ## [0.28.3] - 13 décembre 2026
 
 ### 🎨 UI — pills de filtres, ligne « en retard », menu « … »
