@@ -581,19 +581,26 @@ async fn update_document_type(
     };
     // preview_key (design 2026-12-14-preview-key) : absent = inchangé, null =
     // NULL (Auto), valeur = clé — validée contre le meta_schema EFFECTIF
-    // (celui envoyé, sinon l'actuel).
+    // (celui envoyé, sinon l'actuel). Absent + meta_schema changé sans la
+    // clé (fix review Minor 1, miroir reset-meta) : filtrage défense en
+    // profondeur contre les clés du nouveau schéma.
     if let Err(response) = validate_preview_key(&input.preview_key, &new_meta_schema) {
         return response;
     }
-    let new_preview_key = input.preview_key.unwrap_or(current.3);
+    let new_preview_key = match &input.preview_key {
+        Some(value) => value.clone(),
+        None => current
+            .3
+            .filter(|key| schema_keys_of(&new_meta_schema).iter().any(|k| k == key)),
+    };
 
     let sort_order = input.sort_order.unwrap_or(0);
-    let updated = sqlx::query_as::<_, DocumentType>(
+    let updated = sqlx::query_as::<_, DocumentType>(&format!(
         "UPDATE document_types SET code = $2, libelle = $3, applies_to = $4, \
          sort_order = $5, retention_years = $6, domain = $7, meta_schema = $8, preview_key = $9 \
          WHERE id = $1 AND actif = true \
-         RETURNING {TYPE_COLUMNS}",
-    )
+         RETURNING {TYPE_COLUMNS}"
+    ))
     .bind(&type_id)
     .bind(&input.code)
     .bind(&input.libelle)

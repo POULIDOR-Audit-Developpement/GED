@@ -99,7 +99,8 @@ async fn list_document_types_seeds_ordered() {
 
     // Shape exacte d'un item (aucun champ en plus, aucun en moins) — v2 I4
     // (review finale) : `domain` + `retention_years` exposés (classification
-    // visible/correctible admin, habilitations en lecture live).
+    // visible/correctible admin, habilitations en lecture live). Design
+    // 2026-12-14-preview-key : `preview_key` exposé (champ affiché en liste).
     let obj = items[0].as_object().expect("objet");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -114,12 +115,13 @@ async fn list_document_types_seeds_ordered() {
             "id",
             "libelle",
             "meta_schema",
+            "preview_key",
             "retention_years",
             "sort_order"
         ],
         "shape DocumentType : {obj:?}"
     );
-    assert_eq!(obj.len(), 10, "set de clés épinglé (aucune extra) : {obj:?}");
+    assert_eq!(obj.len(), 11, "set de clés épinglé (aucune extra) : {obj:?}");
     assert_eq!(items[0]["code"], "assurance", "alpha : « Assurance » en tête");
     assert_eq!(items[0]["libelle"], "Assurance");
     assert_eq!(items[0]["applies_to"], "both");
@@ -1624,6 +1626,87 @@ async fn preview_key_choix_et_validation() {
     assert!(
         body["preview_key"].is_null(),
         "reset : clé perso hors base par défaut → NULL : {body}"
+    );
+
+    // 5. PUT SANS preview_key → inchangé (dual_option : absent = inchangé).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{facture_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "facture",
+                "libelle": "Facture",
+                "applies_to": "both",
+                "meta_schema": json!([{"key": "x_test", "label": "X", "kind": "text"}]),
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["preview_key"].is_null(),
+        "absent = inchangé (null conservé) : {body}"
+    );
+
+    // 6. reset-meta : clé CHOISIE présente dans la base par défaut →
+    //    conservée (branche filter du reset).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{facture_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "facture",
+                "libelle": "Facture",
+                "applies_to": "both",
+                "meta_schema": json!([{"key": "numero_facture", "label": "N°", "kind": "text"}]),
+                "preview_key": "numero_facture",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["preview_key"], "numero_facture", "{body}");
+
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "POST",
+            &format!("/api/document-types/{facture_id}/reset-meta"),
+            Some(&admin),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["preview_key"], "numero_facture",
+        "reset : clé présente dans la base par défaut → conservée : {body}"
+    );
+
+    // 7. PUT SANS preview_key sur clé NON-null → conservée (absent =
+    //    inchangé, filtrage défense : numero_facture ∈ base facture).
+    let (status, body) = serve(
+        router.clone(),
+        request(
+            "PUT",
+            &format!("/api/document-types/{facture_id}"),
+            Some(&admin),
+            Some(json!({
+                "code": "facture",
+                "libelle": "Facture",
+                "applies_to": "both",
+            })),
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["preview_key"], "numero_facture",
+        "absent = inchangé (clé non-null conservée) : {body}"
     );
 
     state.pool.close().await;

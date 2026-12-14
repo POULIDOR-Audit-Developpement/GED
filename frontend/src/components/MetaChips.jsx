@@ -128,7 +128,15 @@ export default function MetaChips({ doc, types = [], maxVisible = MAX_VISIBLE, l
       ? {
           key: previewKey,
           label: labels.get(previewKey) ?? previewKey,
-          value: metadata[previewKey] ?? '—',
+          // '' = champ vide côté édition (DocumentEditDialog garde la string
+          // vide) → « — » promis ; null/undefined idem. PAS de `||` : la
+          // valeur numérique 0 (kind=number) resterait 0.
+          value:
+            metadata[previewKey] === null ||
+            metadata[previewKey] === undefined ||
+            metadata[previewKey] === ''
+              ? '—'
+              : metadata[previewKey],
         }
       : null
   const ordered = previewEntry
