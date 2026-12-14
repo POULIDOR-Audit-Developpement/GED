@@ -97,6 +97,13 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
   // undefined = tick de ce set pas encore reçu → ids supposés actifs
   // (badge immédiat au dépôt, lib/aiLive).
   const activeIds = ticker.data?.active ? new Set(ticker.data.active) : undefined
+  // Design 2026-12-14-meta-fail-visibility : relances IA échouées (dernier
+  // event = meta_failed) — épurées des ids ACTIFS (pas d'alerte pendant un
+  // job en vol, le badge live suffit) ; undefined = tick pas reçu, aucune
+  // alerte supposée. Passé au viewer → panneau métadonnées.
+  const metaFailedIds = ticker.data?.meta_failed
+    ? new Set(ticker.data.meta_failed.filter((id) => !activeIds?.has(id)))
+    : undefined
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
 
@@ -387,6 +394,7 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
              Modifier (canWrite) rouvre le dialogue d'édition ancré
              « métadonnées » (même construction que le menu contextuel). */
           types={types}
+          metaFailedIds={metaFailedIds}
           onEditMetadata={
             canWrite
               ? () => actions.openEdit({ ...viewerDoc, _initialSection: 'metadata' })
