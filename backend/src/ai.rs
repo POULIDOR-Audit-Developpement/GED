@@ -351,16 +351,22 @@ pub async fn extract_meta(
     .await
     else {
         warn!("🤖 meta {document_id} : doc-ia indisponible (POST) — aucun enrichissement");
+        // Design 2026-12-14-meta-fail-visibility : l'échec IA est tracé
+        // (l'utilisateur le voit dans le panneau métadonnées au lieu du
+        // silence) — best-effort, jamais bloquant.
+        record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         return false;
     };
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await
     else {
         warn!("🤖 meta {document_id} : patience doc-ia épuisée — aucun enrichissement");
+        record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
     if status != "done" {
         warn!("🤖 meta {document_id} : doc-ia status={status} — aucun enrichissement");
+        record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         return false;
     }
     let result = corps.get("result").cloned().unwrap_or(Value::Null);
