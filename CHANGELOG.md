@@ -1,3 +1,31 @@
+## [0.29.3] - 14 décembre 2026
+
+### ✨ Remontée de l'échec IA de la relance (fin du silence)
+
+- **Contexte** : la relance des métadonnées IA est best-effort — quand doc-ia
+  échouait (casse réelle du 14/12 : panne Ollama, `timeout_llm_sans_modele`),
+  le job passait « done » sans écrire et l'utilisateur ne voyait RIEN : champ
+  attendu absent du panneau, éditeur vide sans explication.
+- **Backend** : événements `meta_failed` (relance échouée : doc-ia
+  indisponible / status error / timeout) au 3 points d'échec IA de
+  `extract_meta` ; `meta_done` au succès de la relance ; `manual_edit` sur
+  écriture humaine des métadonnées (PUT). Migration 019 : CHECK `event`
+  étendu (5 valeurs existantes conservées).
+- **Ticker** : `GET /api/documents/ai-progress` expose `meta_failed` (ids
+  dont le DERNIER event IA = meta_failed) — réponse additive, rétro-compat.
+- **Front** : bandeau `hub-alert-warning` « Détection IA indisponible —
+  relancez les métadonnées plus tard » dans le panneau métadonnées du viewer
+  ; le document ouvert reste interrogé par le ticker tant qu'il est ouvert
+  (le prune ne le retire pas au tick d'échec — review Critical 1) ; le
+  bandeau s'efface après le remède : relance réussie (`meta_done`) ou
+  édition humaine (`manual_edit`).
+- **Tests** : nouveau test d'intégration ticker sur DB jetable (filtre
+  dernier event, migration 019 exercée) ; test charset type_code réaligné
+  sur le contrat 0.29.2 (pattern byte-exact périmé). `cargo test` 30 suites
+  vertes (DATABASE_URL) ; build + lint:classes verts.
+- Review fresh-context : 2 Critical + 1 Important corrigés (fix pass), 3
+  minors traités (migration style 017, tie-breaker DISTINCT ON, test DB).
+
 ## [0.29.2] - 14 décembre 2026
 
 ### 🐛 Types de documents — codes à underscore de nouveau éditables
