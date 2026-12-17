@@ -267,18 +267,26 @@ const FICHE_FIELDS = [
   { key: 'date_fin', label: 'Date fin', field: 'date_fin' },
 ]
 
-export default function DocumentMetaPanel({ docId, types = [], metaFailedIds = undefined, onEditMetadata = null }) {
+export default function DocumentMetaPanel({ docId, types = [], aiFailedIds = undefined, onEditMetadata = null }) {
   const detail = useDocumentDetail(docId)
 
-  // Design 2026-12-14-meta-fail-visibility : relance IA échouée (dernier
-  // event = meta_failed, ticker ai-progress, épuré des ids actifs côté
+  // Design 2026-12-14-meta-fail-visibility + 2026-12-17 (miroir ticker
+  // `ai_failed`) : relance/ingestion IA échouée (dernier event =
+  // meta_failed ou classify_failed, épuré des ids actifs côté
   // DocumentsView) — le bandeau remplace le silence du job best-effort.
   // Disparaît dès qu'un job repart (exclu côté vue) ou qu'un event plus
   // récent remplace l'échec (relance réussie / action humaine).
-  const metaFailedBanner = metaFailedIds?.has(docId) ? (
+  const aiFailedBanner = aiFailedIds?.has(docId) ? (
     <div className="hub-alert hub-alert-warning" role="status">
-      Détection IA indisponible — relancez les métadonnées plus tard.
+      Détection IA indisponible — relancez via « Détecter par l'IA » plus tard.
     </div>
+  ) : null
+  // Design 2026-12-17 : le dépôt a été fait AVEC opt-out (case « Détection
+  // IA » décochée) — explique l'absence de suggestion ✦ sans alerter à tort.
+  const optOutNotice = detail.data?.aiOptOut ? (
+    <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+      Détection IA désactivée au dépôt — relance possible via « Détecter par l'IA ».
+    </p>
   ) : null
 
   if (!detail.data) {
@@ -292,7 +300,8 @@ export default function DocumentMetaPanel({ docId, types = [], metaFailedIds = u
             </button>
           )}
         </div>
-        {metaFailedBanner}
+        {aiFailedBanner}
+        {optOutNotice}
         {/* Task 6 : carte suggestion d'identité — indépendante du détail,
             rendue dès que ai_suggestions porte une suggestion identity. */}
         <IdentitySuggestionCard docId={docId} />
@@ -362,7 +371,8 @@ export default function DocumentMetaPanel({ docId, types = [], metaFailedIds = u
           </button>
         )}
       </div>
-      {metaFailedBanner}
+      {aiFailedBanner}
+      {optOutNotice}
 
       {/* Task 6 : carte suggestion d'identité — au-dessus des sections
           métadonnées (sillage du badge IA live). */}

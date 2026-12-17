@@ -376,6 +376,7 @@ export default function DocumentsTable({
   onAnalyze,
   reindexPending = false,
   processing = new Map(),
+  aiFailedIds = undefined,
   types = [],
   onEditMetadata = null,
   compact = false,
@@ -589,6 +590,17 @@ export default function DocumentsTable({
                   )}
                 </td>
                 <td className="ged-col-indexation" onClick={(event) => event.stopPropagation()}>
+                  {/* Design 2026-12-17 : échec IA visible (dernier event =
+                      meta_failed/classify_failed, ticker ai_failed) — badge
+                      statique muted, même formulation que le panneau. */}
+                  {aiFailedIds?.has(doc.id) && (
+                    <span
+                      className="hub-badge ged-badge-muted"
+                      title="Détection IA indisponible — relancez via « Détecter par l'IA » plus tard"
+                    >
+                      IA indisponible
+                    </span>
+                  )}
                   {doc.search_status === 'pending' && (
                     <span className="hub-badge ged-badge-muted" title="Extraction du texte en cours">
                       Indexation…
