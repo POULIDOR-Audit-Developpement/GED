@@ -130,6 +130,11 @@ export default function DocumentUpload({
   // clé que la liste ci-dessous) → id de type ; '' ou absence = « Type
   // global » (la valeur du select global s'applique).
   const [fileTypes, setFileTypes] = useState({})
+  // Détection IA au dépôt (design 2026-12-17-ged-ia-depot-phase1) :
+  // cochée par défaut — décochée = dépôt « sans détection » (aucune
+  // écriture automatique IA : classification/métadonnées/identité sautées,
+  // OCR et recherche inchangés). Champ multipart `ai_detect`, lot entier.
+  const [aiDetect, setAiDetect] = useState(true)
   // Titre optionnel (Task 7, design 2026-11-29-ged-corrections-ia-liste) :
   // affiché et envoyé UNIQUEMENT pour un dépôt mono-fichier (le backend
   // accepte déjà `titre`, défaut = nom du fichier ; imposer le même titre
@@ -277,6 +282,9 @@ export default function DocumentUpload({
             date_fin: dateFin,
             notes: notes.trim(),
             parent_document_id: parentDocument?.id,
+            // Détection IA du lot (design 2026-12-17) : « true »/« false »
+            // en chaîne — le multipart ne transporte que du texte.
+            ai_detect: aiDetect ? 'true' : 'false',
           },
         })
         const items = Array.isArray(body?.items) ? body.items : []
@@ -599,6 +607,23 @@ export default function DocumentUpload({
                     </option>
                   ))}
                 </select>
+              </label>
+
+              <label className="hub-field">
+                <span className="ged-upload-label-row">
+                  <span className="hub-switch">
+                    <input
+                      type="checkbox"
+                      checked={aiDetect}
+                      onChange={(event) => setAiDetect(event.target.checked)}
+                    />
+                  </span>
+                  <span className="hub-label">Détection IA</span>
+                </span>
+                <span className="ged-upload-helper">
+                  Type et métadonnées proposés automatiquement après le dépôt —
+                  décoché pour un dépôt sans détection (relance possible plus tard)
+                </span>
               </label>
 
               {files.length === 1 && (
