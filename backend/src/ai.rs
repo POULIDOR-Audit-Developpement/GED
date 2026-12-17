@@ -16,9 +16,9 @@
 //! `recompute_for_document` : le typage IA déclenche les MÊMES effets RGPD
 //! que le typage manuel.
 
-use std::collections::HashMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use tracing::{error, info, warn};
 
 use hub_client::state::AppState;
@@ -119,9 +119,7 @@ pub async fn classify_document(
     let categories: Vec<Value> = catalogue
         .iter()
         .filter(|(_, code, _, _)| allowed.contains_key(code.as_str()))
-        .map(|(_, code, libelle, _)| {
-            json!({"code": code, "label": libelle, "description": null})
-        })
+        .map(|(_, code, libelle, _)| json!({"code": code, "label": libelle, "description": null}))
         .collect();
     let profile = json!({
         "categories": categories,
@@ -160,8 +158,7 @@ pub async fn classify_document(
     //    GED_AI_TIMEOUT_MS (défaut 60 s, valeur prod). error/skipped :
     //    aucun enrichissement (comportement miroir actuel : classification
     //    non appliquée → pas de job `meta`).
-    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await
-    else {
+    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 IA {document_id} : patience doc-ia épuisée — aucun enrichissement");
         return false;
     };
@@ -208,8 +205,7 @@ pub async fn classify_document(
             if let Some(obj) = sans_texte.as_object_mut() {
                 obj.remove("text");
             }
-            if let Err(err) = store_suggestion(pool, document_id, "classify", &sans_texte).await
-            {
+            if let Err(err) = store_suggestion(pool, document_id, "classify", &sans_texte).await {
                 warn!("🤖 IA {document_id} : stockage suggestion : {err}");
             }
             info!("🤖 IA : type {code} proposé pour {document_id}");
@@ -246,14 +242,14 @@ pub async fn extract_meta(
     let row = sqlx::query_as::<
         _,
         (
-            Option<String>,            // d.type_id
-            Option<String>,            // t.code
-            Option<String>,            // t.libelle
-            Option<Value>,             // t.meta_schema
-            String,                    // d.filename (défaut du titre)
-            Option<Value>,             // d.metadata
-            Option<String>,            // d.stored_path
-            Option<String>,            // d.mime_type
+            Option<String>, // d.type_id
+            Option<String>, // t.code
+            Option<String>, // t.libelle
+            Option<Value>,  // t.meta_schema
+            String,         // d.filename (défaut du titre)
+            Option<Value>,  // d.metadata
+            Option<String>, // d.stored_path
+            Option<String>, // d.mime_type
         ),
     >(
         "SELECT d.type_id, t.code, t.libelle, t.meta_schema, d.filename, \
@@ -308,7 +304,9 @@ pub async fn extract_meta(
     ];
     if let Some(schema) = meta_schema.as_ref().and_then(|v| v.as_array()) {
         for item in schema {
-            let Some(key) = item.get("key").and_then(Value::as_str) else { continue };
+            let Some(key) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
             let kind = if item.get("kind").and_then(Value::as_str) == Some("date") {
                 "date"
             } else {
@@ -341,14 +339,7 @@ pub async fn extract_meta(
         }
     };
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
-    let Some(analysis_id) = docia::post_analysis(
-        state,
-        file_bytes,
-        &filename,
-        mime,
-        profile,
-    )
-    .await
+    let Some(analysis_id) = docia::post_analysis(state, file_bytes, &filename, mime, profile).await
     else {
         warn!("🤖 meta {document_id} : doc-ia indisponible (POST) — aucun enrichissement");
         // Design 2026-12-14-meta-fail-visibility : l'échec IA est tracé
@@ -357,8 +348,7 @@ pub async fn extract_meta(
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         return false;
     };
-    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await
-    else {
+    let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 meta {document_id} : patience doc-ia épuisée — aucun enrichissement");
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         return false;
@@ -437,8 +427,16 @@ pub async fn extract_meta(
             .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
     };
     for (field, suggested, column) in [
-        ("date_debut", parse_date(suggestion.date_debut.as_ref()), "date_debut"),
-        ("date_fin", parse_date(suggestion.date_fin.as_ref()), "date_fin"),
+        (
+            "date_debut",
+            parse_date(suggestion.date_debut.as_ref()),
+            "date_debut",
+        ),
+        (
+            "date_fin",
+            parse_date(suggestion.date_fin.as_ref()),
+            "date_fin",
+        ),
     ] {
         let Some(date) = suggested else { continue };
         let sql = format!(
@@ -447,7 +445,12 @@ pub async fn extract_meta(
              updated_at = NOW() \
              WHERE id = $1 AND {column} IS NULL"
         );
-        match sqlx::query(&sql).bind(document_id).bind(date).execute(pool).await {
+        match sqlx::query(&sql)
+            .bind(document_id)
+            .bind(date)
+            .execute(pool)
+            .await
+        {
             Ok(res) if res.rows_affected() == 1 => {
                 wrote = true;
                 info!("🤖 meta : {field} suggérée pour {document_id}");
@@ -486,10 +489,12 @@ pub async fn extract_meta(
             changed = true;
         }
         if changed {
-            let serialized = serde_json::to_string(&Value::Object(merged))
-                .unwrap_or_default();
+            let serialized = serde_json::to_string(&Value::Object(merged)).unwrap_or_default();
             let marked = serde_json::to_string(&Value::Array(
-                written_keys.iter().map(|k| Value::String(k.clone())).collect(),
+                written_keys
+                    .iter()
+                    .map(|k| Value::String(k.clone()))
+                    .collect(),
             ))
             .unwrap_or_default();
             match crate::routes::documents::validate_metadata(
@@ -538,13 +543,12 @@ pub async fn extract_meta(
             warn!("🤖 meta {document_id} : stockage suggestion : {err}");
         }
         let sync_job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-        )
-        .bind(&sync_job_id)
-        .bind(document_id)
-        .execute(pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                .bind(&sync_job_id)
+                .bind(document_id)
+                .execute(pool)
+                .await
         {
             error!("🤖 meta {document_id} : enqueue sync : {err}");
         }
@@ -563,7 +567,12 @@ pub async fn extract_meta(
 /// même sémantique que le reste de l'IA). Consumé par les jobs IA
 /// (`suggested`) et par `documents.rs` (`accepted`/`corrected`/`cleared`
 /// au PUT humain) — alimente le dashboard `/api/admin/ai/stats`.
-pub async fn record_event(pool: &sqlx::PgPool, document_id: &str, event: &str, type_code: Option<&str>) {
+pub async fn record_event(
+    pool: &sqlx::PgPool,
+    document_id: &str,
+    event: &str,
+    type_code: Option<&str>,
+) {
     let id = uuid::Uuid::new_v4().to_string();
     if let Err(err) = sqlx::query(
         "INSERT INTO ai_events (id, document_id, event, type_code) \

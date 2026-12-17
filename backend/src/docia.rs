@@ -127,7 +127,11 @@ pub async fn post_analysis(
         warn!("⚠️ POST analyses doc-ia : HTTP {}", statut.as_u16());
         return None;
     }
-    let corps: Value = reponse.json().await.inspect_err(|err| warn!("⚠️ corps 202 doc-ia illisible : {err}")).ok()?;
+    let corps: Value = reponse
+        .json()
+        .await
+        .inspect_err(|err| warn!("⚠️ corps 202 doc-ia illisible : {err}"))
+        .ok()?;
     corps
         .get("id")
         .and_then(Value::as_str)
@@ -166,9 +170,7 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
                 // immédiate).
                 match reponse.json {
                     Some(corps) => match corps.get("status").and_then(Value::as_str) {
-                        Some("done") | Some("error") | Some("skipped") => {
-                            terminal = Some(corps)
-                        }
+                        Some("done") | Some("error") | Some("skipped") => terminal = Some(corps),
                         _ => {}
                     },
                     None => warn!("⚠️ GET analyse doc-ia : corps non JSON — re-polling"),

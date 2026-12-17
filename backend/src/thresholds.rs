@@ -140,8 +140,7 @@ pub async fn check_threshold(
     token: &TokenPayload,
     key: &str,
 ) -> Result<(), Response> {
-    if token.is_service_account()
-        || token.get_app_role_level(app_slug) >= RoleLevel::ADMIN.level()
+    if token.is_service_account() || token.get_app_role_level(app_slug) >= RoleLevel::ADMIN.level()
     {
         return Ok(());
     }

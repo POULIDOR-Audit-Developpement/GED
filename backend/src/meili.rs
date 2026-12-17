@@ -40,13 +40,7 @@ use crate::settings::GedSettings;
 /// C1). Task 5 (identités externes) : les attributs de fiche (kind interne)
 /// sont remplacés par `ext_id`/`ext_kind` — le PARAM API suit le même nom
 /// (miroir `documents.ext_*`).
-pub const FILTERABLE_ATTRIBUTES: &[&str] = &[
-    "type_code",
-    "domain",
-    "status",
-    "ext_kind",
-    "ext_id",
-];
+pub const FILTERABLE_ATTRIBUTES: &[&str] = &["type_code", "domain", "status", "ext_kind", "ext_id"];
 
 /// Client Meilisearch (url, clé maître, index, timeout) — requêtes JSON
 /// via reqwest (rustls, même spec que le socle).
@@ -225,12 +219,9 @@ impl MeiliClient {
         if !status.is_success() {
             return Err(format!("search : statut {status}"));
         }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|err| {
-                error!("❌ Meili search : réponse illisible : {err}");
-                format!("search : réponse illisible ({err})")
-            })
+        response.json::<Value>().await.map_err(|err| {
+            error!("❌ Meili search : réponse illisible : {err}");
+            format!("search : réponse illisible ({err})")
+        })
     }
 }

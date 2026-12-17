@@ -156,10 +156,7 @@ pub fn safe_extension(original: &str) -> String {
 /// Composant d'id strictement sûr : alnum ASCII + dash, non vide (défensif —
 /// ces composants viennent de la base ou du body, jamais du filesystem).
 fn is_safe_component(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Canonicalise le plus profond ancêtre EXISTANT de `path` et y ré-accroche
@@ -302,7 +299,11 @@ mod tests {
         assert_eq!(safe_extension(".hidden"), "bin");
         assert_eq!(safe_extension("sans_point"), "bin");
         assert_eq!(safe_extension("a.très_long.extension_xxxxxxxxx"), "bin");
-        assert_eq!(safe_extension("photo.J#G"), "jg", "caractères hors [a-z0-9] filtrés");
+        assert_eq!(
+            safe_extension("photo.J#G"),
+            "jg",
+            "caractères hors [a-z0-9] filtrés"
+        );
     }
 
     #[test]
@@ -312,9 +313,7 @@ mod tests {
         let path = build_stored_path(&base, "client", "p1", "contrat", "d1", "pdf", d)
             .expect("chemin valide");
         assert!(path.starts_with(&base));
-        assert!(
-            build_stored_path(&base, "client", "../p", "contrat", "d1", "pdf", d).is_err()
-        );
+        assert!(build_stored_path(&base, "client", "../p", "contrat", "d1", "pdf", d).is_err());
     }
 
     /// Documents généraux (Task 7) : kind `general` + ext_id `none` —
@@ -337,8 +336,6 @@ mod tests {
         );
         assert!(path.starts_with(&base));
         // kind inconnu (hors client/salarie/general) toujours refusé.
-        assert!(
-            build_stored_path(&base, "admin", "none", "contrat", "d1", "pdf", d).is_err()
-        );
+        assert!(build_stored_path(&base, "admin", "none", "contrat", "d1", "pdf", d).is_err());
     }
 }

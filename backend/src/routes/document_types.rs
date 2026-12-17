@@ -132,18 +132,19 @@ fn db_error(context: &str, err: sqlx::Error) -> Response {
 
 /// 422 « Code déjà utilisé » (violation UNIQUE sur `document_types.code`).
 fn duplicate_code_response() -> Response {
-    detail_response(StatusCode::UNPROCESSABLE_ENTITY, "Code déjà utilisé".to_string())
+    detail_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "Code déjà utilisé".to_string(),
+    )
 }
 
 /// Lookup `applies_to` d'un type (Task 7 : cohérence kind à l'upload) —
 /// `None` si le type n'existe pas (404 côté appelant).
 pub async fn type_applies_to(pool: &sqlx::PgPool, type_id: &str) -> Option<String> {
-    let row = sqlx::query_as::<_, (String,)>(
-        "SELECT applies_to FROM document_types WHERE id = $1",
-    )
-    .bind(type_id)
-    .fetch_optional(pool)
-    .await;
+    let row = sqlx::query_as::<_, (String,)>("SELECT applies_to FROM document_types WHERE id = $1")
+        .bind(type_id)
+        .fetch_optional(pool)
+        .await;
     match row {
         Ok(Some((applies_to,))) => Some(applies_to),
         _ => None,
@@ -184,9 +185,7 @@ struct TypeInput {
 }
 
 /// absent → None (inchangé) ; null → Some(None) ; valeur → Some(Some(v)).
-fn dual_option_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<serde_json::Value>>, D::Error>
+fn dual_option_value<'de, D>(deserializer: D) -> Result<Option<Option<serde_json::Value>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -409,15 +408,11 @@ fn write_error(context: &str, err: sqlx::Error) -> Response {
 // Handlers
 // ---------------------------------------------------------------------------
 
-async fn list_document_types(
-    State(state): State<Arc<AppState>>,
-    guard: RoleGuard,
-) -> Response {
+async fn list_document_types(State(state): State<Arc<AppState>>, guard: RoleGuard) -> Response {
     // Cloisonnement (Task 3 v2, même habilitation que les documents) :
     // admin/service (bypass) → tout ; habilitations → types « both » +
     // domaines accordés ; aucune → liste vide SANS requête (fail-closed).
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
         if list.is_empty() {
             return Json(json!([])).into_response();
@@ -553,22 +548,31 @@ async fn update_document_type(
     // Durée actuelle (pour détecter le CHANGEMENT → hook recompute) et
     // valeur effective (absent = inchangé) ; domaine courant pour la même
     // sémantique ; meta_schema courant pour la dual_option (Task 1).
-    let current: (Option<i32>, String, Option<serde_json::Value>, Option<String>) =
-        match sqlx::query_as::<
-            _,
-            (Option<i32>, String, Option<serde_json::Value>, Option<String>),
-        >(
-            "SELECT retention_years, domain, meta_schema, preview_key \
+    let current: (
+        Option<i32>,
+        String,
+        Option<serde_json::Value>,
+        Option<String>,
+    ) = match sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            String,
+            Option<serde_json::Value>,
+            Option<String>,
+        ),
+    >(
+        "SELECT retention_years, domain, meta_schema, preview_key \
              FROM document_types WHERE id = $1 AND actif = true",
-        )
-        .bind(&type_id)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some(row)) => row,
-            Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
-            Err(err) => return db_error("Édition lecture type", err),
-        };
+    )
+    .bind(&type_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return detail_response(StatusCode::NOT_FOUND, "Type introuvable".to_string()),
+        Err(err) => return db_error("Édition lecture type", err),
+    };
     let current_retention = current.0;
     let new_retention = input.retention_years.unwrap_or(current_retention);
     let retention_changed = input.retention_years.is_some() && new_retention != current_retention;
@@ -716,12 +720,11 @@ async fn delete_document_type(
             .into_response();
     }
 
-    let done = sqlx::query(
-        "UPDATE document_types SET actif = false WHERE id = $1 AND actif = true",
-    )
-    .bind(&type_id)
-    .execute(&state.pool)
-    .await;
+    let done =
+        sqlx::query("UPDATE document_types SET actif = false WHERE id = $1 AND actif = true")
+            .bind(&type_id)
+            .execute(&state.pool)
+            .await;
     match done {
         Ok(result) if result.rows_affected() == 1 => {
             Json(json!({ "message": "Type désactivé" })).into_response()

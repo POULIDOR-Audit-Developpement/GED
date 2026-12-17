@@ -292,12 +292,15 @@ async fn share_document(
         return db_error("Insertion ft_share", err);
     }
 
-    (StatusCode::CREATED, Json(json!({
-        "share_id": share_id,
-        "transfer_id": transfer_id,
-        "status": "queued",
-    })))
-    .into_response()
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "share_id": share_id,
+            "transfer_id": transfer_id,
+            "status": "queued",
+        })),
+    )
+        .into_response()
 }
 
 /// `Value` → `String` (string telle quelle, nombre sans décimales).
@@ -318,10 +321,7 @@ fn value_to_optional_string(value: &Value) -> Option<String> {
 const FT_TRANSFER_STATUSES: [&str; 4] = ["queued", "sending", "sent", "dead"];
 
 /// Lit la ligne `ft_shares` par id — 404 « Partage introuvable » sinon.
-async fn load_ft_share(
-    pool: &sqlx::PgPool,
-    share_id: &str,
-) -> Result<FtShareRow, Response> {
+async fn load_ft_share(pool: &sqlx::PgPool, share_id: &str) -> Result<FtShareRow, Response> {
     match sqlx::query_as::<_, FtShareRow>(
         "SELECT id, document_id, destination_label, transfer_id, status, shared_by, \
          created_at FROM ft_shares WHERE id = $1",
@@ -439,15 +439,11 @@ async fn refresh_ft_share(
     // ---- 5. Contrat : champ « status » string ∈ enum — absent, non string
     //         ou hors enum = contrat inattendu → 503 SANS toucher la ligne.
     let Some(new_status) = payload.get("status").and_then(Value::as_str) else {
-        error!(
-            "❌ Refresh transfert FT ({transfer_id}) : champ status absent : {payload}"
-        );
+        error!("❌ Refresh transfert FT ({transfer_id}) : champ status absent : {payload}");
         return ft_unavailable();
     };
     if !FT_TRANSFER_STATUSES.contains(&new_status) {
-        error!(
-            "❌ Refresh transfert FT ({transfer_id}) : status inconnu '{new_status}'"
-        );
+        error!("❌ Refresh transfert FT ({transfer_id}) : status inconnu '{new_status}'");
         return ft_unavailable();
     }
 
@@ -511,8 +507,7 @@ async fn list_ft_shares(
     // Cloisonnement (review B, spec §5 « toutes les requêtes ft_shares ») :
     // l'historique de partage d'un document hors habilitations est invisible
     // — `Some([])` → réponse vide SANS requête (miroir des lectures GED).
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
         if list.is_empty() {
             return Json(json!([])).into_response();
@@ -533,8 +528,10 @@ async fn list_ft_shares(
          WHERE ($1::text IS NULL OR f.document_id = $1)"
         .to_string();
     if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
-                      OR d.type_id IS NULL)");
+        sql.push_str(
+            " AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
+                      OR d.type_id IS NULL)",
+        );
     }
     sql.push_str(" ORDER BY f.created_at DESC, f.id DESC");
     let mut rows_q = sqlx::query_as::<_, FtShareRow>(&sql).bind(&query.document_id);
@@ -584,8 +581,7 @@ async fn list_flux(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Res
 
     // Réponse FT passée TELLE QUELLE (statut FT conservé, corps brut,
     // Content-Type FT propagé).
-    let ft_status =
-        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::OK);
+    let ft_status = StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::OK);
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
     let bytes = match response.bytes().await {
         Ok(bytes) => bytes,

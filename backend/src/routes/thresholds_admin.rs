@@ -62,10 +62,7 @@ pub fn thresholds_admin_router(state: Arc<AppState>) -> Router {
 /// `GET /api/thresholds` — `{persons_lookup: "user", …}` : les 4 valeurs
 /// effectives (gate_name des rôles), consommées par le front pour afficher
 /// les actions selon les seuils courants.
-async fn effective_thresholds(
-    State(state): State<Arc<AppState>>,
-    _guard: RoleGuard,
-) -> Response {
+async fn effective_thresholds(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {
     match thresholds::list_thresholds(&state.pool).await {
         Ok(entries) => Json(Value::Object(
             entries

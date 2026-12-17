@@ -70,15 +70,12 @@ async fn ai_status(
     };
     let base = target.base_url.clone();
     let started = Instant::now();
-    let models = match docia::get_models_with_timeout(
-        &state,
-        Duration::from_millis(PROBE_TIMEOUT_MS),
-    )
-    .await
-    {
-        Some(v) => v,
-        None => return Json(down_status(Some(&base))),
-    };
+    let models =
+        match docia::get_models_with_timeout(&state, Duration::from_millis(PROBE_TIMEOUT_MS)).await
+        {
+            Some(v) => v,
+            None => return Json(down_status(Some(&base))),
+        };
     let latency_ms = started.elapsed().as_millis() as u64;
 
     let ollama_ok = models["ollama_ok"].as_bool().unwrap_or(false);
@@ -137,25 +134,24 @@ async fn ai_stats(
     _guard: RoleGuard,
 ) -> Response {
     let pool = &state.pool;
-    let (pending, untyped, total): (i64, i64, i64) =
-        match sqlx::query_as(
-            "SELECT \
+    let (pending, untyped, total): (i64, i64, i64) = match sqlx::query_as(
+        "SELECT \
            COUNT(*) FILTER (WHERE ai_suggested), \
            COUNT(*) FILTER (WHERE type_id IS NULL), \
            COUNT(*) \
          FROM documents WHERE deleted_at IS NULL",
-        )
-        .fetch_one(pool)
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                return detail_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Stats IA indisponibles : {err}"),
-                )
-            }
-        };
+    )
+    .fetch_one(pool)
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return detail_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Stats IA indisponibles : {err}"),
+            )
+        }
+    };
 
     let mut suggested = 0i64;
     let mut accepted = 0i64;

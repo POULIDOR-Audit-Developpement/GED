@@ -267,7 +267,9 @@ pub async fn refresh_identity_suggestions(
             .await?;
     let mut refreshed = 0u64;
     for (suggestion_id, mut result) in rows {
-        let Some(matches) = result.get_mut("matches").and_then(serde_json::Value::as_array_mut)
+        let Some(matches) = result
+            .get_mut("matches")
+            .and_then(serde_json::Value::as_array_mut)
         else {
             continue;
         };
@@ -327,13 +329,12 @@ pub async fn propagate_rename(
     let touched = document_ids.len() as u64;
     for document_id in document_ids {
         let job_id = Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-        )
-        .bind(&job_id)
-        .bind(&document_id)
-        .execute(pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                .bind(&job_id)
+                .bind(&document_id)
+                .execute(pool)
+                .await
         {
             // Best-effort (miroir worker.rs) : le nom est déjà en base
             // (source de vérité), l'échec ne fait que retarder le push

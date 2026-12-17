@@ -67,7 +67,11 @@ pub async fn extract_text(
             // Image : tesseract direct sur le fichier.
             run_capture({
                 let mut command = tokio::process::Command::new("tesseract");
-                command.arg(path).arg("-").arg("-l").arg(&settings.ged_ocr_lang);
+                command
+                    .arg(path)
+                    .arg("-")
+                    .arg("-l")
+                    .arg(&settings.ged_ocr_lang);
                 command
             })
             .await?
@@ -75,11 +79,9 @@ pub async fn extract_text(
         // Office, archives, vidéos… : pas d'extraction v2.
         _ => return Ok(ExtractOutcome::Skipped),
     };
-    Ok(ExtractOutcome::Text(truncate_text(
-        &text,
-        settings.ged_text_max_bytes,
-    )
-    .to_string()))
+    Ok(ExtractOutcome::Text(
+        truncate_text(&text, settings.ged_text_max_bytes).to_string(),
+    ))
 }
 
 /// OCR d'un PDF « scan » : rasterisation `pdftoppm -r {dpi} -png` dans un
@@ -125,7 +127,11 @@ async fn ocr_pdf(path: &Path, settings: &GedSettings) -> Result<String, String> 
     for (_, page) in pages {
         let text = run_capture({
             let mut command = tokio::process::Command::new("tesseract");
-            command.arg(&page).arg("-").arg("-l").arg(&settings.ged_ocr_lang);
+            command
+                .arg(&page)
+                .arg("-")
+                .arg("-l")
+                .arg(&settings.ged_ocr_lang);
             command
         })
         .await?;
@@ -172,7 +178,6 @@ pub fn truncate_text(text: &str, max_bytes: usize) -> &str {
     }
     &text[..end]
 }
-
 
 // Tests unitaires internes (miroir storage.rs)
 // ---------------------------------------------------------------------------
