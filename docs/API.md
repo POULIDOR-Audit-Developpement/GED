@@ -594,6 +594,7 @@ avant tout traitement, même sans type (ne voit rien → ne dépose rien).
 | `date_fin` | string | ❌ | Date ISO `YYYY-MM-DD` |
 | `metadata` | string | ❌ | Objet JSON (règles ci-dessus) |
 | `parent_document_id` | string | ❌ | Parent de version (avenant) |
+| `ai_detect` | string | ❌ | `true` (défaut) \| `false` — opt-out de détection IA pour **le lot entier** (design 2026-12-17) : `false` → ni classification doc-ia, ni métadonnées IA, ni rattachement identité automatiques pour ces documents ; OCR/recherche inchangés ; la relance manuelle « Détecter par l'IA » reste possible. Toute autre valeur → 422 « Champ ai_detect invalide » |
 
 > **Résolution de l'identité (serveur, fail-closed)** : quand `ext_kind`+`ext_id`
 > sont fournis, le serveur les résout **lui-même** par une lecture LOCALE de
@@ -630,7 +631,7 @@ gardé). Un lot 100 % doublon → `items: []` sans erreur.
 |------|------------------------|
 | `403` | « Domaine non habilité » — type hors habilitations (avant toute écriture) |
 | `404` | « Type introuvable » |
-| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue », « Fiche désactivée » (rattachement vers une fiche inactive — follow-ups reviews 02/12), « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité rattachée), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13) |
+| `422` | « Requête multipart invalide », « Aucun fichier reçu », « Trop de fichiers : N (maximum M) », « Fichier trop volumineux : {fichier} (X Mo, maximum Y Mo) », « Date invalide : {champ} », « Metadata invalide : … », « ext_kind et ext_id doivent être fournis ensemble », « Identité inconnue », « Fiche désactivée » (rattachement vers une fiche inactive — follow-ups reviews 02/12), « Type incohérent : « code » ne s'applique pas aux fiches {kind} » (message historique — {kind} = celui de l'identité rattachée), « Type requis : les documents généraux exigent un type « both » », « Document parent indisponible » (message unifié G15 — inexistant OU soft-deleted, pas d'oracle d'existence), « Cycle de versions détecté », « Chemin hors du répertoire de stockage » (confinement, G13), « Champ ai_detect invalide (attendu : true ou false) » (design 2026-12-17) |
 | `500` | « Écriture du document impossible » (rollback fichier best-effort) |
 
 **Exemple avec cURL**

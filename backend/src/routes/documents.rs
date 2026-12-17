@@ -148,8 +148,7 @@ pub async fn recompute_for_type(pool: &sqlx::PgPool, type_id: &str) -> Result<()
 /// taille max × nb fichiers + marge multipart (en-têtes, boundaries) — le
 /// défaut axum (2 Mo) est insuffisant pour 10 × 50 Mo.
 fn write_body_limit(ged: &GedSettings) -> usize {
-    (ged
-        .ged_max_file_size_bytes
+    (ged.ged_max_file_size_bytes
         .saturating_mul(ged.ged_max_files_per_upload as u64) as usize)
         .saturating_add(1_048_576)
 }
@@ -158,7 +157,8 @@ fn write_body_limit(ged: &GedSettings) -> usize {
 /// explicites (Task 7b) : la limite de corps multipart est calculée AU
 /// BUILD depuis `ged` (`ged_max_file_size_bytes` × `ged_max_files_per_
 /// upload` + marge).
-pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
+pub fn documents_router(state: Arc<AppState>, ged: &Arc<GedSettings>) -> Router {
+    // Lecture (user) : liste, stats (compteur SQL — le dashboard), ticker
     // ai-progress (temps réel global — design 2026-12-01-ai-ticker),
     // RECHERCHE à facettes (Task 7, route statique — matchit la priorise
     // sur `/{id}`), détail, versions, suggestions IA (Task 4, design
@@ -386,12 +386,7 @@ pub fn meili_doc_json(row: &DocumentRow, text_content: Option<&str>) -> Value {
 
 /// Statuts de cycle de vie d'un document (v2 — 4 états, contrainte
 /// `documents_status_check` migration 002).
-const DOCUMENT_STATUSES: [&str; 4] = [
-    "brouillon",
-    "en_attente_signature",
-    "actif",
-    "archive",
-];
+const DOCUMENT_STATUSES: [&str; 4] = ["brouillon", "en_attente_signature", "actif", "archive"];
 
 /// Validation metadata (Task 4, spec v2) : objet JSON, profondeur ≤ 3,
 /// clés ≤ 64 caractères, sérialisation ≤ `max_bytes` (config
@@ -424,12 +419,8 @@ pub fn validate_metadata(raw: &str, max_bytes: usize) -> Result<Value, String> {
 /// scalaire = 0) — la racine objet compte pour 1.
 fn metadata_depth(value: &Value) -> usize {
     match value {
-        Value::Object(map) => {
-            1 + map.values().map(metadata_depth).max().unwrap_or(0)
-        }
-        Value::Array(items) => {
-            1 + items.iter().map(metadata_depth).max().unwrap_or(0)
-        }
+        Value::Object(map) => 1 + map.values().map(metadata_depth).max().unwrap_or(0),
+        Value::Array(items) => 1 + items.iter().map(metadata_depth).max().unwrap_or(0),
         _ => 0,
     }
 }
@@ -442,16 +433,10 @@ fn metadata_longest_key(value: &Value) -> usize {
     match value {
         Value::Object(map) => map
             .iter()
-            .map(|(key, child)| {
-                key.chars().count().max(metadata_longest_key(child))
-            })
+            .map(|(key, child)| key.chars().count().max(metadata_longest_key(child)))
             .max()
             .unwrap_or(0),
-        Value::Array(items) => items
-            .iter()
-            .map(metadata_longest_key)
-            .max()
-            .unwrap_or(0),
+        Value::Array(items) => items.iter().map(metadata_longest_key).max().unwrap_or(0),
         _ => 0,
     }
 }
@@ -562,7 +547,11 @@ struct UploadFile {
 /// Digest SHA-256 → hexadécimal minuscule (64 caractères — `CHAR(64)` en
 /// base, même format que [`crate::storage::sha256_hex`]).
 fn finalize_sha256(hasher: Sha256) -> String {
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Stream UNE part `files` vers un fichier temporaire : chunk par chunk
@@ -634,9 +623,7 @@ async fn stream_field_to_temp(
         let max_mo = max_size as f64 / 1_048_576.0;
         return Err(detail_response(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "Fichier trop volumineux : {filename} ({mo:.1} Mo, maximum {max_mo:.0} Mo)"
-            ),
+            format!("Fichier trop volumineux : {filename} ({mo:.1} Mo, maximum {max_mo:.0} Mo)"),
         ));
     }
 
@@ -730,9 +717,7 @@ fn build_per_file_types(
         if parsed.len() != n_files {
             return Err(detail_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                format!(
-                    "type_ids doit contenir autant d'entrées que de fichiers ({n_files})"
-                ),
+                format!("type_ids doit contenir autant d'entrées que de fichiers ({n_files})"),
             ));
         }
         return Ok(parsed);
@@ -865,6 +850,22 @@ async fn upload_documents(
             }
         },
         None => None,
+    };
+
+    // ---- 3bis-2. ai_detect (design 2026-12-17-ged-ia-depot-phase1) :
+    //         opt-out de détection IA pour le LOT ENTIER — défaut "true".
+    //         Parse STRICT : toute autre valeur → 422 avant toute écriture
+    //         (le dépôt ne devine jamais ; temporaires supprimés par drop).
+    let ai_opt_out = match fields.get("ai_detect").map(|s| s.trim()) {
+        None | Some("") => false,
+        Some("false") => true,
+        Some("true") => false,
+        Some(_) => {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Champ ai_detect invalide (attendu : true ou false)".to_string(),
+            );
+        }
     };
 
     // ---- 3ter. Parent de versioning (Task 8 v2, spec §8) : champ
@@ -1010,14 +1011,10 @@ async fn upload_documents(
     // laisse le brut : le 422 « longueur » historique doit survivre).
     if (!conserved_idx.is_empty() || !skipped.is_empty()) && dedup_active {
         if let Some(raw) = fields.get("type_ids") {
-            if let Ok(parsed) =
-                serde_json::from_str::<Vec<Option<String>>>(raw)
-            {
+            if let Ok(parsed) = serde_json::from_str::<Vec<Option<String>>>(raw) {
                 if parsed.len() == all_hashes.len() {
-                    let kept: Vec<Option<String>> = conserved_idx
-                        .iter()
-                        .map(|&i| parsed[i].clone())
-                        .collect();
+                    let kept: Vec<Option<String>> =
+                        conserved_idx.iter().map(|&i| parsed[i].clone()).collect();
                     if let Ok(serialized) = serde_json::to_string(&kept) {
                         fields.insert("type_ids".to_string(), serialized);
                     }
@@ -1096,10 +1093,12 @@ async fn upload_documents(
         (Some(ext_kind), Some(ext_id)) => {
             // Résolveur partagé (Task 2 : extrait du bloc inline Task 6 —
             // même sémantique fail-closed, 422 byte-exacts conservés).
-            Some(match resolve_identity_or_422(&state, ext_kind, ext_id).await {
-                Ok(identity) => identity,
-                Err(response) => return response,
-            })
+            Some(
+                match resolve_identity_or_422(&state, ext_kind, ext_id).await {
+                    Ok(identity) => identity,
+                    Err(response) => return response,
+                },
+            )
         }
         (Some(_), None) | (None, Some(_)) => {
             return detail_response(
@@ -1269,9 +1268,9 @@ async fn upload_documents(
             "INSERT INTO documents (id, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
              type_id, titre, filename, stored_path, \
              mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
-             metadata, parent_document_id) \
+             metadata, parent_document_id, ai_opt_out) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-             $17, $18, $19)",
+             $17, $18, $19, $20)",
         )
         .bind(&doc_id)
         .bind(ext_source)
@@ -1299,6 +1298,9 @@ async fn upload_documents(
         .bind(&uploaded_by)
         .bind(&metadata)
         .bind(&parent_id)
+        // Opt-out IA du lot (design 2026-12-17) : le worker sautera
+        // classify/meta/identity ; extraction + sync inconditionnels.
+        .bind(ai_opt_out)
         .execute(&state.pool)
         .await;
         if let Err(err) = inserted {
@@ -1319,13 +1321,12 @@ async fn upload_documents(
         // en `search_status='pending'` (rattrapable par POST
         // /api/documents/{id}/reindex).
         let job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
-        )
-        .bind(&job_id)
-        .bind(&doc_id)
-        .execute(&state.pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
+                .bind(&job_id)
+                .bind(&doc_id)
+                .execute(&state.pool)
+                .await
         {
             error!("❌ Enqueue job extract ({doc_id}) : {err}");
         }
@@ -1336,12 +1337,10 @@ async fn upload_documents(
     //         upload-bulk) : les documents créés (relecture LEFT JOIN,
     //         ordre de dépôt conservé) + les fichiers ignorés (doublons,
     //         marquage ---- 3ter).
-    let rows = sqlx::query_as::<_, DocumentRow>(&format!(
-        "{SELECT_DOCUMENT} WHERE d.id = ANY($1)"
-    ))
-    .bind(&created_ids)
-    .fetch_all(&state.pool)
-    .await;
+    let rows = sqlx::query_as::<_, DocumentRow>(&format!("{SELECT_DOCUMENT} WHERE d.id = ANY($1)"))
+        .bind(&created_ids)
+        .fetch_all(&state.pool)
+        .await;
     match rows {
         Ok(rows) => {
             let by_id: HashMap<&str, &DocumentRow> =
@@ -1766,8 +1765,8 @@ async fn list_documents_keyset(
             let (micros, id) = keyset_decode_cursor(raw).map_err(|_| invalid_cursor())?;
             // Un i64 de micros déborde rarement (dates plausibles) mais un
             // curseur forgé peut porter n'importe quoi → 422, pas de panic.
-            let created_at = chrono::DateTime::from_timestamp_micros(micros)
-                .ok_or_else(invalid_cursor)?;
+            let created_at =
+                chrono::DateTime::from_timestamp_micros(micros).ok_or_else(invalid_cursor)?;
             let ts_i = next_binding(&mut next_param);
             let id_i = next_binding(&mut next_param);
             let limit_i = next_binding(&mut next_param);
@@ -1831,8 +1830,7 @@ async fn list_documents(
     let filters = ListFilters::from_query(&query);
     // Cloisonnement fail-closed (Task 3 v2) : habilitations en base, bypass
     // admin/service — `Some([])` → page vide sans requête.
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     match list_documents_keyset(
         &state.pool,
         &filters,
@@ -1947,7 +1945,7 @@ async fn ai_progress(
     Query(query): Query<ProgressQuery>,
 ) -> Response {
     let _ = guard.payload(); // auth portée par route_layer — aucun scope métier ici
-    // Ids malformés/inconnus : matchent simplement aucune ligne (jamais de 400).
+                             // Ids malformés/inconnus : matchent simplement aucune ligne (jamais de 400).
     let ids: Vec<String> = query
         .ids
         .as_deref()
@@ -2189,13 +2187,11 @@ async fn enqueue_search_reindex(pool: &sqlx::PgPool, doc_id: &str) -> Result<(),
     .execute(&mut *tx)
     .await?;
     let job_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
-    )
-    .bind(&job_id)
-    .bind(doc_id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
+        .bind(&job_id)
+        .bind(doc_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -2347,12 +2343,12 @@ async fn update_document(
     let new_ext: Option<Option<ResolvedIdentity>> = match (&input.ext_kind, &input.ext_id) {
         (None, None) => None,
         (Some(None), Some(None)) => Some(None),
-        (Some(Some(ext_kind)), Some(Some(ext_id))) => {
-            Some(Some(match resolve_identity_or_422(&state, ext_kind, ext_id).await {
+        (Some(Some(ext_kind)), Some(Some(ext_id))) => Some(Some(
+            match resolve_identity_or_422(&state, ext_kind, ext_id).await {
                 Ok(identity) => identity,
                 Err(response) => return response,
-            }))
-        }
+            },
+        )),
         _ => {
             return detail_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -2406,8 +2402,7 @@ async fn update_document(
             };
         // Task 2 : le kind de la cohérence est celui EFFECTIF après
         // changement d'identité (plus `row.ext_kind`).
-        if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref())
-        {
+        if let Err(response) = check_coherence(&applies_to, &type_code, effective_kind.as_deref()) {
             return response;
         }
 
@@ -2488,7 +2483,11 @@ async fn update_document(
     // Flag IA v1 : TOUTE modification humaine du type (changement ou
     // vidage — `input.type_id` présent) fait tomber `ai_suggested` ;
     // absent = inchangé (miroir `dual_option` du type lui-même).
-    let ai_suggested = if input.type_id.is_some() { false } else { row.ai_suggested };
+    let ai_suggested = if input.type_id.is_some() {
+        false
+    } else {
+        row.ai_suggested
+    };
     // Éviction ciblée `ai_meta_keys` (migration 010, design 2026-11-30) :
     // une édition humaine retire EXACTEMENT les clés qu'elle modifie
     // (dual_option : champ ABSENT = inchangé = aucune clé touchée ; valeur
@@ -2595,12 +2594,11 @@ async fn update_document(
     // le rattachement RÉUSSIT quand même (le rattachement reste la source de
     // vérité ; la ligne est en CASCADE sur le document).
     if matches!(&new_ext, Some(Some(_))) {
-        if let Err(err) = sqlx::query(
-            "DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'",
-        )
-        .bind(&doc_id)
-        .execute(&state.pool)
-        .await
+        if let Err(err) =
+            sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = 'identity'")
+                .bind(&doc_id)
+                .execute(&state.pool)
+                .await
         {
             warn!("⚠️ Purge suggestion identity ({doc_id}) : {err}");
         }
@@ -2638,10 +2636,7 @@ async fn update_document(
     // valeur resterait STALE sur l'ancienne durée). Un PUT titre/notes/
     // metadata/status/retention_until seul n'écrase JAMAIS la prolongation
     // manuelle.
-    if date_debut != row.date_debut
-        || date_fin != row.date_fin
-        || new_type_id != row.type_id
-    {
+    if date_debut != row.date_debut || date_fin != row.date_fin || new_type_id != row.type_id {
         if let Err(err) = recompute_for_document(&state.pool, &doc_id).await {
             error!("❌ Recalcul rétention après PUT ({doc_id}) : {err}");
         }
@@ -2671,25 +2666,22 @@ async fn update_document(
     // à la main » restait introuvable jusqu'au prochain reindex.
     if titre_changed || date_debut_changed || date_fin_changed || metadata_changed {
         let sync_job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-        )
-        .bind(&sync_job_id)
-        .bind(&doc_id)
-        .execute(&state.pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                .bind(&sync_job_id)
+                .bind(&doc_id)
+                .execute(&state.pool)
+                .await
         {
             error!("❌ Enqueue sync après PUT ({doc_id}) : {err}");
         }
     }
 
     // 200 = DocumentItem à jour (relecture JOIN).
-    match sqlx::query_as::<_, DocumentRow>(&format!(
-        "{SELECT_DOCUMENT} WHERE d.id = $1"
-    ))
-    .bind(&doc_id)
-    .fetch_optional(&state.pool)
-    .await
+    match sqlx::query_as::<_, DocumentRow>(&format!("{SELECT_DOCUMENT} WHERE d.id = $1"))
+        .bind(&doc_id)
+        .fetch_optional(&state.pool)
+        .await
     {
         Ok(Some(row)) => Json(document_item_json(&row)).into_response(),
         Ok(None) => document_not_found(),
@@ -2779,12 +2771,10 @@ async fn patch_status(
         Err(err) => return db_error("Changement statut", err),
     }
 
-    match sqlx::query_as::<_, DocumentRow>(&format!(
-        "{SELECT_DOCUMENT} WHERE d.id = $1"
-    ))
-    .bind(&doc_id)
-    .fetch_optional(&state.pool)
-    .await
+    match sqlx::query_as::<_, DocumentRow>(&format!("{SELECT_DOCUMENT} WHERE d.id = $1"))
+        .bind(&doc_id)
+        .fetch_optional(&state.pool)
+        .await
     {
         Ok(Some(row)) => Json(document_item_json(&row)).into_response(),
         Ok(None) => document_not_found(),
@@ -2889,7 +2879,9 @@ fn meili_quote(value: &str) -> String {
 /// spike 27/11 : mapping direct validé contre Meili v1.13.3, _formatted
 /// suit même sans retrieve.
 fn attach_snippet(hit: &mut Value) {
-    let Some(obj) = hit.as_object_mut() else { return };
+    let Some(obj) = hit.as_object_mut() else {
+        return;
+    };
     let snippet = obj
         .get("_formatted")
         .and_then(|formatted| formatted.get("text_content"))
@@ -2920,8 +2912,7 @@ async fn search_documents(
     // INJECTÉ SERVEUR (jamais pris dans la query, clause miroir SQL avec
     // les types « both » toujours visibles) ; `Some([])` → réponse vide
     // DIRECTE, sans appel Meili (ruling 5, cohérence fail-closed B).
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
         if list.is_empty() {
             return Json(json!({
@@ -3043,15 +3034,13 @@ async fn search_documents(
             warn!("⚠️ Recherche Meili indisponible — repli SQL dégradé : {err}");
             let type_id = match query.type_code.as_deref().filter(|c| !c.is_empty()) {
                 Some(code) => {
-                    sqlx::query_as::<_, (String,)>(
-                        "SELECT id FROM document_types WHERE code = $1",
-                    )
-                    .bind(code)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(id,)| id)
+                    sqlx::query_as::<_, (String,)>("SELECT id FROM document_types WHERE code = $1")
+                        .bind(code)
+                        .fetch_optional(&state.pool)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(id,)| id)
                 }
                 None => None,
             };
@@ -3129,23 +3118,20 @@ async fn document_detail(
     // en base (source de vérité, spec v2 §7). Un échec DB de la lecture
     // d'aperçu ne dégrade PAS la réponse 200 du détail — mais il est
     // LOGGÉ (G7) : le `ok()` silencieux masquait une panne SQL réelle.
-    let preview: Option<String> =
-        match sqlx::query_as::<_, (Option<String>,)>(
-            "SELECT text_content FROM documents WHERE id = $1",
-        )
-        .bind(&doc_id)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((text,))) => {
-                text.map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect())
-            }
-            Ok(None) => None,
-            Err(err) => {
-                warn!("⚠️ Aperçu text_content ({doc_id}) illisible : {err}");
-                None
-            }
-        };
+    let preview: Option<String> = match sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT text_content FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some((text,))) => text.map(|text| text.chars().take(TEXT_PREVIEW_CHARS).collect()),
+        Ok(None) => None,
+        Err(err) => {
+            warn!("⚠️ Aperçu text_content ({doc_id}) illisible : {err}");
+            None
+        }
+    };
     item["text_content"] = json!(preview);
     Json(item).into_response()
 }
@@ -3257,22 +3243,18 @@ async fn delete_document_suggestion(
         return response;
     }
 
-    let deleted =
-        sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
-            .bind(&doc_id)
-            .bind(&kind)
-            .execute(&state.pool)
-            .await;
+    let deleted = sqlx::query("DELETE FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
+        .bind(&doc_id)
+        .bind(&kind)
+        .execute(&state.pool)
+        .await;
     match deleted {
         // `> 0` (pas `== 1`) : ai_suggestions n'a PAS de
         // UNIQUE(document_id, kind) (PK = id seulement) — si deux lignes
         // existent (théorique), les deux sont supprimées et le contrat reste
         // honnête : 204 dès qu'au moins une ligne a disparu, 404 sinon.
         Ok(result) if result.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => detail_response(
-            StatusCode::NOT_FOUND,
-            "Suggestion introuvable".to_string(),
-        ),
+        Ok(_) => detail_response(StatusCode::NOT_FOUND, "Suggestion introuvable".to_string()),
         Err(err) => db_error("Suppression suggestion", err),
     }
 }
@@ -3316,8 +3298,7 @@ async fn document_versions(
 
     // Cloisonnement fail-closed (Task 3 v2) : Some([]) → chaîne vide SANS
     // requête (la garde ci-dessus aurait déjà répondu 403 — ceinture).
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
         if list.is_empty() {
             return Json(json!({ "items": [], "root_id": Value::Null })).into_response();
@@ -3368,8 +3349,10 @@ async fn document_versions(
     if domains.is_some() {
         // Design 2026-11-29 : un document SANS type est visible par tous
         // (`OR d.type_id IS NULL`, équivalent « both »).
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($3::text[]) \
-                      OR d.type_id IS NULL)");
+        sql.push_str(
+            " AND (t.domain = 'both' OR t.domain = ANY($3::text[]) \
+                      OR d.type_id IS NULL)",
+        );
     }
     sql.push_str(" ORDER BY d.created_at ASC, d.id ASC");
     let mut query = sqlx::query_as::<_, DocumentRow>(&sql)
@@ -3453,13 +3436,12 @@ async fn reindex_document(
         Err(err) => return db_error("Réindexation document", err),
     }
     let job_id = uuid::Uuid::new_v4().to_string();
-    if let Err(err) = sqlx::query(
-        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')",
-    )
-    .bind(&job_id)
-    .bind(&doc_id)
-    .execute(&mut *tx)
-    .await
+    if let Err(err) =
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'extract')")
+            .bind(&job_id)
+            .bind(&doc_id)
+            .execute(&mut *tx)
+            .await
     {
         return db_error("Enqueue réindexation", err);
     }
@@ -3517,13 +3499,12 @@ async fn analyze_document(
     let identity_enqueued = ged.ged_identity_match && row.ext_id.is_none();
     if identity_enqueued {
         let identity_job_id = uuid::Uuid::new_v4().to_string();
-        let enqueued = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
-        )
-        .bind(&identity_job_id)
-        .bind(&doc_id)
-        .execute(&state.pool)
-        .await;
+        let enqueued =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')")
+                .bind(&identity_job_id)
+                .bind(&doc_id)
+                .execute(&state.pool)
+                .await;
         if let Err(err) = enqueued {
             return db_error("Enqueue détection identité", err);
         }
@@ -3552,16 +3533,18 @@ async fn analyze_document(
     // DÉJÀ typé → `meta` SEULEMENT — jamais de re-classification, les types
     // posés par un humain restent inviolables (garde v1 : classify_document
     // refuse tout document typé).
-    let mode = if row.type_id.is_none() { "classify" } else { "meta" };
+    let mode = if row.type_id.is_none() {
+        "classify"
+    } else {
+        "meta"
+    };
     let job_id = uuid::Uuid::new_v4().to_string();
-    let inserted = sqlx::query(
-        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, $3)",
-    )
-    .bind(&job_id)
-    .bind(&doc_id)
-    .bind(mode)
-    .execute(&state.pool)
-    .await;
+    let inserted = sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, $3)")
+        .bind(&job_id)
+        .bind(&doc_id)
+        .bind(mode)
+        .execute(&state.pool)
+        .await;
     match inserted {
         Ok(_) => {}
         Err(err) => return db_error("Enqueue analyse IA", err),
