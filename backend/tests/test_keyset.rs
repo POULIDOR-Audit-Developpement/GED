@@ -67,7 +67,11 @@ impl Ctx {
 
 /// INSERT direct d'un document actif à `created_at` EXACT (backdaté par
 /// l'appelant) — retourne l'id.
-async fn insert_doc_at(ctx: &Ctx, type_id: &str, created_at: chrono::DateTime<chrono::Utc>) -> String {
+async fn insert_doc_at(
+    ctx: &Ctx,
+    type_id: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> String {
     let id = uuid::Uuid::new_v4().to_string();
     sqlx::query(
         "INSERT INTO documents (id, type_id, titre, filename, stored_path, mime_type, \
@@ -224,7 +228,11 @@ async fn keyset_pages_no_gap_no_overlap() {
     }
 
     let (sizes, seen) = walk_pages(&ctx, "?page_size=10").await;
-    assert_eq!(sizes, vec![10, 10, 5], "fenêtrage exact 10/10/5 : {sizes:?}");
+    assert_eq!(
+        sizes,
+        vec![10, 10, 5],
+        "fenêtrage exact 10/10/5 : {sizes:?}"
+    );
     assert_eq!(seen, expected, "union ordonnée = les 25 ids : {seen:?}");
     let unique: std::collections::HashSet<&String> = seen.iter().collect();
     assert_eq!(unique.len(), seen.len(), "aucun recouvrement entre pages");
@@ -248,10 +256,16 @@ async fn keyset_has_more_false_at_end() {
     // page 1 (10) → page 2 (10) → page 3 (5).
     let (_, body) = list(&ctx, "?page_size=10").await;
     assert_eq!(body["has_more"], true, "page 1 : {body}");
-    let cursor = body["next_cursor"].as_str().expect("cursor page 1").to_string();
+    let cursor = body["next_cursor"]
+        .as_str()
+        .expect("cursor page 1")
+        .to_string();
     let (_, body) = list(&ctx, &format!("?page_size=10&cursor={cursor}")).await;
     assert_eq!(body["has_more"], true, "page 2 : {body}");
-    let cursor = body["next_cursor"].as_str().expect("cursor page 2").to_string();
+    let cursor = body["next_cursor"]
+        .as_str()
+        .expect("cursor page 2")
+        .to_string();
     let (status, body) = list(&ctx, &format!("?page_size=10&cursor={cursor}")).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["has_more"], false, "page 3 : {body}");
@@ -287,7 +301,11 @@ async fn keyset_stable_tiebreaker() {
     let cursor = body["next_cursor"].as_str().expect("cursor").to_string();
     let (_, body) = list(&ctx, &format!("?page_size=2&cursor={cursor}")).await;
     let page2 = ids(&body);
-    assert_eq!(page2, vec![same_ids[2].clone()], "dernier id en page 2 : {body}");
+    assert_eq!(
+        page2,
+        vec![same_ids[2].clone()],
+        "dernier id en page 2 : {body}"
+    );
     assert_eq!(body["has_more"], false, "{body}");
 
     let mut union = page1.clone();
@@ -322,7 +340,10 @@ async fn keyset_with_filters() {
 
     let (sizes, seen) = walk_pages(&ctx, &format!("?type_id={SEED_CONTRAT}&page_size=2")).await;
     assert_eq!(sizes, vec![2, 1], "2 pages de fenêtrage filtré : {sizes:?}");
-    assert_eq!(seen, contrats, "fenêtre filtrée : uniquement les contrats : {seen:?}");
+    assert_eq!(
+        seen, contrats,
+        "fenêtre filtrée : uniquement les contrats : {seen:?}"
+    );
 
     ctx.teardown().await;
 }
@@ -467,21 +488,48 @@ async fn keyset_traverses_pages_with_ext_id_filter() {
     // tri attendu (created_at DESC).
     let mut expected: Vec<String> = Vec::new();
     for i in 1..=6i64 {
-        let type_id = if i % 2 == 0 { SEED_CONTRAT } else { rh_type.as_str() };
+        let type_id = if i % 2 == 0 {
+            SEED_CONTRAT
+        } else {
+            rh_type.as_str()
+        };
         expected.push(
-            insert_ext_doc_at(&ctx, type_id, "client", "fiche-1", now - chrono::Duration::minutes(i))
-                .await,
+            insert_ext_doc_at(
+                &ctx,
+                type_id,
+                "client",
+                "fiche-1",
+                now - chrono::Duration::minutes(i),
+            )
+            .await,
         );
     }
     // 2 documents d'une AUTRE personne : jamais dans la fenêtre filtrée.
-    insert_ext_doc_at(&ctx, SEED_CONTRAT, "client", "fiche-2", now - chrono::Duration::minutes(7)).await;
-    insert_ext_doc_at(&ctx, SEED_CONTRAT, "client", "fiche-2", now - chrono::Duration::minutes(8)).await;
+    insert_ext_doc_at(
+        &ctx,
+        SEED_CONTRAT,
+        "client",
+        "fiche-2",
+        now - chrono::Duration::minutes(7),
+    )
+    .await;
+    insert_ext_doc_at(
+        &ctx,
+        SEED_CONTRAT,
+        "client",
+        "fiche-2",
+        now - chrono::Duration::minutes(8),
+    )
+    .await;
 
     // Traversée complète : 3 pages de 2, aucune perte, aucun doublon,
     // total = 6 — uniquement la fiche-1.
     let (sizes, seen) = walk_pages(&ctx, "?ext_id=fiche-1&ext_kind=client&page_size=2").await;
     assert_eq!(sizes, vec![2, 2, 2], "3 pages pleines : {sizes:?}");
-    assert_eq!(seen, expected, "union ordonnée = les 6 ids de la fiche : {seen:?}");
+    assert_eq!(
+        seen, expected,
+        "union ordonnée = les 6 ids de la fiche : {seen:?}"
+    );
     let unique: std::collections::HashSet<&String> = seen.iter().collect();
     assert_eq!(unique.len(), 6, "aucun doublon entre pages");
     assert_eq!(

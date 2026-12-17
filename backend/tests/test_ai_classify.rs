@@ -1197,3 +1197,112 @@ async fn extract_opt_out_skips_docia_pipeline() {
 
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Task 4 — pivot au premier échec d'extraction (design 2026-12-17 :
+// zéro retry — « next au premier fail ») : PDF illisible pour pdftotext →
+// BASCULE immédiate vers doc-ia (il fait sa propre extraction OCR/vision)
+// au lieu du court-circuit historique.
+// ---------------------------------------------------------------------------
+
+/// PDF tronqué (pas de trailer) — le mode de panne réel des 9 documents
+/// prod du 13-16/12 : `pdftotext` code 1 « Couldn't find trailer ».
+fn corrupt_pdf() -> Vec<u8> {
+    b"%PDF-1.4 factice sans trailer".to_vec()
+}
+
+/// Pivot complet : extraction échoue UNE fois → job `extract` state='error',
+/// document `search_status='failed'`, classification doc-ia applique le
+/// type (+ ai_suggested, event suggested), `meta` ET `sync` enfilés,
+/// `identity` ABSENT (pas de texte local). Une seule exécution (pas de
+/// re-queue).
+#[tokio::test]
+async fn extract_failure_pivots_to_docia_and_completes_chain() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), corrupt_pdf())
+        .expect("écriture upload corrompu");
+    mount_docia_post(&ctx.ai_server, "p1").await;
+    mount_docia_result(&ctx.ai_server, "p1", "done", Some("facture")).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract claimé");
+
+    let (state, attempts, last_error): (String, i32, Option<String>) = sqlx::query_as(
+        "SELECT state, attempts, last_error FROM jobs WHERE document_id = $1 \
+         AND job_type = 'extract'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("job extract lu");
+    assert_eq!(state, "error", "échec direct SANS re-queue (zéro retry)");
+    assert_eq!(attempts, 1, "une seule tentative consommée");
+    assert!(last_error.is_some(), "last_error tracé");
+
+    let (search_status, type_id, ai_suggested): (String, Option<String>, bool) =
+        sqlx::query_as("SELECT search_status, type_id, ai_suggested FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert_eq!(
+        search_status, "failed",
+        "extraction locale en échec : {search_status}"
+    );
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "type posé PAR L'IA");
+    assert!(ai_suggested, "badge ai_suggested");
+
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM ai_events WHERE document_id = $1")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("events lus");
+    assert!(
+        events.contains(&"suggested".to_string()),
+        "event suggested : {events:?}"
+    );
+
+    let mut autres = sqlx::query_scalar::<_, String>(
+        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs lus");
+    autres.sort();
+    assert!(autres.contains(&"extract".to_string()));
+    assert!(
+        autres.contains(&"meta".to_string()),
+        "meta en cascade : {autres:?}"
+    );
+    assert!(
+        autres.contains(&"sync".to_string()),
+        "sync enfilé : {autres:?}"
+    );
+    assert!(
+        !autres.contains(&"identity".to_string()),
+        "identity ABSENT (pas de texte local) : {autres:?}"
+    );
+
+    assert_eq!(
+        docia_calls(&ctx.ai_server).await,
+        1,
+        "UNE SEULE analyse doc-ia (envoi unique)"
+    );
+
+    // Zéro retry : aucun job `extract` re-queué (le pivot est terminal) ;
+    // le job `meta` en cascade, lui, reste à traiter — c'est le design.
+    let extracts_pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'extract' \
+         AND state IN ('pending','running')",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs extract lus");
+    assert_eq!(extracts_pending, 0, "aucun re-try extract (zéro retry)");
+
+    ctx.teardown().await;
+}

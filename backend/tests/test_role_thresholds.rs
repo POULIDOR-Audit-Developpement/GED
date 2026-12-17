@@ -204,7 +204,12 @@ async fn defaults_seeded() {
         .collect();
     assert_eq!(
         keys,
-        vec!["persons_lookup", "documents_upload", "documents_edit", "persons_crud"],
+        vec![
+            "persons_lookup",
+            "documents_upload",
+            "documents_edit",
+            "persons_crud"
+        ],
         "les 4 clés épinglées : {keys:?}"
     );
 
@@ -300,10 +305,12 @@ async fn service_account_bypasses_thresholds() {
 async fn threshold_change_applies_immediately() {
     let Some(ctx) = mount().await else { return };
     // Fiche pour que le lookup ait un résultat à renvoyer au viewer.
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'MARTIN', 'Claire')")
-        .execute(&ctx.state.pool)
-        .await
-        .expect("seed persons");
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'MARTIN', 'Claire')",
+    )
+    .execute(&ctx.state.pool)
+    .await
+    .expect("seed persons");
 
     // Défaut lookup=user : viewer → 403 dynamique byte-exact (format
     // auth.rs:1119 répliqué — « Requis: user » = le SEUIL, pas le
@@ -596,7 +603,7 @@ async fn delete_stays_manager_regardless() {
             &format!("/api/documents/{doc_id}/analyze"),
             Some(&ctx.user),
             None,
-        )
+        ),
     )
     .await;
     assert_eq!(status, 403, "analyze reste MANAGER");
@@ -609,7 +616,7 @@ async fn delete_stays_manager_regardless() {
             &format!("/api/documents/{doc_id}/reindex"),
             Some(&ctx.user),
             None,
-        )
+        ),
     )
     .await;
     assert_eq!(status, 403, "reindex reste MANAGER");
@@ -643,7 +650,10 @@ async fn admin_api_validation() {
     // Rôle inconnu → 422 (jamais d'élévation silencieuse).
     let (status, body) = set_threshold(&ctx, "persons_lookup", "bogus").await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"], "Rôle invalide : viewer, user, manager ou admin attendu", "{body}");
+    assert_eq!(
+        body["detail"], "Rôle invalide : viewer, user, manager ou admin attendu",
+        "{body}"
+    );
 
     // Non-admin (user) sur PUT → 403 byte-exact hub-client (route_layer
     // ADMIN inchangée).

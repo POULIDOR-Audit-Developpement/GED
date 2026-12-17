@@ -123,7 +123,16 @@ async fn detail_visible_to_authorized_user() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["actif", "createdAt", "dossierRef", "id", "kind", "nom", "prenom", "updatedAt"],
+        vec![
+            "actif",
+            "createdAt",
+            "dossierRef",
+            "id",
+            "kind",
+            "nom",
+            "prenom",
+            "updatedAt"
+        ],
         "shape fiche sans notes : {body}"
     );
     assert_eq!(body["id"], id);
@@ -139,8 +148,7 @@ async fn detail_visible_to_authorized_user() {
     let obj = body.as_object().expect("objet fiche");
     assert!(obj.contains_key("notes"), "manager voit notes : {body}");
     assert_eq!(
-        body["notes"],
-        "Note sensible : bilan social interne",
+        body["notes"], "Note sensible : bilan social interne",
         "notes visibles au manager : {body}"
     );
     assert_eq!(obj.len(), 9, "shape fiche complète : {body}");

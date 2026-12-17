@@ -32,7 +32,10 @@ fn ged_upload_limits_from_env_and_defaults() {
     std::env::set_var("GED_MAX_FILES_PER_UPLOAD", "3");
     let ged = GedSettings::from_env();
     assert_eq!(ged.ged_max_file_size_bytes, 1024, "taille max lue de l'env");
-    assert_eq!(ged.ged_max_files_per_upload, 3, "nb fichiers max lu de l'env");
+    assert_eq!(
+        ged.ged_max_files_per_upload, 3,
+        "nb fichiers max lu de l'env"
+    );
 
     // 2. Env retirée → défauts socle GED (50 Mo / 10 fichiers).
     std::env::remove_var("GED_MAX_FILE_SIZE_BYTES");
@@ -42,7 +45,10 @@ fn ged_upload_limits_from_env_and_defaults() {
         ged.ged_max_file_size_bytes, 52_428_800,
         "défaut 50 Mo (spec §5)"
     );
-    assert_eq!(ged.ged_max_files_per_upload, 1000, "défaut 1000 fichiers (dépôt en masse)");
+    assert_eq!(
+        ged.ged_max_files_per_upload, 1000,
+        "défaut 1000 fichiers (dépôt en masse)"
+    );
 }
 
 /// GED v2 (plan 2026-11-22, Task 1) : extras worker/OCR/rétention + Meili

@@ -36,8 +36,14 @@ fn sanitize_strips_separators_and_traversal() {
     assert!(!s.is_empty(), "jamais vide : {s:?}");
 
     let backslash = sanitize_filename("..\\..\\win.ini");
-    assert!(!backslash.contains('\\'), "backslash remplacé : {backslash:?}");
-    assert!(!backslash.contains(".."), "jamais de remontée : {backslash:?}");
+    assert!(
+        !backslash.contains('\\'),
+        "backslash remplacé : {backslash:?}"
+    );
+    assert!(
+        !backslash.contains(".."),
+        "jamais de remontée : {backslash:?}"
+    );
 }
 
 #[test]
@@ -56,11 +62,18 @@ fn sanitize_keeps_readable_name() {
 #[test]
 fn sanitize_empty_or_degenerate_becomes_document() {
     assert_eq!(sanitize_filename(""), "document", "vide → fallback");
-    assert_eq!(sanitize_filename("   "), "document", "espaces seuls → fallback");
+    assert_eq!(
+        sanitize_filename("   "),
+        "document",
+        "espaces seuls → fallback"
+    );
     let dots = sanitize_filename("..");
     assert!(!dots.contains(".."), "jamais de remontée : {dots:?}");
     let slashes = sanitize_filename("///");
-    assert!(!slashes.contains('/'), "séparateurs remplacés : {slashes:?}");
+    assert!(
+        !slashes.contains('/'),
+        "séparateurs remplacés : {slashes:?}"
+    );
     assert!(!slashes.is_empty(), "jamais vide : {slashes:?}");
 }
 
@@ -86,7 +99,11 @@ fn safe_extension_lowercase_filtered_and_fallback() {
         "minuscule, ponctuation ignorée (partie après le dernier point)"
     );
     assert_eq!(safe_extension(".hidden"), "bin", "dotfile → fallback bin");
-    assert_eq!(safe_extension("arch.tar.gz"), "gz", "dernier point uniquement");
+    assert_eq!(
+        safe_extension("arch.tar.gz"),
+        "gz",
+        "dernier point uniquement"
+    );
 
     // Sans point / point final / extension non alnum → fallback "bin".
     assert_eq!(safe_extension("sans_extension"), "bin", "aucun point → bin");
@@ -94,8 +111,16 @@ fn safe_extension_lowercase_filtered_and_fallback() {
     assert_eq!(safe_extension(""), "bin", "vide → bin");
 
     // Filtrage : seuls [a-z0-9] survivent (après minuscule).
-    assert_eq!(safe_extension("photo.JP#G"), "jpg", "caractères hostiles filtrés");
-    assert_eq!(safe_extension("rapport.final..PDF"), "pdf", "dernier point gagne");
+    assert_eq!(
+        safe_extension("photo.JP#G"),
+        "jpg",
+        "caractères hostiles filtrés"
+    );
+    assert_eq!(
+        safe_extension("rapport.final..PDF"),
+        "pdf",
+        "dernier point gagne"
+    );
 
     // Trop longue (> 8 caractères utiles) → fallback "bin".
     assert_eq!(
@@ -103,7 +128,11 @@ fn safe_extension_lowercase_filtered_and_fallback() {
         "bin",
         "> 8 caractères → bin"
     );
-    assert_eq!(safe_extension("doc.a1b2c3d4"), "a1b2c3d4", "8 caractères exactement");
+    assert_eq!(
+        safe_extension("doc.a1b2c3d4"),
+        "a1b2c3d4",
+        "8 caractères exactement"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -204,19 +233,30 @@ fn build_stored_path_shape_uuid_pure() {
     .expect("chemin valide");
     assert_eq!(
         path,
-        base.join("client").join("p-1").join("contrat").join("2026").join("01").join("d-1.pdf"),
+        base.join("client")
+            .join("p-1")
+            .join("contrat")
+            .join("2026")
+            .join("01")
+            .join("d-1.pdf"),
         "MM zéro-paddé : {path:?}"
     );
 
     // Toujours sous la base, chemin relatif propre (jamais de `..`).
     let relative = path.strip_prefix(&base).expect("toujours sous la base");
     let relative = relative.to_string_lossy();
-    assert!(!relative.contains(".."), "jamais de remontée : {relative:?}");
+    assert!(
+        !relative.contains(".."),
+        "jamais de remontée : {relative:?}"
+    );
     assert!(
         relative.starts_with("client/p-1/contrat/2026/01/"),
         "arborescence serveur respectée : {relative:?}"
     );
-    assert!(Path::new(&*relative).is_relative(), "chemin relatif à la base");
+    assert!(
+        Path::new(&*relative).is_relative(),
+        "chemin relatif à la base"
+    );
 }
 
 // ---------------------------------------------------------------------------

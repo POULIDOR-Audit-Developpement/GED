@@ -140,12 +140,7 @@ async fn upload_one(
     bytes: &[u8],
 ) -> (axum::http::StatusCode, Value) {
     let parts: Vec<common::MpPart> = vec![
-        file_part(
-            "files",
-            filename,
-            "application/pdf",
-            bytes.to_vec(),
-        ),
+        file_part("files", filename, "application/pdf", bytes.to_vec()),
         text_part("type_id", type_id),
     ];
     serve(
@@ -319,12 +314,16 @@ async fn user_without_domains_sees_nothing() {
     // DEUX sémantiques (review B : Some([]) = ne voit RIEN, même « both »).
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (status, body) =
-        upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"c").await;
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, body) = upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
-    let contrat_doc_id =
-        body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let contrat_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let nobody = ctx.token_for("u-x", "user");
     let (status, list) = serve(
@@ -442,17 +441,31 @@ async fn rh_cannot_see_medicosocial() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let contrat_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let contrat_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"m").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Doc Social DANS la fenêtre échéances (date_fin < today+30) :
     // sans cloisonnement il remonterait dans /api/deadlines pour u-rh.
     let parts = [
-        file_part("files", "med-echeance.pdf", "application/pdf", b"me".to_vec()),
+        file_part(
+            "files",
+            "med-echeance.pdf",
+            "application/pdf",
+            b"me".to_vec(),
+        ),
         text_part("type_id", &med_id),
-        text_part("date_fin", &(chrono::Utc::now().date_naive() + chrono::Duration::days(10)).to_string()),
+        text_part(
+            "date_fin",
+            &(chrono::Utc::now().date_naive() + chrono::Duration::days(10)).to_string(),
+        ),
     ];
     let (status, body) = serve(
         ctx.router.clone(),
@@ -663,15 +676,24 @@ async fn list_filters_domain_and_ext_kind() {
     // cloisonnement au dépôt, le test cible la LECTURE).
     let (status, body) = upload_one(&ctx, &ctx.admin, SEED_CONTRAT, "both.pdf", b"a").await;
     assert_eq!(status, 201, "{body}");
-    let both_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let both_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     attach_ext(&ctx, &both_id, "client", "101").await;
     let (status, body) = upload_one(&ctx, &ctx.admin, &rh_id, "rh.pdf", b"b").await;
     assert_eq!(status, 201, "{body}");
-    let rh_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let rh_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     attach_ext(&ctx, &rh_doc_id, "salarie", "202").await;
     let (status, body) = upload_one(&ctx, &ctx.admin, &med_id, "med.pdf", b"c").await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     attach_ext(&ctx, &med_doc_id, "client", "103").await;
 
     let rh = ctx.token_for("u-rh", "user");
@@ -704,12 +726,7 @@ async fn list_filters_domain_and_ext_kind() {
     // fail-closed) ; en admin (bypass) → le doc Social seul.
     let (_, body) = serve(
         ctx.router.clone(),
-        request(
-            "GET",
-            "/api/documents?domain=medicosocial",
-            Some(&rh),
-            None,
-        ),
+        request("GET", "/api/documents?domain=medicosocial", Some(&rh), None),
     )
     .await;
     assert_eq!(list_len(&body), 0, "intersection habilitation : {body}");
@@ -730,24 +747,14 @@ async fn list_filters_domain_and_ext_kind() {
     // ext_kind=client en u-rh → le contrat (le Social est masqué).
     let (_, body) = serve(
         ctx.router.clone(),
-        request(
-            "GET",
-            "/api/documents?ext_kind=salarie",
-            Some(&rh),
-            None,
-        ),
+        request("GET", "/api/documents?ext_kind=salarie", Some(&rh), None),
     )
     .await;
     assert_eq!(list_len(&body), 1, "{body}");
     assert_eq!(body["items"][0]["id"], rh_doc_id, "{body}");
     let (_, body) = serve(
         ctx.router.clone(),
-        request(
-            "GET",
-            "/api/documents?ext_kind=client",
-            Some(&rh),
-            None,
-        ),
+        request("GET", "/api/documents?ext_kind=client", Some(&rh), None),
     )
     .await;
     assert_eq!(list_len(&body), 1, "{body}");
@@ -775,12 +782,7 @@ async fn list_filters_domain_and_ext_kind() {
     assert!(body["detail"].is_string(), "{body}");
     let (status, body) = serve(
         ctx.router.clone(),
-        request(
-            "GET",
-            "/api/documents?ext_kind=bogus",
-            Some(&rh),
-            None,
-        ),
+        request("GET", "/api/documents?ext_kind=bogus", Some(&rh), None),
     )
     .await;
     assert_eq!(status, 422, "{body}");

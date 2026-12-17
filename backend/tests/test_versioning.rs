@@ -188,10 +188,20 @@ async fn avenant_chained_to_contrat() {
     let Some(ctx) = mount().await else { return };
 
     // 1. Upload du contrat (racine, sans parent) → 201.
-    let (status, body) =
-        upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "contrat.pdf", b"contrat-v1", None).await;
+    let (status, body) = upload_doc(
+        &ctx,
+        &ctx.manager,
+        SEED_CONTRAT,
+        "contrat.pdf",
+        b"contrat-v1",
+        None,
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
-    let contrat_id = body["items"][0]["id"].as_str().expect("id contrat").to_string();
+    let contrat_id = body["items"][0]["id"]
+        .as_str()
+        .expect("id contrat")
+        .to_string();
 
     // Timestamps DISTINCTS garantis (tri created_at ASC déterministe).
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -207,7 +217,10 @@ async fn avenant_chained_to_contrat() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let avenant_id = body["items"][0]["id"].as_str().expect("id avenant").to_string();
+    let avenant_id = body["items"][0]["id"]
+        .as_str()
+        .expect("id avenant")
+        .to_string();
     assert!(
         body[0].get("stored_path").is_none(),
         "stored_path jamais exposé : {body}"
@@ -220,8 +233,16 @@ async fn avenant_chained_to_contrat() {
     let items = body["items"].as_array().expect("items tableau");
     assert_eq!(items.len(), 2, "{body}");
     assert_eq!(body["root_id"], json!(contrat_id), "{body}");
-    assert_eq!(items[0]["id"], json!(contrat_id), "item 1 = contrat : {body}");
-    assert_eq!(items[1]["id"], json!(avenant_id), "item 2 = avenant : {body}");
+    assert_eq!(
+        items[0]["id"],
+        json!(contrat_id),
+        "item 1 = contrat : {body}"
+    );
+    assert_eq!(
+        items[1]["id"],
+        json!(avenant_id),
+        "item 2 = avenant : {body}"
+    );
     assert!(
         items[0]["created_at"].as_str().unwrap_or_default()
             <= items[1]["created_at"].as_str().unwrap_or_default(),
@@ -258,7 +279,11 @@ async fn parent_not_found_422() {
     assert_eq!(status, 422, "{body}");
     // G15 : message unifié « indisponible » — pas d'oracle d'existence
     // (le 422 ne révèle PAS si l'id existe soft-deleté ou pas du tout).
-    assert_eq!(body["detail"], json!("Document parent indisponible"), "{body}");
+    assert_eq!(
+        body["detail"],
+        json!("Document parent indisponible"),
+        "{body}"
+    );
 
     // Rien écrit : la liste est vide (shape keyset — plus de `total`).
     let (status, body) = serve(
@@ -310,7 +335,11 @@ async fn parent_deleted_422() {
     .await;
     assert_eq!(status, 422, "{body}");
     // G15 : même message que le parent inexistant — oracle fermé.
-    assert_eq!(body["detail"], json!("Document parent indisponible"), "{body}");
+    assert_eq!(
+        body["detail"],
+        json!("Document parent indisponible"),
+        "{body}"
+    );
 
     ctx.teardown().await;
 }
@@ -324,8 +353,7 @@ async fn versions_no_hang_capped() {
     let Some(ctx) = mount().await else { return };
 
     // 1. Chaîne nominale de 3 docs (contrat ← avenant ← avenant) → 3 items.
-    let (status, body) =
-        upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "a.pdf", b"a1", None).await;
+    let (status, body) = upload_doc(&ctx, &ctx.manager, SEED_CONTRAT, "a.pdf", b"a1", None).await;
     assert_eq!(status, 201, "{body}");
     let root = body["items"][0]["id"].as_str().expect("id").to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -440,8 +468,15 @@ async fn versions_filtered_by_domain() {
 
     // Chaîne mixte : contrat (both) ← document Social (type dédié).
     let medico_type = insert_type(&ctx, "dossier-med", "medicosocial").await;
-    let (status, body) =
-        upload_doc(&ctx, &ctx.admin, SEED_CONTRAT, "contrat.pdf", b"mix-1", None).await;
+    let (status, body) = upload_doc(
+        &ctx,
+        &ctx.admin,
+        SEED_CONTRAT,
+        "contrat.pdf",
+        b"mix-1",
+        None,
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
     let contrat = body["items"][0]["id"].as_str().expect("id").to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -501,10 +536,20 @@ async fn versions_root_id_visible_only() {
     // invisible, filtré des items — root_id doit être null, jamais l'uuid
     // du maillon hors domaine.
     let medico_type = insert_type(&ctx, "dossier-med-root", "medicosocial").await;
-    let (status, body) =
-        upload_doc(&ctx, &ctx.admin, &medico_type, "root-med.pdf", b"root-med", None).await;
+    let (status, body) = upload_doc(
+        &ctx,
+        &ctx.admin,
+        &medico_type,
+        "root-med.pdf",
+        b"root-med",
+        None,
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
-    let root_med = body["items"][0]["id"].as_str().expect("id root").to_string();
+    let root_med = body["items"][0]["id"]
+        .as_str()
+        .expect("id root")
+        .to_string();
     tokio::time::sleep(Duration::from_millis(5)).await;
     let (status, body) = upload_doc(
         &ctx,
@@ -516,7 +561,10 @@ async fn versions_root_id_visible_only() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let enfant = body["items"][0]["id"].as_str().expect("id enfant").to_string();
+    let enfant = body["items"][0]["id"]
+        .as_str()
+        .expect("id enfant")
+        .to_string();
 
     // User rh (habilité rh uniquement) : depuis l'enfant (both, visible).
     let rh_user = ctx.token_for("u-rh", "user");
@@ -538,7 +586,8 @@ async fn versions_root_id_visible_only() {
     assert_eq!(body["root_id"], json!(root_med), "{body}");
 
     // Doc introuvable → 404 propre (fetch_optional de la remontée).
-    let (status, body) = versions_of(&ctx, &ctx.admin, "00000000-0000-0000-0000-000000000000").await;
+    let (status, body) =
+        versions_of(&ctx, &ctx.admin, "00000000-0000-0000-0000-000000000000").await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body["detail"], json!("Document introuvable"), "{body}");
 

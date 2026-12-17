@@ -123,10 +123,7 @@ async fn post_analysis_202_returns_id() {
         .expect("header Authorization présent");
     assert_eq!(auth, "Bearer m2m-test-token", "token minté du stub Hub");
     assert_eq!(
-        requete
-            .headers
-            .get("x-slug")
-            .and_then(|v| v.to_str().ok()),
+        requete.headers.get("x-slug").and_then(|v| v.to_str().ok()),
         Some("doc-ia"),
         "header X-Slug"
     );
@@ -185,8 +182,7 @@ async fn poll_analysis_done_returns_result() {
         .expect("done → Some");
     assert_eq!(corps["status"], "done");
     assert_eq!(
-        corps["result"]["classification"][0]["code"],
-        "facture",
+        corps["result"]["classification"][0]["code"], "facture",
         "shape doc-ia : classification NICHÉE sous result"
     );
     ctx.teardown().await;
