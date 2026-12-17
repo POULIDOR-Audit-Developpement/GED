@@ -170,8 +170,11 @@ async fn mount_docia_result(server: &MockServer, id: &str, code: &str) {
 /// Écrit le fichier uploadé (stored_path = id.pdf) — envoyé TEL QUEL à
 /// doc-ia (extraction/OCR/vision chez le service, v0.4).
 fn write_upload(ctx: &Ctx, id: &str) {
-    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), b"%PDF-1.4 factice")
-        .expect("écriture upload");
+    std::fs::write(
+        ctx.uploads.path().join(format!("{id}.pdf")),
+        b"%PDF-1.4 factice",
+    )
+    .expect("écriture upload");
 }
 
 /// Types de jobs d'un document, dans l'ordre de création.
@@ -205,7 +208,9 @@ async fn doc_state(pool: &PgPool, id: &str) -> (Option<String>, bool) {
 /// (miroir ingestion).
 #[tokio::test]
 async fn analyze_sans_type_planifie_classify() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     write_upload(&ctx, &doc_id);
     mount_docia_post(&ctx.ai_server, "a1").await;
@@ -237,7 +242,10 @@ async fn analyze_sans_type_planifie_classify() {
     // d'abord — aucun match local ici (aucune fiche semée) → no-op — puis
     // le job `classify` (un job traité par tour), qui enfile la cascade
     // méta/sync.
-    assert!(run_once(&ctx.state, &ctx.ged).await, "job identity traité (no-op)");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "job identity traité (no-op)"
+    );
     assert!(run_once(&ctx.state, &ctx.ged).await, "job classify traité");
     let (type_id, ai_suggested) = doc_state(&ctx.state.pool, &doc_id).await;
     assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "type posé par l'IA");
@@ -245,7 +253,11 @@ async fn analyze_sans_type_planifie_classify() {
     let mut types = job_types(&ctx.state.pool, &doc_id).await;
     types.retain(|t| t != "classify");
     types.sort();
-    assert_eq!(types, vec!["identity", "meta", "sync"], "cascade méta + sync enfilée");
+    assert_eq!(
+        types,
+        vec!["identity", "meta", "sync"],
+        "cascade méta + sync enfilée"
+    );
 
     ctx.teardown().await;
 }
@@ -254,7 +266,9 @@ async fn analyze_sans_type_planifie_classify() {
 /// garde v1 : le type humain/IA reste inviolable, aucun appel doc-ia classify).
 #[tokio::test]
 async fn analyze_type_pose_planifie_meta() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE)).await;
     write_upload(&ctx, &doc_id);
     mount_docia_post(&ctx.ai_server, "a2").await;
@@ -291,7 +305,9 @@ async fn analyze_type_pose_planifie_meta() {
 /// reindex/search admin).
 #[tokio::test]
 async fn analyze_refuse_user() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     let (status, _) = serve(
         ctx.router.clone(),
@@ -310,7 +326,9 @@ async fn analyze_refuse_user() {
 /// Document inconnu → 404 (miroir reindex : lecture AVANT toute écriture).
 #[tokio::test]
 async fn analyze_404_inconnu() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let (status, _) = serve(
         ctx.router.clone(),
         request(
@@ -332,7 +350,9 @@ async fn analyze_404_inconnu() {
 /// épinglé byte-exact.
 #[tokio::test]
 async fn analyze_ia_desactivee_409() {
-    let Some(ctx) = mount(false, true).await else { return };
+    let Some(ctx) = mount(false, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     let (status, body) = serve(
         ctx.router.clone(),
@@ -364,7 +384,9 @@ async fn analyze_ia_desactivee_409() {
 /// historique « aucun document analysé » (rien n'a effectivement été lancé).
 #[tokio::test]
 async fn analyze_ia_desactivee_doc_attache_wording_historique() {
-    let Some(ctx) = mount(false, true).await else { return };
+    let Some(ctx) = mount(false, true).await else {
+        return;
+    };
     let doc_id = insert_attached_doc(&ctx.state.pool, None).await;
     let (status, body) = serve(
         ctx.router.clone(),
@@ -393,7 +415,9 @@ async fn analyze_ia_desactivee_doc_attache_wording_historique() {
 /// job (résolution locale en cache — aucun réseau lent dans la requête).
 #[tokio::test]
 async fn analyze_docia_absent_409() {
-    let Some(ctx) = mount(true, false).await else { return };
+    let Some(ctx) = mount(true, false).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     let (status, body) = serve(
         ctx.router.clone(),
@@ -428,7 +452,9 @@ async fn analyze_docia_absent_409() {
 /// SANS erreur, AUCUNE cascade méta/sync (aucun écrasement du type humain).
 #[tokio::test]
 async fn classify_job_deja_type_noop() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE)).await;
     write_upload(&ctx, &doc_id);
     mount_docia_post(&ctx.ai_server, "w1").await;
@@ -461,7 +487,9 @@ async fn classify_job_deja_type_noop() {
 /// sans erreur, aucun job en cascade (best-effort total, miroir ingestion).
 #[tokio::test]
 async fn classify_job_docia_down_noop() {
-    let Some(ctx) = mount(true, true).await else { return };
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     write_upload(&ctx, &doc_id);
     // AUCUN mock POST : le serveur IA répond 404 à toute analyse.

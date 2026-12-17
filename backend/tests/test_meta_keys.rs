@@ -89,7 +89,9 @@ async fn ai_keys(pool: &PgPool, id: &str) -> std::collections::BTreeSet<String> 
 
 #[tokio::test]
 async fn backfill_leaves_no_unproven_ai_marks() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let pool = pool_at_009(&db).await;
     // Cas PIÈGE (revue finale Important 1) : titre humanisé À L'UPLOAD
     // (troisième écrivain) + flag IA posé ensuite par UNE seule clé
@@ -123,7 +125,10 @@ async fn backfill_leaves_no_unproven_ai_marks() {
         .expect("migrations 010+011");
 
     for (id, label) in [
-        (&human_upload, "titre/dates/metadata d'origine upload : non prouvés IA"),
+        (
+            &human_upload,
+            "titre/dates/metadata d'origine upload : non prouvés IA",
+        ),
         (&default_titre, "titre = filename : jamais marqué IA"),
         (&flagged_off, "flag IA tombé : backfill vide"),
     ] {

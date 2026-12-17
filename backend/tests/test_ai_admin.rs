@@ -138,13 +138,12 @@ async fn migration_008_and_record_event() {
 
     let doc = insert_doc(&ctx.state.pool, None, false, false).await;
     ged_am::ai::record_event(&ctx.state.pool, &doc, "suggested", Some("facture")).await;
-    let row: (String, Option<String>) = sqlx::query_as(
-        "SELECT event, type_code FROM ai_events WHERE document_id = $1",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("SELECT event");
+    let row: (String, Option<String>) =
+        sqlx::query_as("SELECT event, type_code FROM ai_events WHERE document_id = $1")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("SELECT event");
     assert_eq!(row, ("suggested".to_string(), Some("facture".to_string())));
     ctx.teardown().await;
 }
@@ -205,22 +204,28 @@ async fn classify_traces_suggested_event() {
         .await;
     // Le flux v0.4 envoie le FICHIER (stored_path = {id}.pdf — la lecture
     // doc-ia de classify_document suit stored_path, JAMAIS un nom fixe).
-    std::fs::write(ctx.uploads.path().join(format!("{doc}.pdf")), b"%PDF-1.4 factice")
-        .expect("écriture upload");
+    std::fs::write(
+        ctx.uploads.path().join(format!("{doc}.pdf")),
+        b"%PDF-1.4 factice",
+    )
+    .expect("écriture upload");
 
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, &ctx.uploads_dir(), &doc,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        &ctx.uploads_dir(),
+        &doc,
     )
     .await;
     assert!(applied, "classification réussie attendue");
 
-    let events: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT event, type_code FROM ai_events WHERE document_id = $1",
-    )
-    .bind(&doc)
-    .fetch_all(&ctx.state.pool)
-    .await
-    .expect("SELECT events");
+    let events: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT event, type_code FROM ai_events WHERE document_id = $1")
+            .bind(&doc)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("SELECT events");
     assert_eq!(
         events,
         vec![("suggested".to_string(), Some("facture".to_string()))],
@@ -258,7 +263,11 @@ async fn status_docia_up() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(true));
-    assert_eq!(body["url"], json!(ctx.ai_server.uri()), "url doc-ia découverte");
+    assert_eq!(
+        body["url"],
+        json!(ctx.ai_server.uri()),
+        "url doc-ia découverte"
+    );
     assert_eq!(body["model"], json!("docia-llm"));
     assert_eq!(body["container"]["up"], json!(true));
     assert_eq!(body["loaded"].as_array().map(Vec::len), Some(1));
@@ -290,7 +299,9 @@ async fn status_docia_down_still_200() {
 
 #[tokio::test]
 async fn status_disabled_no_probe() {
-    let Some(ctx) = mount(false).await else { return };
+    let Some(ctx) = mount(false).await else {
+        return;
+    };
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/admin/ai/status", Some(&ctx.admin), None),
@@ -298,7 +309,11 @@ async fn status_disabled_no_probe() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["enabled"], json!(false));
-    assert_eq!(body["url"], json!(null), "disabled : rien à sonder, url null");
+    assert_eq!(
+        body["url"],
+        json!(null),
+        "disabled : rien à sonder, url null"
+    );
     assert_eq!(body["loaded"], json!([]));
     let requests = ctx.ai_server.received_requests().await;
     let no_call = requests.map(|r| r.is_empty()).unwrap_or(true);
@@ -309,14 +324,16 @@ async fn status_disabled_no_probe() {
 /// Pose directement les events d'un doc (helper stats).
 async fn insert_event(pool: &PgPool, document_id: &str, event: &str, type_code: &str) {
     let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO ai_events (id, document_id, event, type_code) VALUES ($1, $2, $3, $4)")
-        .bind(&id)
-        .bind(document_id)
-        .bind(event)
-        .bind(type_code)
-        .execute(pool)
-        .await
-        .expect("INSERT event");
+    sqlx::query(
+        "INSERT INTO ai_events (id, document_id, event, type_code) VALUES ($1, $2, $3, $4)",
+    )
+    .bind(&id)
+    .bind(document_id)
+    .bind(event)
+    .bind(type_code)
+    .execute(pool)
+    .await
+    .expect("INSERT event");
 }
 
 #[tokio::test]
@@ -363,8 +380,16 @@ async fn stats_excludes_soft_deleted() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["documents"]["pending"], json!(1), "soft-deleté exclu (Review Focus 4)");
-    assert_eq!(body["events"]["suggested"], json!(1), "events du soft-deleté exclus");
+    assert_eq!(
+        body["documents"]["pending"],
+        json!(1),
+        "soft-deleté exclu (Review Focus 4)"
+    );
+    assert_eq!(
+        body["events"]["suggested"],
+        json!(1),
+        "events du soft-deleté exclus"
+    );
     ctx.teardown().await;
 }
 

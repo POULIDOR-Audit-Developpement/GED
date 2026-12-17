@@ -80,7 +80,11 @@ async fn mount() -> Option<Ctx> {
 }
 
 /// POST /api/persons → (status, body).
-async fn create_person(ctx: &Ctx, token: Option<&str>, body: Value) -> (axum::http::StatusCode, Value) {
+async fn create_person(
+    ctx: &Ctx,
+    token: Option<&str>,
+    body: Value,
+) -> (axum::http::StatusCode, Value) {
     serve(
         ctx.router.clone(),
         request("POST", "/api/persons", token, Some(body)),
@@ -93,7 +97,12 @@ async fn create_person(ctx: &Ctx, token: Option<&str>, body: Value) -> (axum::ht
 /// ces tests (le fichier est écrit, jamais relu ici).
 async fn upload_attached(ctx: &Ctx, ext_kind: &str, ext_id: &str) -> String {
     let parts = [
-        file_part("files", "contrat.pdf", "application/pdf", b"contrat".to_vec()),
+        file_part(
+            "files",
+            "contrat.pdf",
+            "application/pdf",
+            b"contrat".to_vec(),
+        ),
         text_part("ext_kind", ext_kind),
         text_part("ext_id", ext_id),
         text_part("type_id", SEED_CONTRAT),
@@ -184,14 +193,27 @@ async fn lookup_searches_local_persons() {
         "cachedAt",
         "dossierRef",
     ] {
-        assert!(item.get(key).is_some(), "clé épinglée '{key}' absente : {item}");
+        assert!(
+            item.get(key).is_some(),
+            "clé épinglée '{key}' absente : {item}"
+        );
     }
-    assert_eq!(item.as_object().unwrap().len(), 10, "aucune clé extra : {item}");
+    assert_eq!(
+        item.as_object().unwrap().len(),
+        10,
+        "aucune clé extra : {item}"
+    );
     assert_eq!(item["extId"], client_id, "extId = id de la fiche locale");
     assert_eq!(item["nom"], "MARTIN");
     assert_eq!(item["prenom"], "Claire");
     assert_eq!(item["dossierRef"], "D-2026-042", "dossierRef ajouté");
-    for key in ["ville", "dateNaissance", "telephone", "agencyId", "cachedAt"] {
+    for key in [
+        "ville",
+        "dateNaissance",
+        "telephone",
+        "agencyId",
+        "cachedAt",
+    ] {
         assert_eq!(item[key], Value::Null, "clé Philia '{key}' à null : {item}");
     }
 
@@ -250,13 +272,22 @@ async fn lookup_searches_local_persons() {
     .await;
     assert_eq!(status, 200, "lookup ouvert au user (défaut) : {body}");
     let results = body["results"].as_array().expect("results");
-    assert_eq!(results.len(), 2, "le user voit les mêmes résultats : {body}");
+    assert_eq!(
+        results.len(),
+        2,
+        "le user voit les mêmes résultats : {body}"
+    );
 
     // viewer (< seuil user) → 403 dynamique byte-exact (format auth.rs:1119
     // répliqué : « Requis: user » = le seuil, « Actuel: viewer » = le rôle).
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", "/api/persons/lookup?q=martin", Some(&ctx.viewer), None),
+        request(
+            "GET",
+            "/api/persons/lookup?q=martin",
+            Some(&ctx.viewer),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 403, "{body}");
@@ -305,12 +336,11 @@ async fn delete_person_with_documents_is_409() {
         "message 409 épinglé : {body}"
     );
     // La fiche existe toujours.
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = $1")
-            .bind(&attached_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture persons");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = $1")
+        .bind(&attached_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture persons");
     assert_eq!(count, 1, "fiche rattachée : jamais supprimée");
     let _ = doc_id;
 
@@ -335,12 +365,11 @@ async fn delete_person_with_documents_is_409() {
     .await;
     assert_eq!(status, 204, "{body}");
     assert_eq!(body, Value::Null, "204 sans corps : {body}");
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = $1")
-            .bind(&free_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture persons");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = $1")
+        .bind(&free_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture persons");
     assert_eq!(count, 0, "fiche libre : supprimée");
 
     // Fiche inconnue → 404.
@@ -378,13 +407,12 @@ async fn renaming_person_propagates_and_schedules_sync() {
     let doc_id = upload_attached(&ctx, "client", &person_id).await;
 
     // Snapshot AVANT renommage : ext_nom=DUPONT.
-    let (ext_nom, ext_prenom): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT ext_nom, ext_prenom FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_nom, ext_prenom): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(
         (ext_nom.as_deref(), ext_prenom.as_deref()),
         (Some("DUPONT"), Some("Eve")),
@@ -413,13 +441,12 @@ async fn renaming_person_propagates_and_schedules_sync() {
     assert_eq!(body["id"], json!(person_id));
 
     // Le document rattaché suit (ext_nom/ext_prenom mis à jour).
-    let (ext_nom, ext_prenom): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT ext_nom, ext_prenom FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_nom, ext_prenom): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(
         (ext_nom.as_deref(), ext_prenom.as_deref()),
         (Some("DUPONT-Roche"), Some("Eve")),
@@ -427,14 +454,16 @@ async fn renaming_person_propagates_and_schedules_sync() {
     );
 
     // ≥ 1 job `sync` Meili enfilé pour ce document (l'index doit suivre).
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture jobs");
-    assert!(sync_jobs >= 1, "job sync Meili par document touché : {sync_jobs}");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture jobs");
+    assert!(
+        sync_jobs >= 1,
+        "job sync Meili par document touché : {sync_jobs}"
+    );
 
     // PUT fiche inconnue → 404.
     let (status, _) = serve(
@@ -457,7 +486,10 @@ async fn renaming_person_propagates_and_schedules_sync() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert!(body["detail"].is_string(), "422 forme {{\"detail\": …}} : {body}");
+    assert!(
+        body["detail"].is_string(),
+        "422 forme {{\"detail\": …}} : {body}"
+    );
 
     // 422 nom/prénom vides.
     let (status, _) = create_person(
@@ -512,27 +544,31 @@ async fn renaming_with_kind_change_still_propagates() {
     // Le document suit (ext_nom/ext_prenom) même si son ext_kind reste
     // 'client' (le kind n'est pas propagé — sémantique assumée).
     let (ext_kind, ext_nom, ext_prenom): (Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as(
-            "SELECT ext_kind, ext_nom, ext_prenom FROM documents WHERE id = $1",
-        )
-        .bind(&doc_id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .expect("lecture document");
-    assert_eq!(ext_kind.as_deref(), Some("client"), "kind du document inchangé");
+        sqlx::query_as("SELECT ext_kind, ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
+    assert_eq!(
+        ext_kind.as_deref(),
+        Some("client"),
+        "kind du document inchangé"
+    );
     assert_eq!(
         (ext_nom.as_deref(), ext_prenom.as_deref()),
         (Some("MARTIN-Laure"), Some("Claire")),
         "propagation du renommage malgré le changement de kind"
     );
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture jobs");
-    assert!(sync_jobs >= 1, "≥ 1 job sync après le PUT kind+nom : {sync_jobs}");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture jobs");
+    assert!(
+        sync_jobs >= 1,
+        "≥ 1 job sync après le PUT kind+nom : {sync_jobs}"
+    );
 
     // PUT #2 (SUIVANT, sans changement de kind) : un second renommage
     // propage ENCORE — les documents portent toujours ext_kind='client'
@@ -553,26 +589,27 @@ async fn renaming_with_kind_change_still_propagates() {
     )
     .await;
     assert_eq!(status, 200, "PUT renommage suivant : {body}");
-    let (ext_nom, ext_prenom): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT ext_nom, ext_prenom FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_nom, ext_prenom): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(
         (ext_nom.as_deref(), ext_prenom.as_deref()),
         (Some("MARTIN-Roche"), Some("Claire")),
         "propagation cross-PUT (ext_kind document ≠ kind fiche)"
     );
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture jobs");
-    assert!(sync_jobs >= 2, "≥ 2 jobs sync après les deux renommages : {sync_jobs}");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture jobs");
+    assert!(
+        sync_jobs >= 2,
+        "≥ 2 jobs sync après les deux renommages : {sync_jobs}"
+    );
 
     ctx.teardown().await;
 }
@@ -688,7 +725,11 @@ async fn lookup_actif_false_lists_inactive_only() {
     .await;
     assert_eq!(status, 200, "{body}");
     let results = body["results"].as_array().expect("results");
-    assert_eq!(results.len(), 1, "actif=false : inactives seulement : {body}");
+    assert_eq!(
+        results.len(),
+        1,
+        "actif=false : inactives seulement : {body}"
+    );
     assert_eq!(results[0]["extId"], inactive_id, "{body}");
     assert_eq!(results[0]["nom"], "MARTIN");
 
@@ -783,12 +824,11 @@ async fn attach_refuses_deactivated_person() {
     );
 
     // Rien n'est écrit : aucun document rattaché à la fiche désactivée.
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM documents WHERE ext_id = $1")
-            .bind(&person_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture documents");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM documents WHERE ext_id = $1")
+        .bind(&person_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture documents");
     assert_eq!(count, 0, "aucun rattachement : {count}");
 
     ctx.teardown().await;
@@ -874,27 +914,29 @@ async fn delete_person_purges_identity_suggestions() {
     // « entachée ».
     let (status, body) = serve(
         ctx.router.clone(),
-        request("DELETE", &format!("/api/persons/{p2}"), Some(&ctx.manager), None),
+        request(
+            "DELETE",
+            &format!("/api/persons/{p2}"),
+            Some(&ctx.manager),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 204, "{body}");
 
-    let (count,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE id = $1")
-            .bind(&tainted)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture ai_suggestions");
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE id = $1")
+        .bind(&tainted)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture ai_suggestions");
     assert_eq!(count, 0, "suggestion contenant p2 : purgée");
 
     // La suggestion SANS p2 reste intacte (p1 ET p3 toujours présents).
-    let (result,): (Value,) = sqlx::query_as(
-        "SELECT result FROM ai_suggestions WHERE id = $1",
-    )
-    .bind(&untouched)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture suggestion intacte");
+    let (result,): (Value,) = sqlx::query_as("SELECT result FROM ai_suggestions WHERE id = $1")
+        .bind(&untouched)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture suggestion intacte");
     let matches = result["matches"].as_array().expect("matches");
     assert_eq!(matches.len(), 2, "suggestion sans p2 : intacte : {result}");
     assert_eq!(matches[0]["id"], json!(p1));
@@ -903,7 +945,12 @@ async fn delete_person_purges_identity_suggestions() {
     // p1 reste non supprimable (documents rattachés) : 409 inchangé.
     let (status, _) = serve(
         ctx.router.clone(),
-        request("DELETE", &format!("/api/persons/{p1}"), Some(&ctx.manager), None),
+        request(
+            "DELETE",
+            &format!("/api/persons/{p1}"),
+            Some(&ctx.manager),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 409, "p1 rattachée : 409 inchangé");
@@ -964,22 +1011,44 @@ async fn rename_refreshes_identity_suggestion() {
     .await;
     assert_eq!(status, 200, "{body}");
 
-    let (result,): (Value,) = sqlx::query_as(
-        "SELECT result FROM ai_suggestions WHERE id = $1",
-    )
-    .bind(&suggestion)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture suggestion rafraîchie");
+    let (result,): (Value,) = sqlx::query_as("SELECT result FROM ai_suggestions WHERE id = $1")
+        .bind(&suggestion)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture suggestion rafraîchie");
     let matches = result["matches"].as_array().expect("matches");
     assert_eq!(matches.len(), 2, "aucun match ajouté/retiré : {result}");
-    let (first, second) = (matches.iter().find(|m| m["id"] == json!(p1)).expect("match p1"),
-                           matches.iter().find(|m| m["id"] == json!(p3)).expect("match p3"));
-    assert_eq!(first["nom"], json!("DUPONT-Roche"), "copie nom rafraîchie : {result}");
-    assert_eq!(first["prenom"], json!("Hélène"), "copie prénom rafraîchie : {result}");
+    let (first, second) = (
+        matches
+            .iter()
+            .find(|m| m["id"] == json!(p1))
+            .expect("match p1"),
+        matches
+            .iter()
+            .find(|m| m["id"] == json!(p3))
+            .expect("match p3"),
+    );
+    assert_eq!(
+        first["nom"],
+        json!("DUPONT-Roche"),
+        "copie nom rafraîchie : {result}"
+    );
+    assert_eq!(
+        first["prenom"],
+        json!("Hélène"),
+        "copie prénom rafraîchie : {result}"
+    );
     assert_eq!(first["kind"], json!("client"), "kind intact : {result}");
-    assert_eq!(first["dossierRef"], json!("D-1"), "dossierRef intact : {result}");
-    assert_eq!(second["nom"], json!("MARTIN"), "match d'une autre fiche : intact : {result}");
+    assert_eq!(
+        first["dossierRef"],
+        json!("D-1"),
+        "dossierRef intact : {result}"
+    );
+    assert_eq!(
+        second["nom"],
+        json!("MARTIN"),
+        "match d'une autre fiche : intact : {result}"
+    );
     assert_eq!(second["prenom"], json!("Leo"), "{result}");
 
     ctx.teardown().await;
@@ -1012,18 +1081,24 @@ async fn persons_router_pin_401_without_token() {
 /// sont rattachés (rien supprimé), `Deleted` sinon (ligne supprimée).
 #[tokio::test]
 async fn deactivate_delete_outcomes_unchanged() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
 
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')")
-        .execute(&pool)
-        .await
-        .expect("INSERT p1");
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'client', 'MARTIN', 'Leo')")
-        .execute(&pool)
-        .await
-        .expect("INSERT p2");
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT p1");
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'client', 'MARTIN', 'Leo')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT p2");
     // p1 rattachée à un document VIVANT ; un document SOFT-DELETED (p2) ne
     // bloque PAS (deleted_at IS NULL dans la garde).
     sqlx::query(
@@ -1048,8 +1123,14 @@ async fn deactivate_delete_outcomes_unchanged() {
 
     // p1 : documents vivants → Blocked(1), ligne INTACTE.
     use ged_am::persons::{deactivate_delete, DeleteOutcome};
-    let outcome = deactivate_delete(&pool, "p1").await.expect("deactivate_delete p1");
-    assert_eq!(outcome, DeleteOutcome::Blocked(1), "vivants → Blocked(n) : {outcome:?}");
+    let outcome = deactivate_delete(&pool, "p1")
+        .await
+        .expect("deactivate_delete p1");
+    assert_eq!(
+        outcome,
+        DeleteOutcome::Blocked(1),
+        "vivants → Blocked(n) : {outcome:?}"
+    );
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p1'")
         .fetch_one(&pool)
         .await
@@ -1057,8 +1138,14 @@ async fn deactivate_delete_outcomes_unchanged() {
     assert_eq!(count, 1, "Blocked : rien supprimé");
 
     // p2 : SEUL document soft-deleted → Deleted, ligne supprimée.
-    let outcome = deactivate_delete(&pool, "p2").await.expect("deactivate_delete p2");
-    assert_eq!(outcome, DeleteOutcome::Deleted, "soft-deleted seul → Deleted : {outcome:?}");
+    let outcome = deactivate_delete(&pool, "p2")
+        .await
+        .expect("deactivate_delete p2");
+    assert_eq!(
+        outcome,
+        DeleteOutcome::Deleted,
+        "soft-deleted seul → Deleted : {outcome:?}"
+    );
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM persons WHERE id = 'p2'")
         .fetch_one(&pool)
         .await
@@ -1074,37 +1161,52 @@ async fn deactivate_delete_outcomes_unchanged() {
 
 #[tokio::test]
 async fn migration_017_drops_person_cache_and_adds_persons() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
 
     // `persons` restaurée (schéma v0.3) : table présente + ligne insérable.
-    let exists: (Option<String>,) =
-        sqlx::query_as("SELECT to_regclass('persons')::text")
-            .fetch_one(&pool)
-            .await
-            .expect("to_regclass persons");
-    assert!(exists.0.is_some(), "table persons doit exister : {exists:?}");
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')")
-        .execute(&pool)
+    let exists: (Option<String>,) = sqlx::query_as("SELECT to_regclass('persons')::text")
+        .fetch_one(&pool)
         .await
-        .expect("INSERT persons (kind client)");
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'salarie', 'MARTIN', 'Claire')")
-        .execute(&pool)
-        .await
-        .expect("INSERT persons (kind salarie)");
-    let bad = sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p3', 'inconnu', 'X', 'Y')")
-        .execute(&pool)
-        .await;
-    assert!(bad.is_err(), "CHECK persons kind : 'inconnu' doit être rejeté");
+        .expect("to_regclass persons");
+    assert!(
+        exists.0.is_some(),
+        "table persons doit exister : {exists:?}"
+    );
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Eve')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT persons (kind client)");
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p2', 'salarie', 'MARTIN', 'Claire')",
+    )
+    .execute(&pool)
+    .await
+    .expect("INSERT persons (kind salarie)");
+    let bad = sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p3', 'inconnu', 'X', 'Y')",
+    )
+    .execute(&pool)
+    .await;
+    assert!(
+        bad.is_err(),
+        "CHECK persons kind : 'inconnu' doit être rejeté"
+    );
 
     // `person_cache` supprimée par la 017 (to_regclass NULL).
-    let cache: (Option<String>,) =
-        sqlx::query_as("SELECT to_regclass('person_cache')::text")
-            .fetch_one(&pool)
-            .await
-            .expect("to_regclass person_cache");
-    assert!(cache.0.is_none(), "table person_cache doit être supprimée : {cache:?}");
+    let cache: (Option<String>,) = sqlx::query_as("SELECT to_regclass('person_cache')::text")
+        .fetch_one(&pool)
+        .await
+        .expect("to_regclass person_cache");
+    assert!(
+        cache.0.is_none(),
+        "table person_cache doit être supprimée : {cache:?}"
+    );
 
     // Un document rattaché (pour les FK ai_*) + CHECK élargis.
     sqlx::query(
@@ -1130,7 +1232,10 @@ async fn migration_017_drops_person_cache_and_adds_persons() {
     )
     .execute(&pool)
     .await;
-    assert!(bad_kind.is_err(), "CHECK ai_suggestions kind : 'inconnu' rejeté");
+    assert!(
+        bad_kind.is_err(),
+        "CHECK ai_suggestions kind : 'inconnu' rejeté"
+    );
 
     // CHECK ai_events_event_check : event 'identity_auto' accepté.
     sqlx::query(
@@ -1144,7 +1249,10 @@ async fn migration_017_drops_person_cache_and_adds_persons() {
     )
     .execute(&pool)
     .await;
-    assert!(bad_event.is_err(), "CHECK ai_events event : 'inconnu' rejeté");
+    assert!(
+        bad_event.is_err(),
+        "CHECK ai_events event : 'inconnu' rejeté"
+    );
 
     // Le job 'identity' est enfilable (CHECK jobs_job_type_check élargi —
     // sinon tout l'enqueue du job serait rejeté en silence).

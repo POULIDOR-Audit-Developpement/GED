@@ -19,8 +19,8 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config,
+    app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db, state_with_jwks,
+    teardown_db, test_config,
 };
 use serde_json::{json, Value};
 use wiremock::MockServer;
@@ -76,13 +76,15 @@ impl Ctx {
 
     /// Insert minimal d'un job (job_type 'extract', état paramétrable).
     async fn insert_job(&self, document_id: &str, state: &str) {
-        sqlx::query("INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, 'extract', $3)")
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(document_id)
-            .bind(state)
-            .execute(&self.pool)
-            .await
-            .expect("INSERT direct job");
+        sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, 'extract', $3)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(document_id)
+        .bind(state)
+        .execute(&self.pool)
+        .await
+        .expect("INSERT direct job");
     }
 
     async fn tick(&self) -> Value {
@@ -91,22 +93,24 @@ impl Ctx {
             request("GET", "/api/documents/ai-progress", Some(&self.user), None),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "ticker doit répondre 200");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "ticker doit répondre 200"
+        );
         body
     }
 
     /// Insert d'un job typé (job_type + état paramétrables).
     async fn insert_job_as(&self, document_id: &str, job_type: &str, state: &str) {
-        sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(document_id)
-        .bind(job_type)
-        .bind(state)
-        .execute(&self.pool)
-        .await
-        .expect("INSERT direct job typé");
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, $3, $4)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(document_id)
+            .bind(job_type)
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .expect("INSERT direct job typé");
     }
 
     /// Tick avec filtre `ids` (surveillance « IA en direct » du front).
@@ -121,7 +125,11 @@ impl Ctx {
             ),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "ticker avec ids doit répondre 200");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "ticker avec ids doit répondre 200"
+        );
         body
     }
 
@@ -185,13 +193,12 @@ async fn ai_progress_indexes_presents() {
     .await;
     assert_eq!(body["in_flight"], json!(0));
     for index in ["idx_documents_updated_at", "idx_jobs_updated_at"] {
-        let (found,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1",
-        )
-        .bind(index)
-        .fetch_one(&ctx.pool)
-        .await
-        .expect("SELECT pg_indexes");
+        let (found,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+                .bind(index)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("SELECT pg_indexes");
         assert_eq!(found, 1, "index manquant : {index}");
     }
     ctx.teardown().await;
@@ -290,7 +297,10 @@ async fn ai_progress_ids_absent_ou_inconnus() {
     let Some(ctx) = mount().await else { return };
 
     let body = ctx.tick().await;
-    assert!(body["active"].is_array(), "active présent même sans ids : {body}");
+    assert!(
+        body["active"].is_array(),
+        "active présent même sans ids : {body}"
+    );
     assert!(active_ids(&body).is_empty());
 
     let body = ctx
@@ -305,12 +315,11 @@ async fn ai_progress_ids_absent_ou_inconnus() {
 #[tokio::test]
 async fn debug_migration_019() {
     let Some(ctx) = mount().await else { return };
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT version, filename FROM schema_migrations ORDER BY version",
-    )
-    .fetch_all(&ctx.pool)
-    .await
-    .expect("schema_migrations");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT version, filename FROM schema_migrations ORDER BY version")
+            .fetch_all(&ctx.pool)
+            .await
+            .expect("schema_migrations");
     eprintln!("MIGRATIONS: {rows:?}");
     let checks: Vec<(String, String)> = sqlx::query_as(
         "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint \
