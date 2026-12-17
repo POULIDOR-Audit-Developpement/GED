@@ -1,3 +1,35 @@
+## [0.30.0] - 17 décembre 2026
+
+### ⚡ IA au dépôt — sans court-circuit, échecs visibles, opt-out sans détection
+
+- **Fin du court-circuit IA** (design 2026-12-17-ged-ia-depot-phase1) : un échec
+  d'extraction texte locale (pdftotext) ne termine plus le pipeline — le job
+  `extract` est TERMINAL (state='error', zéro retry, décision utilisateur
+  « next au premier fail ») puis bascule vers la classification doc-ia (le
+  FICHIER est envoyé, extraction OCR/vision côté service) ; `meta` en cascade
+  si éligible, `sync` enfilé même en échec (document retrouvable par titre).
+  Helper partagé `run_classify_and_meta` (succès = pivot, gardes identiques) ;
+  les erreurs DB transitoires restent retryables.
+- **Attente de disponibilité doc-ia + envoi unique** : `docia::wait_for_docia`
+  sonde GET /models jusqu'à `GED_AI_TIMEOUT_MS` (knob existant) AVANT chaque
+  envoi classify/meta — aucun envoi à l'aveugle, aucun retry job ; runbook du
+  knob documenté (`.env.example`) pour les pannes prolongées.
+- **Échecs IA visibles** : event `classify_failed` (4 branches de panne, miroir
+  de `meta_failed`) ; ticker `GET /api/documents/ai-progress` : clé
+  `meta_failed` → `ai_failed` (dernier event ∈ {meta_failed, classify_failed}) ;
+  front : badge liste « IA indisponible » + bandeau du panneau rewordé.
+- **Opt-out par dépôt** : migration 021 (`documents.ai_opt_out BOOLEAN`) ;
+  champ multipart `ai_detect` (défaut `true`, lot entier, 422 strict sinon) ;
+  case « Détection IA » dans la fenêtre de dépôt ; le worker saute
+  classify/meta/identity si opt-out (extraction + sync inchangés) ; relance
+  manuelle manager NON bloquée ; mention « Désactivée au dépôt » dans le
+  panneau ; shape API `aiOptOut`.
+- **Tests** : pivot PDF corrompu end-to-end (type posé par IA + meta + sync),
+  envoi unique (compteur POST wiremock), opt-out (0 POST), 422 sans écriture,
+  ticker `ai_failed` ; suite complète verte (31 binaires) ; 3 tests worker
+  réécrits vers le contrat zéro-retry ; dette `cargo fmt` (src + tests)
+  soldée en commits style dédiés.
+
 ## [0.29.4] - 14 décembre 2026
 
 ### ✨ « Champ affiché en liste » — l'admin choisit la mini-fiche de la liste
