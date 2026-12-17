@@ -332,14 +332,16 @@ async fn debug_migration_019() {
     ctx.teardown().await;
 }
 
-/// Design 2026-12-14-meta-fail-visibility : `meta_failed` = ids dont le
-/// DERNIER event IA est `meta_failed` (relance IA échouée : doc-ia
-/// indisponible / status error / timeout). Pinés :
+/// Design 2026-12-14-meta-fail-visibility + 2026-12-17-ged-ia-depot-phase1 :
+/// `ai_failed` = ids dont le DERNIER event IA est `meta_failed`
+/// (enrichissement échoué) OU `classify_failed` (classification échouée :
+/// doc-ia indisponible / status error / timeout — miroir Task 5). Pinés :
 /// - relance réussie (event `meta_done` plus récent) → id ABSENT — le
 ///   bandeau « Détection IA indisponible » disparaît après le remède qu'il
 ///   recommande (review Critical 2) ;
 /// - édition humaine des métadonnées (`manual_edit` plus récent) → id ABSENT
 ///   (review Important : le PUT humain efface l'état d'échec) ;
+/// - classification échouée en DERNIER event (`classify_failed`) → PRÉSENT ;
 /// - timestamps explicites → l'ordre DISTINCT ON est déterministe.
 #[tokio::test]
 async fn meta_failed_ids_filtre_dernier_event() {
@@ -348,15 +350,19 @@ async fn meta_failed_ids_filtre_dernier_event() {
     let doc_fail = ctx.insert_document().await;
     let doc_done = ctx.insert_document().await;
     let doc_manual = ctx.insert_document().await;
+    let doc_classify = ctx.insert_document().await;
 
     ctx.insert_event(&doc_fail, "meta_failed", 0).await;
     ctx.insert_event(&doc_done, "meta_failed", 0).await;
     ctx.insert_event(&doc_done, "meta_done", 5).await;
     ctx.insert_event(&doc_manual, "meta_failed", 0).await;
     ctx.insert_event(&doc_manual, "manual_edit", 5).await;
+    ctx.insert_event(&doc_classify, "classify_failed", 0).await;
 
-    let body = ctx.tick_ids(&[&doc_fail, &doc_done, &doc_manual]).await;
-    let failed: Vec<String> = body["meta_failed"]
+    let body = ctx
+        .tick_ids(&[&doc_fail, &doc_done, &doc_manual, &doc_classify])
+        .await;
+    let failed: Vec<String> = body["ai_failed"]
         .as_array()
         .map(|items| {
             items
@@ -368,12 +374,13 @@ async fn meta_failed_ids_filtre_dernier_event() {
     let mut sorted = failed.clone();
     sorted.sort();
 
-    let mut expected = vec![doc_fail.clone()];
+    let mut expected = vec![doc_fail.clone(), doc_classify.clone()];
     expected.sort();
     assert_eq!(
         sorted, expected,
-        "meta_failed = ids dont le DERNIER event est meta_failed : doc_done effacé \
-         par meta_done (relance réussie), doc_manual par manual_edit (édition humaine)"
+        "ai_failed = ids dont le DERNIER event est meta_failed OU classify_failed : \
+         doc_done effacé par meta_done (relance réussie), doc_manual par manual_edit \
+         (édition humaine), doc_classify présent (classification échouée)"
     );
 
     ctx.teardown().await;
