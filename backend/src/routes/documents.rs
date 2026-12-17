@@ -268,6 +268,11 @@ pub struct DocumentRow {
     /// "date_debut", "date_fin", clés `metadata`) ; une édition humaine
     /// retire exactement la clé modifiée (PUT). Badge par champ du viewer.
     pub ai_meta_keys: Value,
+    /// Opt-out de détection IA posé au dépôt (champ multipart `ai_detect`,
+    /// migration 021, design 2026-12-17-ged-ia-depot-phase1) — gouverne
+    /// uniquement le pipeline automatique d'ingestion (classify/meta/
+    /// identity sautés) ; la relance manuelle manager n'est PAS bloquée.
+    pub ai_opt_out: bool,
 }
 
 /// Projection utilisée par toutes les lectures (listes, PUT, PATCH,
@@ -281,7 +286,7 @@ pub const SELECT_DOCUMENT: &str = "SELECT d.id, d.type_id, d.titre, d.filename, 
      d.stored_path, d.mime_type, d.size_bytes, d.sha256, d.status, d.date_debut, \
      d.date_fin, d.notes, d.uploaded_by, d.deleted_at, d.created_at, d.updated_at, \
      d.search_status, d.retention_until, d.metadata, d.ai_suggested, \
-     d.ai_meta_suggested, d.ai_meta_keys, \
+     d.ai_meta_suggested, d.ai_meta_keys, d.ai_opt_out, \
      d.ext_source, d.ext_kind, d.ext_id, d.ext_nom, d.ext_prenom, \
      t.code AS type_code, t.libelle AS type_libelle, t.domain AS type_domain \
      FROM documents d \
@@ -328,6 +333,7 @@ pub fn document_item_json(row: &DocumentRow) -> Value {
         "aiSuggested": row.ai_suggested,
         "aiMetaSuggested": row.ai_meta_suggested,
         "aiMetaKeys": row.ai_meta_keys,
+        "aiOptOut": row.ai_opt_out,
     })
 }
 
