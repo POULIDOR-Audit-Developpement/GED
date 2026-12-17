@@ -238,6 +238,14 @@ pub async fn get_models_with_timeout(state: &AppState, timeout: Duration) -> Opt
 /// joignable dans la patience : l'appelant trace l'échec
 /// (`classify_failed`/`meta_failed`) et passe à la suite — aucun envoi à
 /// l'aveugle, AUCUN retry (l'envoi, quand il part, est unique).
+///
+/// Trade-off opérationnel (revue 2026-12-17) : pendant une panne doc-ia,
+/// CHAQUE document en attente occupe un slot du worker jusqu'à la borne
+/// (job `meta` en cascade = un second) — l'ingestion reste nominale
+/// (l'extraction des autres documents avance entre deux slots libres) au
+/// prix d'une file ralentie. En cas de panne connue, baisser
+/// `GED_AI_TIMEOUT_MS` fait renoncer vite ; runbook documenté dans
+/// `.env.example` (knob GED_AI_TIMEOUT_MS).
 pub async fn wait_for_docia(state: &AppState, ged: &GedSettings) -> bool {
     let deadline = std::time::Instant::now() + Duration::from_millis(ged.ged_ai_timeout_ms);
     loop {
