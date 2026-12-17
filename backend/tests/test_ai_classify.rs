@@ -12,9 +12,9 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains,
-    has_bin, minimal_pdf, mount_hub_m2m_service, mount_meili, multipart_request, request,
-    serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
+    app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains, has_bin,
+    minimal_pdf, mount_hub_m2m_service, mount_meili, multipart_request, request, serve,
+    setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -197,10 +197,7 @@ async fn docia_calls(server: &MockServer) -> usize {
         .await
         .map(|r| {
             r.iter()
-                .filter(|req| {
-                    req.url.path() == "/api/v1/analyses"
-                        && req.method.as_str() == "POST"
-                })
+                .filter(|req| req.url.path() == "/api/v1/analyses" && req.method.as_str() == "POST")
                 .count()
         })
         .unwrap_or(0)
@@ -220,8 +217,7 @@ async fn docia_classify_calls(server: &MockServer) -> usize {
                 .filter(|req| {
                     req.url.path() == "/api/v1/analyses"
                         && req.method.as_str() == "POST"
-                        && !String::from_utf8_lossy(&req.body)
-                            .contains("figurant dans le document")
+                        && !String::from_utf8_lossy(&req.body).contains("figurant dans le document")
                 })
                 .count()
         })
@@ -231,8 +227,11 @@ async fn docia_classify_calls(server: &MockServer) -> usize {
 /// Écrit le fichier uploadé (insert_doc : stored_path = id.pdf) — le flux
 /// v0.4 l'envoie TEL QUEL à doc-ia (extraction/OCR/vision chez le service).
 fn write_upload(ctx: &Ctx, id: &str) {
-    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), b"%PDF-1.4 factice")
-        .expect("écriture upload");
+    std::fs::write(
+        ctx.uploads.path().join(format!("{id}.pdf")),
+        b"%PDF-1.4 factice",
+    )
+    .expect("écriture upload");
 }
 
 /// Lecture (type_id, ai_suggested, retention_until) d'une ligne document.
@@ -254,7 +253,11 @@ async fn classify_happy_path_applies_type_and_retention() {
     mount_docia_post(&ctx.ai_server, "a1").await;
     mount_docia_result(&ctx.ai_server, "a1", "done", Some("facture")).await;
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     ctx.ai_server.reset().await;
@@ -264,7 +267,10 @@ async fn classify_happy_path_applies_type_and_retention() {
     assert!(ai_suggested, "flag ai_suggested posé");
     // Review Focus 5 : rétention recalculée (facture = 10 ans depuis
     // date_debut 2026-01-15) — sinon le doc IA-typé échappe à la purge RGPD.
-    assert_eq!(retention_until, Some(chrono::NaiveDate::from_ymd_opt(2036, 1, 15).unwrap()));
+    assert_eq!(
+        retention_until,
+        Some(chrono::NaiveDate::from_ymd_opt(2036, 1, 15).unwrap())
+    );
     // Migration 012 : réponse doc-ia stockée SANS le champ `text`
     // (arbitrage du 30/11 — jamais de contenu dérivé hors RGPD).
     let (result,): (Value,) = sqlx::query_as(
@@ -302,7 +308,11 @@ async fn classify_service_down_leaves_untyped() {
     // AUCUN mock POST sur ai_server → 404 : doc-ia indisponible → le
     // document reste sans type, aucune écriture (Review Focus 1).
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     assert!(!applied);
@@ -312,22 +322,30 @@ async fn classify_service_down_leaves_untyped() {
     ctx.teardown().await;
 }
 
-
-
 #[tokio::test]
 async fn classify_unknown_code_no_write() {
     let Some(ctx) = mount(true).await else { return };
     // Doc général (ext_kind NULL) : le catalogue proposé ne contient que les
     // types `both` — `bulletin_salaire` (salarie) hors catalogue = le modèle
     // ne fait pas autorité, aucune écriture.
-    let id = insert_doc(&ctx.state.pool, None, None, Some("Bulletin de paie janvier")).await;
+    let id = insert_doc(
+        &ctx.state.pool,
+        None,
+        None,
+        Some("Bulletin de paie janvier"),
+    )
+    .await;
     write_upload(&ctx, &id);
     mount_docia_post(&ctx.ai_server, "a2").await;
     // doc-ia renvoie bulletin_salaire (hors catalogue du doc général) —
     // défense en profondeur ged-am : aucune écriture.
     mount_docia_result(&ctx.ai_server, "a2", "done", Some("bulletin_salaire")).await;
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     assert!(!applied);
@@ -345,7 +363,11 @@ async fn classify_catalogue_filtered_by_ext_kind() {
     mount_docia_post(&ctx.ai_server, "a3").await;
     mount_docia_result(&ctx.ai_server, "a3", "done", Some("facture")).await;
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     let requests = ctx.ai_server.received_requests().await;
@@ -361,7 +383,10 @@ async fn classify_catalogue_filtered_by_ext_kind() {
     // (Review Focus 4 : un type salarie n'apparaît JAMAIS pour un doc
     // général) — le profil est une string JSON dans le multipart.
     let corps = String::from_utf8_lossy(&posts[0].body).to_string();
-    assert!(corps.contains("facture"), "code catalogue présent dans le profil");
+    assert!(
+        corps.contains("facture"),
+        "code catalogue présent dans le profil"
+    );
     assert!(
         !corps.contains("bulletin_salaire"),
         "type salarie filtré du catalogue d'un doc général (Review Focus 4)"
@@ -374,7 +399,11 @@ async fn classify_already_typed_no_call() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, Some("Facture")).await;
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     let requests = ctx.ai_server.received_requests().await;
@@ -417,16 +446,22 @@ async fn worker_hook_first_extraction_only() {
     insert_job(&ctx.state.pool, &id, "extract").await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "job extract traité");
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
-    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "1er passage : type IA posé");
+    assert_eq!(
+        type_id.as_deref(),
+        Some(SEED_FACTURE),
+        "1er passage : type IA posé"
+    );
     assert!(ai_suggested, "flag posé au 1er passage");
-    let sync: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&id)
-    .fetch_optional(&ctx.state.pool)
-    .await
-    .expect("SELECT job sync");
-    assert!(sync.is_some(), "le sync Meili est enqueue APRÈS classification");
+    let sync: Option<String> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&id)
+            .fetch_optional(&ctx.state.pool)
+            .await
+            .expect("SELECT job sync");
+    assert!(
+        sync.is_some(),
+        "le sync Meili est enqueue APRÈS classification"
+    );
 
     // 2) GARDE (Review Focus 1) : type vidé par PUT → réindex (job extract)
     // → l'IA ne re-tape JAMAIS un choix humain (text_content déjà présent).
@@ -459,7 +494,10 @@ async fn worker_hook_first_extraction_only() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("SELECT job réindex");
-    assert_eq!(reindex_state, "done", "la réindex a bien ÉTÉ traitée (non-vacuité)");
+    assert_eq!(
+        reindex_state, "done",
+        "la réindex a bien ÉTÉ traitée (non-vacuité)"
+    );
     assert_eq!(
         docia_classify_calls(&ctx.ai_server).await,
         1,
@@ -476,7 +514,9 @@ async fn worker_hook_disabled_no_call() {
         eprintln!("⏭️ SKIP hook IA : pdftotext absent de l'hôte");
         return;
     }
-    let Some(ctx) = mount(false).await else { return };
+    let Some(ctx) = mount(false).await else {
+        return;
+    };
     let stored_path = format!("ia/{}.pdf", uuid::Uuid::new_v4());
     let dir = ctx.uploads.path().join("ia");
     std::fs::create_dir_all(&dir).expect("répertoire ia/");
@@ -501,10 +541,13 @@ async fn worker_hook_disabled_no_call() {
     let (type_id, ai_suggested, _) = doc_state(&ctx.state.pool, &id).await;
     assert_eq!(type_id, None, "GED_AI_ENABLED=0 : doc sans type");
     assert!(!ai_suggested);
-    assert_eq!(docia_calls(&ctx.ai_server).await, 0, "aucun appel doc-ia (Review Focus 6)");
+    assert_eq!(
+        docia_calls(&ctx.ai_server).await,
+        0,
+        "aucun appel doc-ia (Review Focus 6)"
+    );
     ctx.teardown().await;
 }
-
 
 // ---------------------------------------------------------------------------
 // Task 4 — API : `aiSuggested` exposé, PUT type fait tomber le flag
@@ -605,7 +648,12 @@ async fn put_type_id_resets_ai_flag() {
 #[tokio::test]
 async fn upload_and_list_expose_ai_suggested_false() {
     let Some(ctx) = mount(true).await else { return };
-    let parts = [file_part("files", "s.pdf", "application/pdf", b"s".to_vec())];
+    let parts = [file_part(
+        "files",
+        "s.pdf",
+        "application/pdf",
+        b"s".to_vec(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
@@ -685,8 +733,11 @@ async fn meta_scan_sans_texte_via_doc_ia() {
     // la suggestion.
     let dir = tempfile::tempdir().expect("tmpdir");
     std::fs::create_dir_all(dir.path().join("ai")).expect("mkdir ai/");
-    std::fs::write(dir.path().join("ai/scan.png"), vec![0x89, 0x50, 0x4E, 0x47, 9, 9, 9])
-        .expect("écriture PNG");
+    std::fs::write(
+        dir.path().join("ai/scan.png"),
+        vec![0x89, 0x50, 0x4E, 0x47, 9, 9, 9],
+    )
+    .expect("écriture PNG");
     sqlx::query(
         "UPDATE documents SET stored_path = 'ai/scan.png', mime_type = 'image/png', \
          titre = filename WHERE id = $1",
@@ -696,20 +747,26 @@ async fn meta_scan_sans_texte_via_doc_ia() {
     .await
     .expect("update stored_path + titre défaut");
     let applied = ged_am::ai::extract_meta(
-        &ctx.state.pool, &ctx.ged, &ctx.state, dir.path().to_str().expect("utf8"), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        dir.path().to_str().expect("utf8"),
+        &id,
     )
     .await;
     assert!(applied, "meta scan (doc-ia) sans texte réussie");
 
-    let (titre, date_fin, ai_meta): (String, Option<chrono::NaiveDate>, bool) = sqlx::query_as(
-        "SELECT titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("état méta");
+    let (titre, date_fin, ai_meta): (String, Option<chrono::NaiveDate>, bool) =
+        sqlx::query_as("SELECT titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("état méta");
     assert_eq!(titre, "Scan facture EDF", "titre suggéré sans texte");
-    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap()));
+    assert_eq!(
+        date_fin,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 6, 30).unwrap())
+    );
     assert!(ai_meta);
     // Task 2 (design 2026-11-30) : les clés ÉCRITES sont marquées dans
     // ai_meta_keys — titre + date_fin ici, metadata null (aucune clé).
@@ -726,7 +783,10 @@ async fn meta_scan_sans_texte_via_doc_ia() {
         .collect();
     assert_eq!(
         keys,
-        ["titre", "date_fin"].into_iter().map(String::from).collect(),
+        ["titre", "date_fin"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         "clés écrites par l'IA marquées (meta null : aucune clé metadata)"
     );
     ctx.teardown().await;
@@ -781,20 +841,26 @@ async fn meta_marks_only_written_metadata_keys() {
     // Fichier RÉEL requis (le nouveau flux envoie le fichier à doc-ia).
     write_upload(&ctx, &id);
     let applied = ged_am::ai::extract_meta(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
     assert!(applied, "meta appliquée (clé du schéma écrite)");
 
-    let (meta, keys): (Option<Value>, Value) = sqlx::query_as(
-        "SELECT metadata, ai_meta_keys FROM documents WHERE id = $1",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("état méta");
+    let (meta, keys): (Option<Value>, Value) =
+        sqlx::query_as("SELECT metadata, ai_meta_keys FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("état méta");
     let meta = meta.expect("metadata écrite");
-    assert_eq!(meta.get("fournisseur").and_then(Value::as_str), Some("ACME"));
+    assert_eq!(
+        meta.get("fournisseur").and_then(Value::as_str),
+        Some("ACME")
+    );
     assert!(meta.get("hors_schema").is_none(), "clé hors schéma ignorée");
     let keys: std::collections::BTreeSet<String> = keys
         .as_array()
@@ -850,7 +916,10 @@ async fn ai_suggestions_stored_and_overwritten() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("comptage");
-    assert_eq!(classifie_rows, 1, "ré-analyse classify : écrasée, pas dupliquée");
+    assert_eq!(
+        classifie_rows, 1,
+        "ré-analyse classify : écrasée, pas dupliquée"
+    );
     assert_eq!(meta_rows, 1, "meta : ligne séparée");
     ctx.teardown().await;
 }
@@ -869,15 +938,18 @@ async fn ai_suggestions_cascade_on_document_delete() {
         .execute(&ctx.state.pool)
         .await
         .expect("hard-delete document");
-    let lignes: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE document_id = $1")
-        .bind(&id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .expect("comptage après purge");
-    assert_eq!(lignes.0, 0, "CASCADE : suggestions emportées avec le document");
+    let lignes: (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM ai_suggestions WHERE document_id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("comptage après purge");
+    assert_eq!(
+        lignes.0, 0,
+        "CASCADE : suggestions emportées avec le document"
+    );
     ctx.teardown().await;
 }
-
 
 // ---------------------------------------------------------------------------
 // Review fix (I2 / I4) — Review Focus 2/3 épinglés + garde titre humain
@@ -897,7 +969,11 @@ async fn classify_skipped_no_meta_job() {
     mount_docia_skipped(&ctx.ai_server, "sk1").await;
 
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
 
@@ -907,13 +983,12 @@ async fn classify_skipped_no_meta_job() {
     assert!(!ai_suggested);
     // Review Focus 3 : skipped → le worker n'enfile JAMAIS de job `meta`
     // (une seule tentative par ingestion).
-    let meta: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
-    )
-    .bind(&id)
-    .fetch_optional(&ctx.state.pool)
-    .await
-    .expect("SELECT job meta");
+    let meta: Option<String> =
+        sqlx::query_scalar("SELECT id FROM jobs WHERE document_id = $1 AND job_type = 'meta'")
+            .bind(&id)
+            .fetch_optional(&ctx.state.pool)
+            .await
+            .expect("SELECT job meta");
     assert!(meta.is_none(), "skipped : aucun job meta enqueue");
     ctx.teardown().await;
 }
@@ -927,7 +1002,11 @@ async fn classify_error_status_no_write() {
     mount_docia_result(&ctx.ai_server, "er1", "error", None).await;
 
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
 
@@ -951,7 +1030,11 @@ async fn classify_poll_timeout_leaves_untyped() {
     mount_docia_result(&ctx.ai_server, "to1", "running", None).await;
 
     let applied = ged_am::ai::classify_document(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
 
@@ -1007,19 +1090,28 @@ async fn meta_titre_custom_not_overwritten() {
         .await;
 
     let applied = ged_am::ai::extract_meta(
-        &ctx.state.pool, &ctx.ged, &ctx.state, ctx.uploads.path().to_str().unwrap(), &id,
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
     )
     .await;
-    assert!(applied, "les dates vides sont suggérées malgré le titre humain");
+    assert!(
+        applied,
+        "les dates vides sont suggérées malgré le titre humain"
+    );
 
-    let (titre, keys): (String, Value) = sqlx::query_as(
-        "SELECT titre, ai_meta_keys FROM documents WHERE id = $1",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("état méta");
-    assert_eq!(titre, "Titre humain choisi", "garde titre = filename : jamais écrasé");
+    let (titre, keys): (String, Value) =
+        sqlx::query_as("SELECT titre, ai_meta_keys FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("état méta");
+    assert_eq!(
+        titre, "Titre humain choisi",
+        "garde titre = filename : jamais écrasé"
+    );
     let keys: std::collections::BTreeSet<String> = keys
         .as_array()
         .expect("tableau ai_meta_keys")
@@ -1030,5 +1122,78 @@ async fn meta_titre_custom_not_overwritten() {
         !keys.contains("titre"),
         "le titre non écrit n'est PAS marqué (attribution vérace), clés = {keys:?}"
     );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 3 — opt-out au dépôt (migration 021) : le pipeline automatique
+// SAUTE doc-ia (classify/meta/identity), extraction + sync inchangés
+// ---------------------------------------------------------------------------
+
+/// Doc SANS type + `ai_opt_out=true` (design 2026-12-17-ged-ia-depot-phase1)
+/// : le job `extract` (PDF réel extractible → Text) termine done, SANS
+/// AUCUN POST doc-ia, sans job `meta`/`identity` enfilé, avec job `sync` —
+/// la recherche reste alimentée. La relance manuelle manager (job
+/// `classify`) n'est PAS couverte ici : elle n'a pas la garde (plan Task 3).
+#[tokio::test]
+async fn extract_opt_out_skips_docia_pipeline() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET ai_opt_out = TRUE WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("pose opt-out");
+    std::fs::write(
+        ctx.uploads.path().join(format!("{id}.pdf")),
+        minimal_pdf("Optout doc test content 1234567890 AB"),
+    )
+    .expect("écriture upload extractible");
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract claimé");
+
+    let (state, _attempts): (String, i32) = sqlx::query_as(
+        "SELECT state, attempts FROM jobs WHERE document_id = $1 AND job_type = 'extract'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("job extract lu");
+    assert_eq!(state, "done", "extract terminé normalement");
+
+    assert_eq!(
+        docia_calls(&ctx.ai_server).await,
+        0,
+        "aucune analyse doc-ia lancée (opt-out)"
+    );
+
+    let (type_id, ai_suggested): (Option<String>, bool) =
+        sqlx::query_as("SELECT type_id, ai_suggested FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert!(type_id.is_none(), "type jamais posé (opt-out)");
+    assert!(!ai_suggested, "jamais marqué ai_suggested");
+
+    let autres: Vec<String> = sqlx::query_scalar(
+        "SELECT job_type FROM jobs WHERE document_id = $1 AND job_type IN ('meta','identity')",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs IA automatiques lus");
+    assert!(autres.is_empty(), "aucun job meta/identity : {autres:?}");
+
+    let syncs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs sync lus");
+    assert_eq!(syncs, 1, "sync enfilé (recherche alimentée)");
+
     ctx.teardown().await;
 }

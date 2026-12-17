@@ -239,8 +239,12 @@ async fn worker_loop(state: Arc<AppState>, ged: Arc<GedSettings>) {
         1,
         100,
     );
-    let concurrency =
-        parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(), 2, 1, 8);
+    let concurrency = parse_usize_env(
+        std::env::var("GED_WORKER_CONCURRENCY").ok().as_deref(),
+        2,
+        1,
+        8,
+    );
     // Auto-scaling (vague 2.1) : la concurrence suit la backlog pending
     // (repos = MIN, pic = ceil(pending/batch) borné MAX — un dépôt massif
     // déclenche la concurrence maximale sans intervention). Actif PAR
@@ -249,13 +253,15 @@ async fn worker_loop(state: Arc<AppState>, ged: Arc<GedSettings>) {
     // 1..=8 (RAM du container : tesseract est le poste dominant) et
     // normalisés (max ≥ min).
     let autoscale = autoscale_enabled(std::env::var("GED_WORKER_AUTOSCALE").ok().as_deref());
-    let conc_min =
-        parse_usize_env(std::env::var("GED_WORKER_CONCURRENCY_MIN").ok().as_deref(), 1, 1, 8);
+    let conc_min = parse_usize_env(
+        std::env::var("GED_WORKER_CONCURRENCY_MIN").ok().as_deref(),
+        1,
+        1,
+        8,
+    );
     // max ≥ min : l'enveloppe normalisée (le parse borne déjà les deux).
     let conc_max = parse_usize_env(
-        std::env::var("GED_WORKER_CONCURRENCY_MAX")
-            .ok()
-            .as_deref(),
+        std::env::var("GED_WORKER_CONCURRENCY_MAX").ok().as_deref(),
         4,
         1,
         8,
@@ -267,9 +273,12 @@ async fn worker_loop(state: Arc<AppState>, ged: Arc<GedSettings>) {
     // GED_WORKER_INSTANCE_ID (défaut hostname) — lus au démarrage de la
     // boucle (l'env est stable en runtime), parse défensif
     // [`parse_usize_env`] (config hostile → défauts, jamais bail absurde).
-    let lease_secs =
-        parse_usize_env(std::env::var("GED_WORKER_LEASE_SECONDS").ok().as_deref(), 900, 60, 3600)
-            as u64;
+    let lease_secs = parse_usize_env(
+        std::env::var("GED_WORKER_LEASE_SECONDS").ok().as_deref(),
+        900,
+        60,
+        3600,
+    ) as u64;
     let instance = instance_id();
     if autoscale {
         info!(
@@ -291,7 +300,12 @@ async fn worker_loop(state: Arc<AppState>, ged: Arc<GedSettings>) {
         // par la backlog pending (`concurrency_for_backlog` — count léger
         // sur l'index partiel `idx_jobs_state`, une requête par cycle).
         let concurrency_cycle = if autoscale {
-            concurrency_for_backlog(pending_jobs(&state.pool).await, batch_size, conc_min, conc_max)
+            concurrency_for_backlog(
+                pending_jobs(&state.pool).await,
+                batch_size,
+                conc_min,
+                conc_max,
+            )
         } else {
             concurrency
         };
@@ -411,9 +425,8 @@ pub async fn claim_jobs(
     // d'abord » est vrai pour la SÉLECTION (LIMIT … ORDER BY) ET pour le
     // vecteur retourné (ordre de spawn des traitements quand concurrency
     // < batch_size).
-    let mut rows =
-        sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
-            "UPDATE jobs SET state='running', updated_at=NOW(), claimed_by=$1, \
+    let mut rows = sqlx::query_as::<_, (String, String, String, i32, chrono::DateTime<Utc>)>(
+        "UPDATE jobs SET state='running', updated_at=NOW(), claimed_by=$1, \
               lease_until=NOW()+make_interval(secs=>$2) WHERE id IN ( \
               SELECT id FROM jobs \
               WHERE (state='pending' \
@@ -421,14 +434,14 @@ pub async fn claim_jobs(
               OR (state='running' AND (lease_until IS NULL OR lease_until < NOW())) \
               ORDER BY created_at LIMIT $3 FOR UPDATE SKIP LOCKED) \
              RETURNING id, document_id, job_type, attempts, created_at",
-        )
-        .bind(instance_id)
-        .bind(lease_secs as f64)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .inspect_err(|err| error!("❌ Claim batch jobs : {err}"))
-        .unwrap_or_default();
+    )
+    .bind(instance_id)
+    .bind(lease_secs as f64)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .inspect_err(|err| error!("❌ Claim batch jobs : {err}"))
+    .unwrap_or_default();
     rows.sort_by(|a, b| a.4.cmp(&b.4));
     rows.into_iter()
         .map(|(id, document_id, job_type, attempts, _)| (id, document_id, job_type, attempts))
@@ -458,12 +471,7 @@ pub fn autoscale_enabled(raw: Option<&str>) -> bool {
 /// (CPU/RAM rendus : tesseract est le poste dominant du container 2G).
 /// Pure et bornée : `min`/`max` hostiles sont normalisés (jamais 0,
 /// max ≥ min).
-pub fn concurrency_for_backlog(
-    pending: usize,
-    batch_size: usize,
-    min: usize,
-    max: usize,
-) -> usize {
+pub fn concurrency_for_backlog(pending: usize, batch_size: usize, min: usize, max: usize) -> usize {
     let min = min.max(1);
     let batch_size = batch_size.max(1); // « pure et bornée » inconditionnel : jamais de div/0
     let max = max.max(min);
@@ -552,8 +560,14 @@ async fn process_job(
             // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
             // : best-effort — le résultat booléen est ignoré, l'IA ne fait
             // JAMAIS échouer le worker (miroir classification v1).
-            ai::extract_meta(&state.pool, ged, &state, &state.cfg.uploads_dir, document_id)
-                .await;
+            ai::extract_meta(
+                &state.pool,
+                ged,
+                &state,
+                &state.cfg.uploads_dir,
+                document_id,
+            )
+            .await;
             let _ = complete_job(&state.pool, job_id).await;
         }
         other => {
@@ -575,13 +589,13 @@ async fn process_extract(
     document_id: &str,
     attempts: i32,
 ) {
-    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
-        "SELECT stored_path, mime_type, text_content, type_id FROM documents WHERE id = $1",
+    let row = sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>, bool)>(
+        "SELECT stored_path, mime_type, text_content, type_id, ai_opt_out FROM documents WHERE id = $1",
     )
     .bind(document_id)
     .fetch_optional(&state.pool)
     .await;
-    let (stored_path, mime_type, text_content, type_id) = match row {
+    let (stored_path, mime_type, text_content, type_id, ai_opt_out) = match row {
         Ok(Some(row)) => row,
         Ok(None) => {
             warn!("⚠️ Job {job_id} : document {document_id} introuvable — job terminé");
@@ -632,7 +646,11 @@ async fn process_extract(
             // jamais échouer l'ingestion, et le job `sync` enqueue plus bas
             // indexera le type appliqué (une seule passe Meili).
             let mut classified = false;
-            if ged.ged_ai_enabled && text_content.is_none() && type_id.is_none() {
+            // Opt-out au dépôt (migration 021, design 2026-12-17) : AUCUNE
+            // écriture automatique (classify/meta/identity sautés) —
+            // extraction + sync restent inconditionnels ; la relance
+            // manuelle manager (job `classify`) n'a PAS cette garde.
+            if ged.ged_ai_enabled && !ai_opt_out && text_content.is_none() && type_id.is_none() {
                 // v0.4 bascule doc-ia : le FICHIER est envoyé au service
                 // partagé M2M (extraction/OCR/vision chez doc-ia — plus
                 // aucune rasterisation locale). Best-effort inchangé.
@@ -652,6 +670,7 @@ async fn process_extract(
             // était DÉJÀ typé. Échec de classification → pas de meta (une
             // seule tentative par ingestion). Best-effort (INSERT loggé).
             if ged.ged_ai_enabled
+                && !ai_opt_out
                 && text_content.is_none()
                 && (classified || type_id.is_some())
             {
@@ -675,7 +694,7 @@ async fn process_extract(
             // présent) n'enfile PAS — l'identité d'un document rattaché ou
             // suggéré n'est jamais revue à l'aveugle. Best-effort (INSERT
             // loggé — une panne DB ici ne touche pas le résultat extract).
-            if ged.ged_identity_match && text_content.is_none() {
+            if ged.ged_identity_match && !ai_opt_out && text_content.is_none() {
                 let identity_job_id = uuid::Uuid::new_v4().to_string();
                 if let Err(err) = sqlx::query(
                     "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
@@ -694,13 +713,12 @@ async fn process_extract(
             // le texte est déjà en base (source de vérité) : une panne
             // Meili ne fait que retarder le push (retry/backoff du sync).
             let sync_job_id = uuid::Uuid::new_v4().to_string();
-            if let Err(err) = sqlx::query(
-                "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-            )
-            .bind(&sync_job_id)
-            .bind(document_id)
-            .execute(&state.pool)
-            .await
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
             {
                 error!("❌ Enqueue job sync ({document_id}) : {err}");
             }
@@ -725,13 +743,12 @@ async fn process_extract(
             // Fin d'extract réussi (indexed OU skipped) → sync (spec v2 §6 :
             // un doc skipped reste indexable par titre/filename/personne).
             let sync_job_id = uuid::Uuid::new_v4().to_string();
-            if let Err(err) = sqlx::query(
-                "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-            )
-            .bind(&sync_job_id)
-            .bind(document_id)
-            .execute(&state.pool)
-            .await
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
             {
                 error!("❌ Enqueue job sync ({document_id}) : {err}");
             }
@@ -755,33 +772,37 @@ async fn process_classify(
     job_id: &str,
     document_id: &str,
 ) {
-    let classified =
-        ai::classify_document(&state.pool, ged, &state, &state.cfg.uploads_dir, document_id).await;
+    let classified = ai::classify_document(
+        &state.pool,
+        ged,
+        &state,
+        &state.cfg.uploads_dir,
+        document_id,
+    )
+    .await;
     if classified {
         // Méta en cascade (miroir process_extract : le type vient d'être
         // posé par l'IA, l'enrichissement suit immédiatement) — best-effort
         // (INSERT loggé, jamais bloquant).
         let meta_job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')",
-        )
-        .bind(&meta_job_id)
-        .bind(document_id)
-        .execute(&state.pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')")
+                .bind(&meta_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
         {
             error!("❌ Enqueue job meta ({document_id}) : {err}");
         }
         // Sync Meili : sans lui, la recherche ne verrait le type appliqué
         // qu'au prochain push du document (miroir ruling 1 de l'ingestion).
         let sync_job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
-        )
-        .bind(&sync_job_id)
-        .bind(document_id)
-        .execute(&state.pool)
-        .await
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                .bind(&sync_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
         {
             error!("❌ Enqueue job sync ({document_id}) : {err}");
         }
@@ -797,7 +818,13 @@ async fn process_classify(
 /// en panne (rebuild admin pour rattraper). Document supprimé/purgé
 /// entre-temps → job terminé (le DELETE handler et la purge ont déjà
 /// retiré l'index).
-async fn process_sync(state: &Arc<AppState>, ged: &Arc<GedSettings>, job_id: &str, document_id: &str, attempts: i32) {
+async fn process_sync(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    job_id: &str,
+    document_id: &str,
+    attempts: i32,
+) {
     let row = sqlx::query_as::<_, DocumentRow>(&format!(
         "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
     ))
@@ -807,9 +834,7 @@ async fn process_sync(state: &Arc<AppState>, ged: &Arc<GedSettings>, job_id: &st
     let row = match row {
         Ok(Some(row)) => row,
         Ok(None) => {
-            warn!(
-                "⚠️ Job {job_id} : document {document_id} supprimé — sync annulé (index à jour)"
-            );
+            warn!("⚠️ Job {job_id} : document {document_id} supprimé — sync annulé (index à jour)");
             let _ = complete_job(&state.pool, job_id).await;
             return;
         }
@@ -830,25 +855,21 @@ async fn process_sync(state: &Arc<AppState>, ged: &Arc<GedSettings>, job_id: &st
     // Lecture du texte (G7) : un échec DB est LOGGÉ (warn) — le push part
     // sans text_content plutôt qu'en silence (le rebuild admin
     // resynchronisera ; le `ok().flatten()` antérieur masquait la panne).
-    let text: Option<String> =
-        match sqlx::query_as::<_, (Option<String>,)>(
-            "SELECT text_content FROM documents WHERE id = $1",
-        )
-        .bind(document_id)
-        .fetch_optional(&state.pool)
-        .await
-        {
-            Ok(Some((text,))) => text,
-            Ok(None) => None,
-            Err(err) => {
-                warn!(
-                    "⚠️ Lecture text_content ({document_id}) impossible — push sans texte : {err}"
-                );
-                None
-            }
-        };
-    let truncated =
-        text.map(|text| truncate_text(&text, ged.ged_text_max_bytes).to_string());
+    let text: Option<String> = match sqlx::query_as::<_, (Option<String>,)>(
+        "SELECT text_content FROM documents WHERE id = $1",
+    )
+    .bind(document_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some((text,))) => text,
+        Ok(None) => None,
+        Err(err) => {
+            warn!("⚠️ Lecture text_content ({document_id}) impossible — push sans texte : {err}");
+            None
+        }
+    };
+    let truncated = text.map(|text| truncate_text(&text, ged.ged_text_max_bytes).to_string());
     let doc = meili_doc_json(&row, truncated.as_deref());
 
     let client = MeiliClient::from_settings(ged);
@@ -860,9 +881,7 @@ async fn process_sync(state: &Arc<AppState>, ged: &Arc<GedSettings>, job_id: &st
         // Retry 3 identiques à extract, SANS toucher search_status (le
         // texte est déjà extrait et en base — une panne Meili n'est pas
         // un échec d'extraction ; le rebuild admin resynchronisera).
-        Err(err) => {
-            fail_job(&state.pool, job_id, document_id, attempts, &err, false).await
-        }
+        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err, false).await,
     }
 }
 
@@ -978,11 +997,10 @@ pub async fn sweep_retention(
             return 0;
         }
     };
-    let locked = sqlx::query_scalar::<_, bool>(
-        "SELECT pg_try_advisory_lock(hashtext('ged-am:sweep'))",
-    )
-    .fetch_one(&mut *lock_conn)
-    .await;
+    let locked =
+        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(hashtext('ged-am:sweep'))")
+            .fetch_one(&mut *lock_conn)
+            .await;
     match locked {
         Ok(true) => {}
         Ok(false) => {
@@ -1014,11 +1032,10 @@ pub async fn sweep_retention(
     // Libération normale : la connexion est REPRISE au guard (le drop
     // ultérieur devient un no-op), l'unlock est tenté explicitement.
     let mut lock_conn = guard.take().expect("connexion du lock sous le guard");
-    let unlocked = sqlx::query_scalar::<_, bool>(
-        "SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))",
-    )
-    .fetch_one(&mut *lock_conn)
-    .await;
+    let unlocked =
+        sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock(hashtext('ged-am:sweep'))")
+            .fetch_one(&mut *lock_conn)
+            .await;
     if !matches!(unlocked, Ok(true)) {
         // Unlock non confirmé : la session peut retenir le lock — fermeture
         // explicite (le close libère le lock session-scoped, parité crash).
@@ -1085,7 +1102,17 @@ async fn sweep_retention_locked(
     ged: &Arc<GedSettings>,
     today: NaiveDate,
 ) -> usize {
-    let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>, Option<NaiveDate>)>(
+    let rows = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<NaiveDate>,
+        ),
+    >(
         "SELECT id, stored_path, titre, filename, sha256, retention_until \
          FROM documents WHERE retention_until < $1",
     )
@@ -1168,9 +1195,7 @@ async fn sweep_retention_locked(
         Ok(result) => {
             let purged_jobs = result.rows_affected();
             if purged_jobs > 0 {
-                info!(
-                    "🧹 Sweep rétention : {purged_jobs} job(s) 'done' > 7 jours purgé(s)"
-                );
+                info!("🧹 Sweep rétention : {purged_jobs} job(s) 'done' > 7 jours purgé(s)");
             }
         }
         Err(err) => error!("❌ Sweep rétention : purge des jobs 'done' impossible : {err}"),
@@ -1221,8 +1246,7 @@ mod tests {
         let first = instance_id_from(None, None, None);
         let second = instance_id_from(None, None, None);
 
-        let parsed =
-            uuid::Uuid::parse_str(&first).expect("repli parseable comme uuid");
+        let parsed = uuid::Uuid::parse_str(&first).expect("repli parseable comme uuid");
         assert_ne!(
             parsed.get_version_num(),
             0,
@@ -1237,8 +1261,7 @@ mod tests {
     /// retombe sur /etc/hostname, tous vides → uuid.
     #[test]
     fn instance_id_empty_values_skipped() {
-        let from_hostname =
-            instance_id_from(Some(String::new()), Some("  wkr-a  ".into()), None);
+        let from_hostname = instance_id_from(Some(String::new()), Some("  wkr-a  ".into()), None);
         assert_eq!(from_hostname, "wkr-a", "env vide ignorée, hostname trimé");
 
         let uuid = instance_id_from(Some(String::new()), Some("   ".into()), None);
