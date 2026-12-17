@@ -125,8 +125,7 @@ fn person_matches(text_tokens: &[&str], person: &Person) -> bool {
     direct.extend_from_slice(&nom_tokens);
     let mut inverse = nom_tokens.clone();
     inverse.extend_from_slice(&prenom_tokens);
-    contains_token_sequence(text_tokens, &direct)
-        || contains_token_sequence(text_tokens, &inverse)
+    contains_token_sequence(text_tokens, &direct) || contains_token_sequence(text_tokens, &inverse)
 }
 
 /// Sous-séquence consécutive exacte de tokens (word-boundary strict :
@@ -135,7 +134,8 @@ fn contains_token_sequence(words: &[&str], needle_tokens: &[&str]) -> bool {
     if needle_tokens.is_empty() || needle_tokens.len() > words.len() {
         return false;
     }
-    (0..=words.len() - needle_tokens.len()).any(|i| &words[i..i + needle_tokens.len()] == needle_tokens)
+    (0..=words.len() - needle_tokens.len())
+        .any(|i| &words[i..i + needle_tokens.len()] == needle_tokens)
 }
 
 /// Kinds de fiches candidates pour un type de document :
@@ -187,7 +187,15 @@ pub async fn run_identity_job(
 ) -> IdentityOutcome {
     // 0. Lecture du document + du type (LEFT JOIN : type NULL = candidats
     //    des deux kinds).
-    let row = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>)>(
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ),
+    >(
         "SELECT d.text_content, d.type_id, d.ext_id, t.applies_to \
          FROM documents d LEFT JOIN document_types t ON t.id = d.type_id \
          WHERE d.id = $1 AND d.deleted_at IS NULL",
@@ -363,9 +371,7 @@ async fn attach_or_suggest(
             });
             match ai::store_suggestion(pool, document_id, "identity", &result).await {
                 Ok(()) => {
-                    info!(
-                        "🪪 identity {document_id} : {n} homonymes — suggestion posée"
-                    );
+                    info!("🪪 identity {document_id} : {n} homonymes — suggestion posée");
                     IdentityOutcome::Suggested
                 }
                 Err(err) => {
@@ -487,9 +493,14 @@ async fn doc_ia_candidate(
         "locale": "fra"
     });
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
-    let Some(analysis_id) =
-        docia::post_analysis(state, file_bytes, filename.as_deref().unwrap_or("document"), mime, profile)
-            .await
+    let Some(analysis_id) = docia::post_analysis(
+        state,
+        file_bytes,
+        filename.as_deref().unwrap_or("document"),
+        mime,
+        profile,
+    )
+    .await
     else {
         warn!("🪪 identity {document_id} : doc-ia indisponible (POST) — pas de candidat");
         return IdentityOutcome::Nothing;

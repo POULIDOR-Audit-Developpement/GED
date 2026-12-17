@@ -19,8 +19,8 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config,
+    app_router, apply_app_migrations, fresh_pool, request, serve, setup_test_db, state_with_jwks,
+    teardown_db, test_config,
 };
 use serde_json::{json, Value};
 use wiremock::MockServer;
@@ -76,13 +76,15 @@ impl Ctx {
 
     /// Insert minimal d'un job (job_type 'extract', état paramétrable).
     async fn insert_job(&self, document_id: &str, state: &str) {
-        sqlx::query("INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, 'extract', $3)")
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(document_id)
-            .bind(state)
-            .execute(&self.pool)
-            .await
-            .expect("INSERT direct job");
+        sqlx::query(
+            "INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, 'extract', $3)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(document_id)
+        .bind(state)
+        .execute(&self.pool)
+        .await
+        .expect("INSERT direct job");
     }
 
     async fn tick(&self) -> Value {
@@ -91,22 +93,24 @@ impl Ctx {
             request("GET", "/api/documents/ai-progress", Some(&self.user), None),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "ticker doit répondre 200");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "ticker doit répondre 200"
+        );
         body
     }
 
     /// Insert d'un job typé (job_type + état paramétrables).
     async fn insert_job_as(&self, document_id: &str, job_type: &str, state: &str) {
-        sqlx::query(
-            "INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(document_id)
-        .bind(job_type)
-        .bind(state)
-        .execute(&self.pool)
-        .await
-        .expect("INSERT direct job typé");
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type, state) VALUES ($1, $2, $3, $4)")
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(document_id)
+            .bind(job_type)
+            .bind(state)
+            .execute(&self.pool)
+            .await
+            .expect("INSERT direct job typé");
     }
 
     /// Tick avec filtre `ids` (surveillance « IA en direct » du front).
@@ -121,7 +125,11 @@ impl Ctx {
             ),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "ticker avec ids doit répondre 200");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "ticker avec ids doit répondre 200"
+        );
         body
     }
 
@@ -185,13 +193,12 @@ async fn ai_progress_indexes_presents() {
     .await;
     assert_eq!(body["in_flight"], json!(0));
     for index in ["idx_documents_updated_at", "idx_jobs_updated_at"] {
-        let (found,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1",
-        )
-        .bind(index)
-        .fetch_one(&ctx.pool)
-        .await
-        .expect("SELECT pg_indexes");
+        let (found,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM pg_indexes WHERE indexname = $1")
+                .bind(index)
+                .fetch_one(&ctx.pool)
+                .await
+                .expect("SELECT pg_indexes");
         assert_eq!(found, 1, "index manquant : {index}");
     }
     ctx.teardown().await;
@@ -290,7 +297,10 @@ async fn ai_progress_ids_absent_ou_inconnus() {
     let Some(ctx) = mount().await else { return };
 
     let body = ctx.tick().await;
-    assert!(body["active"].is_array(), "active présent même sans ids : {body}");
+    assert!(
+        body["active"].is_array(),
+        "active présent même sans ids : {body}"
+    );
     assert!(active_ids(&body).is_empty());
 
     let body = ctx
@@ -305,12 +315,11 @@ async fn ai_progress_ids_absent_ou_inconnus() {
 #[tokio::test]
 async fn debug_migration_019() {
     let Some(ctx) = mount().await else { return };
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT version, filename FROM schema_migrations ORDER BY version",
-    )
-    .fetch_all(&ctx.pool)
-    .await
-    .expect("schema_migrations");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT version, filename FROM schema_migrations ORDER BY version")
+            .fetch_all(&ctx.pool)
+            .await
+            .expect("schema_migrations");
     eprintln!("MIGRATIONS: {rows:?}");
     let checks: Vec<(String, String)> = sqlx::query_as(
         "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint \
@@ -323,14 +332,16 @@ async fn debug_migration_019() {
     ctx.teardown().await;
 }
 
-/// Design 2026-12-14-meta-fail-visibility : `meta_failed` = ids dont le
-/// DERNIER event IA est `meta_failed` (relance IA échouée : doc-ia
-/// indisponible / status error / timeout). Pinés :
+/// Design 2026-12-14-meta-fail-visibility + 2026-12-17-ged-ia-depot-phase1 :
+/// `ai_failed` = ids dont le DERNIER event IA est `meta_failed`
+/// (enrichissement échoué) OU `classify_failed` (classification échouée :
+/// doc-ia indisponible / status error / timeout — miroir Task 5). Pinés :
 /// - relance réussie (event `meta_done` plus récent) → id ABSENT — le
 ///   bandeau « Détection IA indisponible » disparaît après le remède qu'il
 ///   recommande (review Critical 2) ;
 /// - édition humaine des métadonnées (`manual_edit` plus récent) → id ABSENT
 ///   (review Important : le PUT humain efface l'état d'échec) ;
+/// - classification échouée en DERNIER event (`classify_failed`) → PRÉSENT ;
 /// - timestamps explicites → l'ordre DISTINCT ON est déterministe.
 #[tokio::test]
 async fn meta_failed_ids_filtre_dernier_event() {
@@ -339,15 +350,19 @@ async fn meta_failed_ids_filtre_dernier_event() {
     let doc_fail = ctx.insert_document().await;
     let doc_done = ctx.insert_document().await;
     let doc_manual = ctx.insert_document().await;
+    let doc_classify = ctx.insert_document().await;
 
     ctx.insert_event(&doc_fail, "meta_failed", 0).await;
     ctx.insert_event(&doc_done, "meta_failed", 0).await;
     ctx.insert_event(&doc_done, "meta_done", 5).await;
     ctx.insert_event(&doc_manual, "meta_failed", 0).await;
     ctx.insert_event(&doc_manual, "manual_edit", 5).await;
+    ctx.insert_event(&doc_classify, "classify_failed", 0).await;
 
-    let body = ctx.tick_ids(&[&doc_fail, &doc_done, &doc_manual]).await;
-    let failed: Vec<String> = body["meta_failed"]
+    let body = ctx
+        .tick_ids(&[&doc_fail, &doc_done, &doc_manual, &doc_classify])
+        .await;
+    let failed: Vec<String> = body["ai_failed"]
         .as_array()
         .map(|items| {
             items
@@ -359,12 +374,13 @@ async fn meta_failed_ids_filtre_dernier_event() {
     let mut sorted = failed.clone();
     sorted.sort();
 
-    let mut expected = vec![doc_fail.clone()];
+    let mut expected = vec![doc_fail.clone(), doc_classify.clone()];
     expected.sort();
     assert_eq!(
         sorted, expected,
-        "meta_failed = ids dont le DERNIER event est meta_failed : doc_done effacé \
-         par meta_done (relance réussie), doc_manual par manual_edit (édition humaine)"
+        "ai_failed = ids dont le DERNIER event est meta_failed OU classify_failed : \
+         doc_done effacé par meta_done (relance réussie), doc_manual par manual_edit \
+         (édition humaine), doc_classify présent (classification échouée)"
     );
 
     ctx.teardown().await;

@@ -103,23 +103,22 @@ pub async fn ensure_document_allowed(
     if domains.is_none() {
         return Ok(());
     }
-    let type_domain = match sqlx::query_as::<_, (String,)>(
-        "SELECT domain FROM document_types WHERE id = $1",
-    )
-    .bind(type_id)
-    .fetch_optional(pool)
-    .await
-    {
-        Ok(Some((domain,))) => domain,
-        Ok(None) => return Ok(()),
-        Err(err) => {
-            error!("❌ Lecture domaine type ({type_id}) : {err}");
-            return Err(detail_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Opération impossible : {err}"),
-            ));
-        }
-    };
+    let type_domain =
+        match sqlx::query_as::<_, (String,)>("SELECT domain FROM document_types WHERE id = $1")
+            .bind(type_id)
+            .fetch_optional(pool)
+            .await
+        {
+            Ok(Some((domain,))) => domain,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                error!("❌ Lecture domaine type ({type_id}) : {err}");
+                return Err(detail_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Opération impossible : {err}"),
+                ));
+            }
+        };
     if type_allowed(domains.as_ref(), &type_domain) {
         Ok(())
     } else {
@@ -165,7 +164,10 @@ fn user_domain_json(row: &UserDomain) -> Value {
     json!({"sub": row.sub, "domain": row.domain})
 }
 
-async fn list_domains(State(state): State<Arc<AppState>>, _guard: hub_client::auth::RoleGuard) -> Response {
+async fn list_domains(
+    State(state): State<Arc<AppState>>,
+    _guard: hub_client::auth::RoleGuard,
+) -> Response {
     // Ordonnée (sub, domain) — listing admin déterministe.
     let rows = sqlx::query_as::<_, UserDomain>(
         "SELECT sub, domain FROM user_domains ORDER BY sub ASC, domain ASC",
@@ -173,8 +175,9 @@ async fn list_domains(State(state): State<Arc<AppState>>, _guard: hub_client::au
     .fetch_all(&state.pool)
     .await;
     match rows {
-        Ok(rows) => Json(json!(rows.iter().map(user_domain_json).collect::<Vec<_>>()))
-            .into_response(),
+        Ok(rows) => {
+            Json(json!(rows.iter().map(user_domain_json).collect::<Vec<_>>())).into_response()
+        }
         Err(err) => db_error("Liste habilitations", err),
     }
 }
@@ -203,12 +206,11 @@ async fn create_domain(
             "Domaine invalide : rh ou medicosocial attendu".to_string(),
         );
     }
-    let inserted =
-        sqlx::query("INSERT INTO user_domains (sub, domain) VALUES ($1, $2)")
-            .bind(input.sub.trim())
-            .bind(&input.domain)
-            .execute(&state.pool)
-            .await;
+    let inserted = sqlx::query("INSERT INTO user_domains (sub, domain) VALUES ($1, $2)")
+        .bind(input.sub.trim())
+        .bind(&input.domain)
+        .execute(&state.pool)
+        .await;
     match inserted {
         Ok(_) => (
             StatusCode::CREATED,

@@ -114,27 +114,15 @@ impl GedSettings {
         F: Fn(&str) -> Option<String>,
     {
         GedSettings {
-            ged_max_file_size_bytes: get_or_parse(
-                &lookup,
-                "GED_MAX_FILE_SIZE_BYTES",
-                52_428_800,
-            ),
-            ged_max_files_per_upload: get_or_parse(
-                &lookup,
-                "GED_MAX_FILES_PER_UPLOAD",
-                1000,
-            ),
+            ged_max_file_size_bytes: get_or_parse(&lookup, "GED_MAX_FILE_SIZE_BYTES", 52_428_800),
+            ged_max_files_per_upload: get_or_parse(&lookup, "GED_MAX_FILES_PER_UPLOAD", 1000),
             ged_worker_enabled: get_or(&lookup, "GED_WORKER_ENABLED", "1") != "0",
             ged_worker_poll_ms: get_or_parse(&lookup, "GED_WORKER_POLL_MS", 2000),
             ged_ocr_lang: get_or(&lookup, "GED_OCR_LANG", "fra"),
             ged_ocr_dpi: get_or_parse(&lookup, "GED_OCR_DPI", 300),
             ged_text_max_bytes: get_or_parse(&lookup, "GED_TEXT_MAX_BYTES", 2_000_000),
             ged_metadata_max_bytes: get_or_parse(&lookup, "GED_METADATA_MAX_BYTES", 8192),
-            ged_retention_warning_days: get_or_parse(
-                &lookup,
-                "GED_RETENTION_WARNING_DAYS",
-                30,
-            ),
+            ged_retention_warning_days: get_or_parse(&lookup, "GED_RETENTION_WARNING_DAYS", 30),
             meili_url: get_or(&lookup, "MEILI_URL", "http://meilisearch:7700"),
             meili_master_key: get_or(&lookup, "MEILI_MASTER_KEY", ""),
             meili_index: get_or(&lookup, "MEILI_INDEX", "documents"),
@@ -189,9 +177,10 @@ mod tests {
         assert!(!ged.ged_ai_enabled, "IA OFF par défaut (GED_AI_ENABLED)");
         assert_eq!(ged.ged_ai_timeout_ms, 60_000, "patience polling doc-ia");
         assert!(ged.ged_identity_match, "knob identity ACTIF par défaut");
-        let on = GedSettings::from_map(&BTreeMap::from([
-            ("GED_AI_ENABLED".to_string(), "1".to_string()),
-        ]));
+        let on = GedSettings::from_map(&BTreeMap::from([(
+            "GED_AI_ENABLED".to_string(),
+            "1".to_string(),
+        )]));
         assert!(on.ged_ai_enabled);
     }
 
@@ -199,9 +188,10 @@ mod tests {
     fn identity_match_knob_independent_of_ai() {
         // Le knob est indépendant de GED_AI_ENABLED : IA OFF + knob absent
         // → détection locale active ; IA ON + knob "0" → job sauté.
-        let off_knob = GedSettings::from_map(&BTreeMap::from([
-            ("GED_IDENTITY_MATCH".to_string(), "0".to_string()),
-        ]));
+        let off_knob = GedSettings::from_map(&BTreeMap::from([(
+            "GED_IDENTITY_MATCH".to_string(),
+            "0".to_string(),
+        )]));
         assert!(!off_knob.ged_identity_match, "SEUL \"0\" désactive");
         assert!(!off_knob.ged_ai_enabled, "GED_AI_ENABLED intact (défaut 0)");
         let mixed = GedSettings::from_map(&BTreeMap::from([

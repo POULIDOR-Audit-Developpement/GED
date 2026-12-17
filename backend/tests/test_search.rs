@@ -32,17 +32,16 @@ mod common;
 
 use std::sync::Arc;
 
+use chrono::{NaiveDate, Utc};
 use common::{
     app_router_with_ged, apply_app_migrations, file_part, fresh_pool, grant_domains, has_bin,
-    minimal_pdf,
-    mount_meili, multipart_request, received_count, received_json, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config, text_part,
+    minimal_pdf, mount_meili, multipart_request, received_count, received_json, request, serve,
+    setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::meili::{MeiliClient, FILTERABLE_ATTRIBUTES};
 use ged_am::routes::documents::{meili_doc_json, DocumentRow};
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
-use chrono::{NaiveDate, Utc};
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -175,15 +174,13 @@ async fn search_injects_domain_filter() {
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
     Mock::given(method("POST"))
         .and(path(SEARCH_ROUTE))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({
-                "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
-                "totalHits": 1,
-                "facetDistribution": {"type_code": {"contrat": 1}},
-                "page": 1,
-                "hitsPerPage": 20,
-            })),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
+            "totalHits": 1,
+            "facetDistribution": {"type_code": {"contrat": 1}},
+            "page": 1,
+            "hitsPerPage": 20,
+        })))
         .mount(&ctx.server)
         .await;
 
@@ -213,7 +210,12 @@ async fn search_injects_domain_filter() {
     // Requête reçue par Meili : filtre domaine INJECTÉ SERVEUR + filtre
     // user, facets canoniques, pagination transmise.
     let searches = received_json(&ctx.server, "POST", SEARCH_ROUTE).await;
-    assert_eq!(searches.len(), 1, "une seule requête search : {:?}", searches);
+    assert_eq!(
+        searches.len(),
+        1,
+        "une seule requête search : {:?}",
+        searches
+    );
     let sent = &searches[0];
     assert_eq!(sent["q"], "contrat", "{sent}");
     let filter = sent["filter"].as_str().expect("filter string");
@@ -241,12 +243,16 @@ async fn search_injects_domain_filter() {
     );
     let clauses: Vec<&str> = filter.split(" AND ").collect();
     assert!(
-        clauses.iter().all(|c| !c.starts_with("kind") && !c.contains("person_kind")),
+        clauses
+            .iter()
+            .all(|c| !c.starts_with("kind") && !c.contains("person_kind")),
         "les attributs kind/person_kind n'existent plus : {filter}"
     );
     // G2 : attributesToRetrieve — la recherche ne rapporcche JAMAIS
     // text_content (jusqu'à 2 Mo/doc × 20 hits inutiles côté front).
-    let retrieved = sent["attributesToRetrieve"].as_array().expect("attributesToRetrieve");
+    let retrieved = sent["attributesToRetrieve"]
+        .as_array()
+        .expect("attributesToRetrieve");
     let names: Vec<&str> = retrieved.iter().filter_map(|v| v.as_str()).collect();
     assert_eq!(
         names,
@@ -304,21 +310,24 @@ async fn search_sends_highlight_params() {
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
     Mock::given(method("POST"))
         .and(path(SEARCH_ROUTE))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({
-                "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
-                "totalHits": 1,
-                "facetDistribution": {"type_code": {"contrat": 1}},
-                "page": 1,
-                "hitsPerPage": 20,
-            })),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "hits": [{"id": "hit-1", "titre": "Contrat Dupont"}],
+            "totalHits": 1,
+            "facetDistribution": {"type_code": {"contrat": 1}},
+            "page": 1,
+            "hitsPerPage": 20,
+        })))
         .mount(&ctx.server)
         .await;
 
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents/search?q=dupont", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents/search?q=dupont",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -326,10 +335,23 @@ async fn search_sends_highlight_params() {
     // Paramètres highlight/crop transmis à Meili (spike 27/11 : crop
     // « text_content:30 » = extrait ~30 mots, balises littérales <mark>).
     let searches = received_json(&ctx.server, "POST", SEARCH_ROUTE).await;
-    assert_eq!(searches.len(), 1, "une seule requête search : {:?}", searches);
+    assert_eq!(
+        searches.len(),
+        1,
+        "une seule requête search : {:?}",
+        searches
+    );
     let sent = &searches[0];
-    assert_eq!(sent["attributesToHighlight"], json!(["text_content"]), "{sent}");
-    assert_eq!(sent["attributesToCrop"], json!(["text_content:30"]), "{sent}");
+    assert_eq!(
+        sent["attributesToHighlight"],
+        json!(["text_content"]),
+        "{sent}"
+    );
+    assert_eq!(
+        sent["attributesToCrop"],
+        json!(["text_content:30"]),
+        "{sent}"
+    );
     assert_eq!(sent["highlightPreTag"], json!("<mark>"), "{sent}");
     assert_eq!(sent["highlightPostTag"], json!("</mark>"), "{sent}");
 
@@ -346,38 +368,40 @@ async fn search_maps_formatted_to_snippet() {
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
     Mock::given(method("POST"))
         .and(path(SEARCH_ROUTE))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({
-                "hits": [
-                    {
-                        "id": "hit-1",
-                        "titre": "Contrat Dupont",
-                        "_formatted": {
-                            "text_content": "…contexte <mark>dupont</mark> suite…",
-                        },
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "hits": [
+                {
+                    "id": "hit-1",
+                    "titre": "Contrat Dupont",
+                    "_formatted": {
+                        "text_content": "…contexte <mark>dupont</mark> suite…",
                     },
-                    {"id": "hit-2", "titre": "Contrat Martin"},
-                ],
-                "totalHits": 2,
-                "facetDistribution": {},
-                "page": 1,
-                "hitsPerPage": 20,
-            })),
-        )
+                },
+                {"id": "hit-2", "titre": "Contrat Martin"},
+            ],
+            "totalHits": 2,
+            "facetDistribution": {},
+            "page": 1,
+            "hitsPerPage": 20,
+        })))
         .mount(&ctx.server)
         .await;
 
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents/search?q=dupont", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents/search?q=dupont",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
 
     // Extrait cropé balisé porté tel quel par `snippet`.
     assert_eq!(
-        body["items"][0]["snippet"],
-        "…contexte <mark>dupont</mark> suite…",
+        body["items"][0]["snippet"], "…contexte <mark>dupont</mark> suite…",
         "{body}"
     );
     // G2 : `_formatted` ET `text_content` jamais présents dans les items.
@@ -405,7 +429,12 @@ async fn search_empty_domains_short_circuits_without_meili() {
     // réponse vide DIRECTE, SANS appel Meili (ruling 5 — cohérence B).
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents/search?q=contrat", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents/search?q=contrat",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -414,7 +443,9 @@ async fn search_empty_domains_short_circuits_without_meili() {
     assert_eq!(body["degraded"], false);
     assert_eq!(body["facets"], json!({}));
     assert!(
-        received_json(&ctx.server, "POST", SEARCH_ROUTE).await.is_empty(),
+        received_json(&ctx.server, "POST", SEARCH_ROUTE)
+            .await
+            .is_empty(),
         "aucun appel Meili pour un utilisateur sans habilitation"
     );
 
@@ -427,7 +458,12 @@ async fn search_degraded_fallback() {
     grant_domains(&ctx.state.pool, "alice", &["rh", "medicosocial"]).await;
     // Le dépôt (manager « chef ») est aussi cloisonné (fail-closed strict).
     grant_domains(&ctx.state.pool, "chef", &["rh", "medicosocial"]).await;
-    let doc_id = upload_pdf(&ctx, b"%PDF-1.4 contrat dupont".to_vec(), Some("Contrat Dupont")).await;
+    let doc_id = upload_pdf(
+        &ctx,
+        b"%PDF-1.4 contrat dupont".to_vec(),
+        Some("Contrat Dupont"),
+    )
+    .await;
 
     // Meili EN PANNE (500) : repli SQL dégradé — 200, jamais de 500.
     Mock::given(method("POST"))
@@ -666,7 +702,10 @@ async fn sync_pushes_meili_doc() {
     // Run manuel #1bis : le job `identity` (enfilé par l'extract AVANT le
     // sync, design 2026-12-02) tourne — aucune fiche `persons` semée →
     // Nothing, aucun job supplémentaire (le push reste unique).
-    assert!(run_once(&ctx.state, &ctx.ged).await, "job identity claimé (no-op)");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "job identity claimé (no-op)"
+    );
 
     // Run manuel #2 : le job `sync` → push Meili du document complet.
     assert!(run_once(&ctx.state, &ctx.ged).await, "job sync claimé");
@@ -796,7 +835,12 @@ async fn reindex_endpoint() {
 async fn delete_removes_from_index() {
     let Some(ctx) = mount().await else { return };
     grant_domains(&ctx.state.pool, "chef", &["rh", "medicosocial"]).await;
-    let doc_id = upload_pdf(&ctx, b"%PDF-1.4 contrat".to_vec(), Some("Contrat à supprimer")).await;
+    let doc_id = upload_pdf(
+        &ctx,
+        b"%PDF-1.4 contrat".to_vec(),
+        Some("Contrat à supprimer"),
+    )
+    .await;
 
     let index_route = format!("/indexes/documents/documents/{doc_id}");
     Mock::given(method("DELETE"))
@@ -836,12 +880,7 @@ async fn document_detail_shows_truncated_text() {
     let Some(ctx) = mount().await else { return };
     grant_domains(&ctx.state.pool, "alice", &["rh"]).await;
     // 10 050 caractères en base → l'aperçu DOIT être tronqué à 10 000.
-    let doc_id = insert_document(
-        &ctx,
-        SEED_CONTRAT,
-        Some(&"x".repeat(10_050)),
-    )
-    .await;
+    let doc_id = insert_document(&ctx, SEED_CONTRAT, Some(&"x".repeat(10_050))).await;
     sqlx::query("UPDATE documents SET search_status = 'indexed' WHERE id = $1")
         .bind(&doc_id)
         .execute(&ctx.state.pool)
@@ -860,14 +899,17 @@ async fn document_detail_shows_truncated_text() {
     .await;
     assert_eq!(status, 200, "{body}");
     let preview = body["text_content"].as_str().expect("aperçu text_content");
-    assert_eq!(preview.chars().count(), 10_000, "tronqué à 10 000 caractères");
+    assert_eq!(
+        preview.chars().count(),
+        10_000,
+        "tronqué à 10 000 caractères"
+    );
     // Le texte COMPLET reste en base (source de vérité, spec v2 §7).
-    let (full,): (String,) =
-        sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
-            .bind(&doc_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("texte complet");
+    let (full,): (String,) = sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
+        .bind(&doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("texte complet");
     assert_eq!(full.chars().count(), 10_050, "base intacte");
     assert_eq!(body["search_status"], "indexed", "{body}");
     assert_eq!(body["titre"], "Document test", "{body}");
@@ -961,7 +1003,10 @@ async fn purge_log_endpoint_paginates() {
     assert_eq!(body["page"], 1);
     assert_eq!(body["page_size"], 2);
     assert_eq!(body["items"].as_array().map(Vec::len), Some(2), "{body}");
-    assert_eq!(body["items"][0]["details"]["reason"], "retention_expired", "{body}");
+    assert_eq!(
+        body["items"][0]["details"]["reason"], "retention_expired",
+        "{body}"
+    );
     assert!(
         body["items"][0].get("stored_path").is_none(),
         "stored_path jamais exposé"
@@ -1002,7 +1047,10 @@ fn pushed_doc_exposes_all_filterable_attributes() {
         );
     }
     // Chaque attribut filtrable est alimenté avec sa valeur attendue :
-    assert_eq!(doc["domain"], "rh", "habilitation portée par « domain » : {doc}");
+    assert_eq!(
+        doc["domain"], "rh",
+        "habilitation portée par « domain » : {doc}"
+    );
     assert_eq!(doc["type_code"], "contrat", "{doc}");
     assert_eq!(doc["status"], "actif", "{doc}");
     // Task 5 : l'identité externe est indexée sous ext_kind/ext_id —
@@ -1052,6 +1100,7 @@ fn doc_row(metadata: Option<Value>) -> DocumentRow {
         ai_suggested: false,
         ai_meta_keys: serde_json::json!([]),
         ai_meta_suggested: false,
+        ai_opt_out: false,
     }
 }
 
@@ -1089,7 +1138,13 @@ async fn index_settings_pin_metadata_searchable() {
         .expect("PATCH settings capturé");
     assert_eq!(
         body["searchableAttributes"],
-        json!(["titre", "filename", "person_name", "text_content", "metadata"]),
+        json!([
+            "titre",
+            "filename",
+            "person_name",
+            "text_content",
+            "metadata"
+        ]),
         "searchableAttributes exactes : {body}"
     );
     assert_eq!(

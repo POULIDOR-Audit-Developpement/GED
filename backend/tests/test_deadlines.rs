@@ -106,7 +106,11 @@ async fn insert_document(
     id
 }
 
-async fn get_deadlines(ctx: &Ctx, days: Option<&str>, token: Option<&str>) -> (axum::http::StatusCode, Value) {
+async fn get_deadlines(
+    ctx: &Ctx,
+    days: Option<&str>,
+    token: Option<&str>,
+) -> (axum::http::StatusCode, Value) {
     let uri = match days {
         Some(days) => format!("/api/deadlines?days={days}"),
         None => "/api/deadlines".to_string(),
@@ -129,9 +133,27 @@ async fn deadlines_include_overdue_and_upcoming() {
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
     // 3 documents : dépassé (hier), imminent (+10 j), lointain (+400 j).
-    let overdue = insert_document(&ctx, "Contrat dépassé", Some(today - chrono::Duration::days(1)), false).await;
-    let soon = insert_document(&ctx, "Contrat imminent", Some(today + chrono::Duration::days(10)), false).await;
-    let far = insert_document(&ctx, "Contrat lointain", Some(today + chrono::Duration::days(400)), false).await;
+    let overdue = insert_document(
+        &ctx,
+        "Contrat dépassé",
+        Some(today - chrono::Duration::days(1)),
+        false,
+    )
+    .await;
+    let soon = insert_document(
+        &ctx,
+        "Contrat imminent",
+        Some(today + chrono::Duration::days(10)),
+        false,
+    )
+    .await;
+    let far = insert_document(
+        &ctx,
+        "Contrat lointain",
+        Some(today + chrono::Duration::days(400)),
+        false,
+    )
+    .await;
 
     let (status, body) = get_deadlines(&ctx, Some("30"), Some(&ctx.user)).await;
     assert_eq!(status, 200, "{body}");
@@ -157,8 +179,14 @@ async fn deadlines_include_overdue_and_upcoming() {
     assert_eq!(first["type_libelle"], "Contrat");
     assert!(first["personName"].is_null());
     assert!(first["extKind"].is_null());
-    assert!(first.get("stored_path").is_none(), "stored_path exposé : {first}");
-    assert_eq!(first["date_fin"], (today - chrono::Duration::days(1)).to_string());
+    assert!(
+        first.get("stored_path").is_none(),
+        "stored_path exposé : {first}"
+    );
+    assert_eq!(
+        first["date_fin"],
+        (today - chrono::Duration::days(1)).to_string()
+    );
 
     ctx.teardown().await;
 }
@@ -175,39 +203,79 @@ async fn days_clamped_or_defaulted() {
     // +30 j : borne INCLUSE (date_fin <= today + days) ; +31 j : exclu ;
     // +200 j : distingue « défaut 30 » d'un éventuel clamp à 365 ;
     // +400 j : au-delà de la borne haute valide.
-    let d30 = insert_document(&ctx, "Limite incluse", Some(today + chrono::Duration::days(30)), false).await;
-    let d31 = insert_document(&ctx, "Hors fenêtre", Some(today + chrono::Duration::days(31)), false).await;
-    let d200 = insert_document(&ctx, "Fenêtre étendue", Some(today + chrono::Duration::days(200)), false).await;
-    let d400 = insert_document(&ctx, "Très lointain", Some(today + chrono::Duration::days(400)), false).await;
+    let d30 = insert_document(
+        &ctx,
+        "Limite incluse",
+        Some(today + chrono::Duration::days(30)),
+        false,
+    )
+    .await;
+    let d31 = insert_document(
+        &ctx,
+        "Hors fenêtre",
+        Some(today + chrono::Duration::days(31)),
+        false,
+    )
+    .await;
+    let d200 = insert_document(
+        &ctx,
+        "Fenêtre étendue",
+        Some(today + chrono::Duration::days(200)),
+        false,
+    )
+    .await;
+    let d400 = insert_document(
+        &ctx,
+        "Très lointain",
+        Some(today + chrono::Duration::days(400)),
+        false,
+    )
+    .await;
 
     // days=0 → invalide → défaut 30 effectif : +30 inclus, +31 et +200 exclus.
     let (status, body) = get_deadlines(&ctx, Some("0"), Some(&ctx.user)).await;
     assert_eq!(status, 200, "{body}");
-    let ids: Vec<&str> = body.as_array().expect("tableau nu").iter()
-        .filter_map(|i| i["id"].as_str()).collect();
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("tableau nu")
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
     assert_eq!(ids, vec![d30.as_str()], "days=0 → défaut 30 : {body}");
 
     // Défaut SANS paramètre = 30 : même fenêtre.
     let (status, body) = get_deadlines(&ctx, None, Some(&ctx.user)).await;
     assert_eq!(status, 200, "{body}");
-    let ids: Vec<&str> = body.as_array().expect("tableau nu").iter()
-        .filter_map(|i| i["id"].as_str()).collect();
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("tableau nu")
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
     assert_eq!(ids, vec![d30.as_str()], "défaut 30 sans paramètre : {body}");
 
     // Valeurs invalides → défaut 30 (non numérique, négatif, > 365).
     for days in ["abc", "-5", "400", "99999999999999999999"] {
         let (status, body) = get_deadlines(&ctx, Some(days), Some(&ctx.user)).await;
         assert_eq!(status, 200, "days={days} : {body}");
-        let ids: Vec<&str> = body.as_array().expect("tableau nu").iter()
-            .filter_map(|i| i["id"].as_str()).collect();
+        let ids: Vec<&str> = body
+            .as_array()
+            .expect("tableau nu")
+            .iter()
+            .filter_map(|i| i["id"].as_str())
+            .collect();
         assert_eq!(ids, vec![d30.as_str()], "days={days} → défaut 30 : {body}");
     }
 
     // days=365 (borne haute VALIDE) : +30/+31/+200 inclus, +400 exclu.
     let (status, body) = get_deadlines(&ctx, Some("365"), Some(&ctx.user)).await;
     assert_eq!(status, 200, "{body}");
-    let ids: Vec<&str> = body.as_array().expect("tableau nu").iter()
-        .filter_map(|i| i["id"].as_str()).collect();
+    let ids: Vec<&str> = body
+        .as_array()
+        .expect("tableau nu")
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
     assert!(
         ids.contains(&d30.as_str())
             && ids.contains(&d31.as_str())
@@ -228,9 +296,21 @@ async fn deleted_and_undated_documents_excluded() {
     let Some(ctx) = mount().await else { return };
     let today = chrono::Utc::now().date_naive();
 
-    let alive = insert_document(&ctx, "Échéance vivante", Some(today + chrono::Duration::days(5)), false).await;
+    let alive = insert_document(
+        &ctx,
+        "Échéance vivante",
+        Some(today + chrono::Duration::days(5)),
+        false,
+    )
+    .await;
     // Soft-deleted avec la MÊME échéance → exclu.
-    insert_document(&ctx, "Échéance supprimée", Some(today + chrono::Duration::days(5)), true).await;
+    insert_document(
+        &ctx,
+        "Échéance supprimée",
+        Some(today + chrono::Duration::days(5)),
+        true,
+    )
+    .await;
     // Sans date_fin → exclu (vue = date_fin IS NOT NULL).
     insert_document(&ctx, "Sans échéance", None, false).await;
 
@@ -238,7 +318,11 @@ async fn deleted_and_undated_documents_excluded() {
     assert_eq!(status, 200, "{body}");
     let items = body.as_array().expect("tableau nu : {body}");
     let ids: Vec<&str> = items.iter().filter_map(|i| i["id"].as_str()).collect();
-    assert_eq!(ids, vec![alive.as_str()], "soft-deleted et NULL exclus : {body}");
+    assert_eq!(
+        ids,
+        vec![alive.as_str()],
+        "soft-deleted et NULL exclus : {body}"
+    );
 
     ctx.teardown().await;
 }

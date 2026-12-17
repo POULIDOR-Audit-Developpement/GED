@@ -127,14 +127,12 @@ async fn upload_doc(
 
 /// retention_until lu EN BASE (source de vérité, hors shape item).
 async fn retention_of(ctx: &Ctx, doc_id: &str) -> Option<NaiveDate> {
-    sqlx::query_as::<_, (Option<NaiveDate>,)>(
-        "SELECT retention_until FROM documents WHERE id = $1",
-    )
-    .bind(doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture retention_until")
-    .0
+    sqlx::query_as::<_, (Option<NaiveDate>,)>("SELECT retention_until FROM documents WHERE id = $1")
+        .bind(doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture retention_until")
+        .0
 }
 
 /// Date + N années calendaires (miroir make_interval(years => N)).
@@ -188,13 +186,12 @@ async fn upload_retention_years_null_means_never() {
     let Some(ctx) = mount().await else { return };
     // `diplome` est seedé retention_years NULL (migration 002) — un doc de
     // ce type n'a PAS de date de purge automatique.
-    let diplome_id = sqlx::query_as::<_, (String,)>(
-        "SELECT id FROM document_types WHERE code = 'diplome'",
-    )
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("type diplome seedé")
-    .0;
+    let diplome_id =
+        sqlx::query_as::<_, (String,)>("SELECT id FROM document_types WHERE code = 'diplome'")
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("type diplome seedé")
+            .0;
 
     // NB : diplome applies_to salarie — l'upload typé exige une résolution
     // proxy-metier (hors périmètre de ce test rétention) : document inséré
@@ -272,8 +269,7 @@ async fn put_type_years_recomputes_documents() {
     )
     .await;
     assert_eq!(
-        list["items"][0]["retention_until"],
-        "2032-06-01",
+        list["items"][0]["retention_until"], "2032-06-01",
         "3 → 7 ans recalculés : {list}"
     );
 
@@ -291,7 +287,10 @@ async fn manual_prolongation_preserved_when_dates_unchanged() {
 
     let (status, body) = upload_doc(&ctx, &type_id, None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Prolongation manuelle (Task 4) : 2030-12-31.
     let (status, body) = serve(
@@ -358,9 +357,13 @@ async fn put_type_change_recomputes_retention() {
     // Doc justificatif (3 ans, both) avec date_fin fixe → 2025-06-01 + 3 ans.
     let (status, body) = upload_doc(&ctx, SEED_JUSTIFICATIF, Some("2025-06-01")).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(
-        body["items"].as_array().unwrap()[0]["retention_until"], "2028-06-01",
+        body["items"].as_array().unwrap()[0]["retention_until"],
+        "2028-06-01",
         "prérequis : 3 ans (justificatif) : {body}"
     );
 

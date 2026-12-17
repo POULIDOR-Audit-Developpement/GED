@@ -85,20 +85,31 @@ impl Ctx {
 #[tokio::test]
 async fn upload_without_type_201_null() {
     let Some(ctx) = mount().await else { return };
-    let parts = [file_part("files", "sans-type.pdf", "application/pdf", b"st".to_vec())];
+    let parts = [file_part(
+        "files",
+        "sans-type.pdf",
+        "application/pdf",
+        b"st".to_vec(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let items = body["items"].as_array().expect("tableau nu d'items : {body}");
+    let items = body["items"]
+        .as_array()
+        .expect("tableau nu d'items : {body}");
     assert_eq!(items.len(), 1, "{body}");
     let item = &items[0];
     assert!(item["type_id"].is_null(), "type_id null : {item}");
     assert!(item["type_code"].is_null(), "type_code null : {item}");
     assert!(item["type_libelle"].is_null(), "type_libelle null : {item}");
-    assert_eq!(item["id"].as_str().unwrap().len(), 36, "item complet : {item}");
+    assert_eq!(
+        item["id"].as_str().unwrap().len(),
+        36,
+        "item complet : {item}"
+    );
 
     ctx.teardown().await;
 }
@@ -121,7 +132,10 @@ async fn upload_type_ids_mixed_lot() {
     assert_eq!(status, 201, "{body}");
     let items = body["items"].as_array().expect("tableau nu : {body}");
     assert_eq!(items.len(), 2, "{body}");
-    assert!(items[0]["type_id"].is_null(), "fichier 1 sans type : {body}");
+    assert!(
+        items[0]["type_id"].is_null(),
+        "fichier 1 sans type : {body}"
+    );
     assert!(
         items[1]["type_id"] == json!(SEED_CONTRAT),
         "fichier 2 typé contrat : {body}"
@@ -202,7 +216,12 @@ async fn upload_type_ids_bad_json_422() {
 #[tokio::test]
 async fn upload_general_without_type_201() {
     let Some(ctx) = mount().await else { return };
-    let parts = [file_part("files", "general.pdf", "application/pdf", b"g".to_vec())];
+    let parts = [file_part(
+        "files",
+        "general.pdf",
+        "application/pdf",
+        b"g".to_vec(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
@@ -237,7 +256,12 @@ async fn list_sans_type_filter() {
     .await;
     assert_eq!(status, 201, "{body}");
     // Doc sans type.
-    let parts = [file_part("files", "libre.pdf", "application/pdf", b"l".to_vec())];
+    let parts = [file_part(
+        "files",
+        "libre.pdf",
+        "application/pdf",
+        b"l".to_vec(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
@@ -248,7 +272,12 @@ async fn list_sans_type_filter() {
     // Filtre sans_type=true → uniquement le doc sans type.
     let (status, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?sans_type=true", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?sans_type=true",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{list}");
@@ -260,7 +289,12 @@ async fn list_sans_type_filter() {
     // les 2 documents, même résultat que sans le paramètre.
     let (status, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?sans_type=false", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?sans_type=false",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{list}");
@@ -298,7 +332,10 @@ async fn put_type_id_semantics() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // PUT type_id null → 200, type effacé.
     let (status, body) = serve(
@@ -316,7 +353,12 @@ async fn put_type_id_semantics() {
     // Re-lecture (détail) : type_id null persisté.
     let (_, body) = serve(
         ctx.router.clone(),
-        request("GET", &format!("/api/documents/{doc_id}"), Some(&ctx.user), None),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert!(body["type_id"].is_null(), "persisté null : {body}");
@@ -403,7 +445,10 @@ async fn put_type_change_replans_search_reindex() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Le worker a consommé le job d'upload (simulation) : 1 job extract,
     // search_status='indexed'.
@@ -429,7 +474,11 @@ async fn put_type_change_replans_search_reindex() {
         "réindexation planifiée : {body}"
     );
     assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "pending");
-    assert_eq!(extract_job_count(&ctx.pool, &doc_id).await, 2, "job enqueue");
+    assert_eq!(
+        extract_job_count(&ctx.pool, &doc_id).await,
+        2,
+        "job enqueue"
+    );
 
     // PUT vidage (`type_id: null`) → idem : 'pending' + 3e job.
     set_indexed(&ctx.pool, &doc_id).await;
@@ -446,7 +495,11 @@ async fn put_type_change_replans_search_reindex() {
     assert_eq!(status, 200, "{body}");
     assert!(body["type_id"].is_null(), "{body}");
     assert_eq!(search_status_of(&ctx.pool, &doc_id).await, "pending");
-    assert_eq!(extract_job_count(&ctx.pool, &doc_id).await, 3, "job enqueue");
+    assert_eq!(
+        extract_job_count(&ctx.pool, &doc_id).await,
+        3,
+        "job enqueue"
+    );
 
     // PUT SANS le champ type_id → AUCUNE réindexation : 'indexed' conservé,
     // pas de job en plus.
@@ -509,6 +562,7 @@ fn meili_doc_json_null_type() {
         ai_suggested: false,
         ai_meta_suggested: false,
         ai_meta_keys: serde_json::json!([]),
+        ai_opt_out: false,
     };
     let doc = meili_doc_json(&row, None);
     assert!(

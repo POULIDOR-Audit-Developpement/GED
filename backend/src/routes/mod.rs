@@ -23,9 +23,9 @@ use crate::settings::GedSettings;
 
 pub mod ai_admin;
 pub mod deadlines;
-pub mod domain;
 pub mod document_types;
 pub mod documents;
+pub mod domain;
 pub mod ft_shares;
 pub mod health;
 pub mod persons;

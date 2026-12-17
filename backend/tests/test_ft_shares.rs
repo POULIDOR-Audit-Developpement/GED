@@ -168,12 +168,7 @@ async fn seed_client(ctx: &Ctx, nom: &str) -> String {
 async fn upload_document(ctx: &Ctx, ext_id: &str, filename: &str) -> String {
     let content = format!("%PDF-1.4 contrat de test ({filename})").into_bytes();
     let parts: Vec<MpPart> = vec![
-        file_part(
-            "files",
-            filename,
-            "application/pdf",
-            content,
-        ),
+        file_part("files", filename, "application/pdf", content),
         text_part("ext_kind", "client"),
         text_part("ext_id", ext_id),
         text_part("type_id", SEED_CONTRAT),
@@ -189,7 +184,12 @@ async fn upload_document(ctx: &Ctx, ext_id: &str, filename: &str) -> String {
 }
 
 /// POST share-ft → (status, body).
-async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: &str) -> (axum::http::StatusCode, Value) {
+async fn share_ft(
+    ctx: &Ctx,
+    doc_id: &str,
+    token: Option<&str>,
+    flux_id: &str,
+) -> (axum::http::StatusCode, Value) {
     serve(
         ctx.router.clone(),
         request(
@@ -203,7 +203,11 @@ async fn share_ft(ctx: &Ctx, doc_id: &str, token: Option<&str>, flux_id: &str) -
 }
 
 /// GET refresh du suivi d'un partage → (status, body).
-async fn refresh_ft(ctx: &Ctx, share_id: &str, token: Option<&str>) -> (axum::http::StatusCode, Value) {
+async fn refresh_ft(
+    ctx: &Ctx,
+    share_id: &str,
+    token: Option<&str>,
+) -> (axum::http::StatusCode, Value) {
     serve(
         ctx.router.clone(),
         request(
@@ -271,7 +275,8 @@ async fn share_document_pushes_multipart() {
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-123"})).await;
 
     // 401 sans token (byte-exact hub-client), 403 user (écriture = manager).
-    let (status, body) = share_ft(&ctx, "00000000-0000-0000-0000-000000000000", None, FLUX_ID).await;
+    let (status, body) =
+        share_ft(&ctx, "00000000-0000-0000-0000-000000000000", None, FLUX_ID).await;
     assert_eq!(status, 401, "{body}");
     assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
@@ -291,10 +296,7 @@ async fn share_document_pushes_multipart() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["transfer_id"], "t-123", "{body}");
     assert_eq!(body["status"], "queued", "{body}");
-    assert!(
-        body["share_id"].is_string(),
-        "share_id attendu : {body}"
-    );
+    assert!(body["share_id"].is_string(), "share_id attendu : {body}");
 
     // Requête capturée par le faux FT : UN push, multipart champ `file`
     // (octets + filename), headers du contrat M2M.
@@ -330,7 +332,10 @@ async fn share_document_pushes_multipart() {
         body_text.contains("filename=\"contrat-dupont.pdf\""),
         "filename transporté : {body_text}"
     );
-    assert!(body_text.contains("%PDF-1.4"), "octets du fichier : {body_text}");
+    assert!(
+        body_text.contains("%PDF-1.4"),
+        "octets du fichier : {body_text}"
+    );
 
     // Traçabilité : UNE ligne ft_shares (queued, t-123, partagé par « chef »).
     assert_eq!(count_ft_shares(&ctx).await, 1);
@@ -351,7 +356,12 @@ async fn share_document_pushes_multipart() {
     // Le document reste intact (téléchargeable, octets identiques).
     let (status, _, bytes) = serve_raw(
         ctx.router.clone(),
-        request("GET", &format!("/api/documents/{doc_id}/download"), Some(&ctx.user), None),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}/download"),
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200);
@@ -382,13 +392,22 @@ async fn share_ft_down_503_no_row() {
 
     let (status, body) = share_ft(&ctx, &doc_id, Some(&ctx.manager), FLUX_ID).await;
     assert_eq!(status, 503, "{body}");
-    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "FileTransfert injoignable"}),
+        "{body}"
+    );
 
     // AUCUNE ligne orpheline (Review Focus 4) — document intact.
     assert_eq!(count_ft_shares(&ctx).await, 0, "aucune ligne ft_shares");
     let (status, _, bytes) = serve_raw(
         ctx.router.clone(),
-        request("GET", &format!("/api/documents/{doc_id}/download"), Some(&ctx.user), None),
+        request(
+            "GET",
+            &format!("/api/documents/{doc_id}/download"),
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "document intact");
@@ -418,7 +437,12 @@ async fn ft_shares_listed_by_document() {
     // 401 sans token sur la lecture aussi.
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", &format!("/api/ft-shares?document_id={doc1}"), None, None),
+        request(
+            "GET",
+            &format!("/api/ft-shares?document_id={doc1}"),
+            None,
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 401, "{body}");
@@ -432,14 +456,24 @@ async fn ft_shares_listed_by_document() {
     // Historique du doc1 (user) : UNE ligne, shape exacte à 7 clés.
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", &format!("/api/ft-shares?document_id={doc1}"), Some(&ctx.user), None),
+        request(
+            "GET",
+            &format!("/api/ft-shares?document_id={doc1}"),
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     let items = body.as_array().expect("tableau nu : {body}");
     assert_eq!(items.len(), 1, "{body}");
     let share = &items[0];
-    let mut keys: Vec<&str> = share.as_object().expect("objet").keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = share
+        .as_object()
+        .expect("objet")
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
@@ -463,13 +497,21 @@ async fn ft_shares_listed_by_document() {
     // Filtre par document : doc2 porte le fallback « id » → t-999.
     let (status, body) = serve(
         ctx.router.clone(),
-        request("GET", &format!("/api/ft-shares?document_id={doc2}"), Some(&ctx.user), None),
+        request(
+            "GET",
+            &format!("/api/ft-shares?document_id={doc2}"),
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     let items = body.as_array().expect("tableau nu : {body}");
     assert_eq!(items.len(), 1, "{body}");
-    assert_eq!(items[0]["transfer_id"], "t-999", "fallback champ « id » : {body}");
+    assert_eq!(
+        items[0]["transfer_id"], "t-999",
+        "fallback champ « id » : {body}"
+    );
 
     // Sans filtre : les 2 lignes.
     let (status, body) = serve(
@@ -564,15 +606,25 @@ async fn share_ft_document_deleted_404() {
     let doc_id = upload_document(&ctx, &ext_id, "contrat-bernard.pdf").await;
 
     // Document inconnu → 404.
-    let (status, body) =
-        share_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager), FLUX_ID).await;
+    let (status, body) = share_ft(
+        &ctx,
+        "00000000-0000-0000-0000-000000000000",
+        Some(&ctx.manager),
+        FLUX_ID,
+    )
+    .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, json!({"detail": "Document introuvable"}), "{body}");
 
     // Document soft-deleted → 404.
     let (status, body) = serve(
         ctx.router.clone(),
-        request("DELETE", &format!("/api/documents/{doc_id}"), Some(&ctx.manager), None),
+        request(
+            "DELETE",
+            &format!("/api/documents/{doc_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -621,8 +673,12 @@ async fn refresh_updates_status() {
     );
 
     // Partage inconnu → 404 « Partage introuvable ».
-    let (status, body) =
-        refresh_ft(&ctx, "00000000-0000-0000-0000-000000000000", Some(&ctx.manager)).await;
+    let (status, body) = refresh_ft(
+        &ctx,
+        "00000000-0000-0000-0000-000000000000",
+        Some(&ctx.manager),
+    )
+    .await;
     assert_eq!(status, 404, "{body}");
     assert_eq!(body, json!({"detail": "Partage introuvable"}), "{body}");
 
@@ -682,15 +738,31 @@ async fn refresh_ft_down_503_status_kept() {
     // FT down → 503 « FileTransfert injoignable », ligne INCHANGÉE (queued).
     let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.manager)).await;
     assert_eq!(status, 503, "{body}");
-    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
-    assert_eq!(share_status(&ctx, &share_id).await, "queued", "statut conservé");
+    assert_eq!(
+        body,
+        json!({"detail": "FileTransfert injoignable"}),
+        "{body}"
+    );
+    assert_eq!(
+        share_status(&ctx, &share_id).await,
+        "queued",
+        "statut conservé"
+    );
 
     // Contrat inattendu (status hors enum) → 503 aussi, ligne inchangée.
     mock_ft_transfer(&ctx, "t-123", 200, json!({"status": "mystery"})).await;
     let (status, body) = refresh_ft(&ctx, &share_id, Some(&ctx.manager)).await;
     assert_eq!(status, 503, "{body}");
-    assert_eq!(body, json!({"detail": "FileTransfert injoignable"}), "{body}");
-    assert_eq!(share_status(&ctx, &share_id).await, "queued", "statut conservé");
+    assert_eq!(
+        body,
+        json!({"detail": "FileTransfert injoignable"}),
+        "{body}"
+    );
+    assert_eq!(
+        share_status(&ctx, &share_id).await,
+        "queued",
+        "statut conservé"
+    );
 
     ctx.teardown().await;
 }
@@ -732,7 +804,10 @@ async fn ft_shares_domain_scoped() {
     )
     .await;
     assert_eq!(status, 201, "{body}");
-    let med_doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let med_doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     mock_ft_push(&ctx, FLUX_ID, json!({"transfer_id": "t-9"})).await;
     let (status, body) = share_ft(&ctx, &med_doc_id, Some(&ctx.admin), FLUX_ID).await;
@@ -852,12 +927,11 @@ async fn ft_shares_list_hides_deleted_documents() {
     assert_eq!(status, 200, "{body}");
 
     // Refresh du partage du doc supprimé → 404 (cohérence existante).
-    let share_gone: (String,) =
-        sqlx::query_as("SELECT id FROM ft_shares WHERE document_id = $1")
-            .bind(&doc_gone)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("ligne ft_shares du doc supprimé");
+    let share_gone: (String,) = sqlx::query_as("SELECT id FROM ft_shares WHERE document_id = $1")
+        .bind(&doc_gone)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("ligne ft_shares du doc supprimé");
     let (status, _) = refresh_ft(&ctx, &share_gone.0, Some(&ctx.manager)).await;
     assert_eq!(status, 404, "refresh d'un doc supprimé : 404");
 
@@ -869,7 +943,11 @@ async fn ft_shares_list_hides_deleted_documents() {
     .await;
     assert_eq!(status, 200, "{body}");
     let items = body.as_array().expect("tableau ft_shares");
-    assert_eq!(items.len(), 1, "le partage du doc supprimé est masqué : {body}");
+    assert_eq!(
+        items.len(),
+        1,
+        "le partage du doc supprimé est masqué : {body}"
+    );
     assert_eq!(items[0]["document_id"], doc_alive, "{body}");
 
     // Filtre document_id sur le doc supprimé → liste vide.

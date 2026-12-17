@@ -88,7 +88,9 @@ async fn build_ctx(
 
 #[tokio::test]
 async fn health_deps_all_up() {
-    let Some(ctx) = mount_standard(true).await else { return };
+    let Some(ctx) = mount_standard(true).await else {
+        return;
+    };
     let admin = ctx.token("root", "admin");
     let (status, body) = serve(
         ctx.router.clone(),
@@ -117,7 +119,9 @@ async fn health_deps_all_up() {
 #[tokio::test]
 async fn health_deps_meili_down_is_degraded() {
     // Serveur NU : mount_meili volontairement ABSENT → /health répond 404.
-    let Some(ctx) = mount_standard(false).await else { return };
+    let Some(ctx) = mount_standard(false).await else {
+        return;
+    };
     let admin = ctx.token("root", "admin");
     let (status, body) = serve(
         ctx.router.clone(),
@@ -133,7 +137,9 @@ async fn health_deps_meili_down_is_degraded() {
 
 #[tokio::test]
 async fn health_deps_postgres_down_is_degraded() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     mount_meili(&server).await;
     let pool = fresh_pool(&db.url).await;
@@ -160,7 +166,9 @@ async fn health_deps_postgres_down_is_degraded() {
 /// externes n'ont pas de JWT.
 #[tokio::test]
 async fn health_deps_public_without_token() {
-    let Some(ctx) = mount_standard(true).await else { return };
+    let Some(ctx) = mount_standard(true).await else {
+        return;
+    };
     let (status, body) = serve(
         ctx.router.clone(),
         request("GET", "/api/health/deps", None, None),

@@ -27,7 +27,9 @@ use serde_json::Value;
 
 #[tokio::test]
 async fn migration_003_ext_columns_state_final() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
 
@@ -56,17 +58,22 @@ async fn migration_003_ext_columns_state_final() {
 
     // État FINAL : la table cache `person_cache` n'existe plus (drop 017),
     // la table `persons` locale est restaurée.
-    let cache: (Option<String>,) =
-        sqlx::query_as("SELECT to_regclass('person_cache')::text")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(cache.0.is_none(), "person_cache supprimée par la 017 : {cache:?}");
+    let cache: (Option<String>,) = sqlx::query_as("SELECT to_regclass('person_cache')::text")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        cache.0.is_none(),
+        "person_cache supprimée par la 017 : {cache:?}"
+    );
     let persons: (Option<String>,) = sqlx::query_as("SELECT to_regclass('persons')::text")
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert!(persons.0.is_some(), "persons restaurée par la 017 : {persons:?}");
+    assert!(
+        persons.0.is_some(),
+        "persons restaurée par la 017 : {persons:?}"
+    );
 
     // CHECK documents_ext_complete : référence partielle rejetée (ext_kind
     // sans le trio source/id/nom). Les colonnes NOT NULL structurelles du
@@ -79,7 +86,10 @@ async fn migration_003_ext_columns_state_final() {
     )
     .execute(&pool)
     .await;
-    assert!(partial.is_err(), "CHECK documents_ext_complete non déclenché");
+    assert!(
+        partial.is_err(),
+        "CHECK documents_ext_complete non déclenché"
+    );
 
     // Référence ext complète acceptée (garde-fou contre un CHECK trop strict).
     sqlx::query(
@@ -102,7 +112,10 @@ async fn migration_003_ext_columns_state_final() {
     )
     .execute(&pool)
     .await;
-    assert!(bad_kind.is_err(), "CHECK documents_ext_kind_check non déclenché");
+    assert!(
+        bad_kind.is_err(),
+        "CHECK documents_ext_kind_check non déclenché"
+    );
 
     teardown_db(&db.name).await;
 }
@@ -117,7 +130,9 @@ async fn migration_003_ext_columns_state_final() {
 /// des dossiers cousus main, puis `apply_migrations` sur chaque dossier.
 #[tokio::test]
 async fn migration_004_preserves_legacy_names_then_drops() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let pool = fresh_pool(&db.url).await;
 
     // 1. Base au niveau 001-003 (copies dans un tempdir).
@@ -140,15 +155,16 @@ async fn migration_004_preserves_legacy_names_then_drops() {
     //    NULL reçoit le filet) ;
     //    d2 lié, metadata AYANT déjà legacy_person → garde = INCHANGÉ ;
     //    d3 général non lié → metadata reste NULL, person_id déjà NULL.
-    sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Éve')")
-        .execute(&pool)
-        .await
-        .expect("seed persons");
+    sqlx::query(
+        "INSERT INTO persons (id, kind, nom, prenom) VALUES ('p1', 'client', 'DUPONT', 'Éve')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed persons");
     let type_id: (String,) = sqlx::query_as("SELECT id FROM document_types LIMIT 1")
         .fetch_one(&pool)
         .await
-        .expect("type seedé")
-        ;
+        .expect("type seedé");
     for (doc_id, metadata) in [
         ("d1", None),
         ("d2", Some("{\"legacy_person\": {\"nom\": \"ANCIEN\"}}")),
@@ -171,8 +187,11 @@ async fn migration_004_preserves_legacy_names_then_drops() {
 
     // 3. Migration 004 SEULE (2ᵉ tempdir).
     let dir_004 = tempfile::tempdir().expect("tempdir 004");
-    std::fs::copy(src.join("004_drop_persons.sql"), dir_004.path().join("004_drop_persons.sql"))
-        .expect("copie migration 004");
+    std::fs::copy(
+        src.join("004_drop_persons.sql"),
+        dir_004.path().join("004_drop_persons.sql"),
+    )
+    .expect("copie migration 004");
     apply_migrations(&pool, vec![dir_004.path().to_path_buf()])
         .await
         .expect("migration 004");
@@ -218,11 +237,10 @@ async fn migration_004_preserves_legacy_names_then_drops() {
         Some(serde_json::json!({"nom": "ANCIEN"})),
         "garde : legacy_person pré-existant intact : {d2:?}"
     );
-    let d3: (Option<Value>,) =
-        sqlx::query_as("SELECT metadata FROM documents WHERE id = 'd3'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let d3: (Option<Value>,) = sqlx::query_as("SELECT metadata FROM documents WHERE id = 'd3'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     assert_eq!(d3.0, None, "document général : metadata reste NULL");
 
     // 6. Ré-application de la 004 : idempotente (déjà enregistrée dans

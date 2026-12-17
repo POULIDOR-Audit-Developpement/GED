@@ -21,8 +21,7 @@ mod common;
 
 use common::{
     app_router, apply_app_migrations, fresh_pool, grant_domains, request, serve, setup_test_db,
-    state_with_jwks,
-    teardown_db, test_config,
+    state_with_jwks, teardown_db, test_config,
 };
 use serde_json::{json, Value};
 use wiremock::MockServer;
@@ -57,7 +56,9 @@ const SEEDED_TYPES: &[(&str, &str)] = &[
 
 #[tokio::test]
 async fn list_document_types_seeds_ordered() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -81,7 +82,11 @@ async fn list_document_types_seeds_ordered() {
     let items = body.as_array().expect("tableau nu (pas de pagination)");
     // Migration 006 (design 2026-11-29-ged-generalisation) : le catalogue
     // seedé passe de 4 à 14 types (10 types ajoutés, sort_order 5-14).
-    assert_eq!(items.len(), 14, "14 seed types (4 v1 + 10 de la 006) : {body}");
+    assert_eq!(
+        items.len(),
+        14,
+        "14 seed types (4 v1 + 10 de la 006) : {body}"
+    );
 
     // Ordre (design 2026-11-30-refonte-vues-ged) : actif=true d'abord (tous
     // actifs au seed), puis TRI ALPHABÉTIQUE insensible à la casse sur le
@@ -121,15 +126,26 @@ async fn list_document_types_seeds_ordered() {
         ],
         "shape DocumentType : {obj:?}"
     );
-    assert_eq!(obj.len(), 11, "set de clés épinglé (aucune extra) : {obj:?}");
-    assert_eq!(items[0]["code"], "assurance", "alpha : « Assurance » en tête");
+    assert_eq!(
+        obj.len(),
+        11,
+        "set de clés épinglé (aucune extra) : {obj:?}"
+    );
+    assert_eq!(
+        items[0]["code"], "assurance",
+        "alpha : « Assurance » en tête"
+    );
     assert_eq!(items[0]["libelle"], "Assurance");
     assert_eq!(items[0]["applies_to"], "both");
-    assert_eq!(items[0]["sort_order"], 13, "sort_order seedé exposé tel quel");
+    assert_eq!(
+        items[0]["sort_order"], 13,
+        "sort_order seedé exposé tel quel"
+    );
     assert_eq!(items[0]["actif"], true);
     assert_eq!(items[0]["domain"], "both", "seed assurance → both (I4)");
     assert_eq!(
-        items[0]["retention_years"], json!(null),
+        items[0]["retention_years"],
+        json!(null),
         "assurance → NULL (jamais purgée) : {}",
         items[0]
     );
@@ -142,7 +158,8 @@ async fn list_document_types_seeds_ordered() {
     assert_eq!(diplome["applies_to"], "salarie", "diplome → salarie");
     assert_eq!(diplome["sort_order"], 4);
     assert_eq!(
-        diplome["retention_years"], json!(null),
+        diplome["retention_years"],
+        json!(null),
         "diplome → NULL (jamais purgée)"
     );
 
@@ -156,7 +173,9 @@ async fn list_document_types_seeds_ordered() {
 
 #[tokio::test]
 async fn list_document_types_ignores_sort_order() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -219,7 +238,9 @@ async fn list_document_types_ignores_sort_order() {
 
 #[tokio::test]
 async fn create_type_admin_only() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -246,10 +267,7 @@ async fn create_type_admin_only() {
     )
     .await;
     assert_eq!(status, 401);
-    assert_eq!(
-        body["detail"], "Token d'authentification requis",
-        "{body}"
-    );
+    assert_eq!(body["detail"], "Token d'authentification requis", "{body}");
 
     // 403 manager (écritures réservées au rôle admin).
     let (status, body) = serve(
@@ -325,7 +343,9 @@ async fn create_type_admin_only() {
 
 #[tokio::test]
 async fn create_type_validation_422_pydantic_shape() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -372,7 +392,11 @@ async fn create_type_validation_422_pydantic_shape() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "libelle"]), "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "libelle"]),
+        "{body}"
+    );
 
     // applies_to invalide → 422 shape enum.
     let (status, body) = serve(
@@ -387,7 +411,11 @@ async fn create_type_validation_422_pydantic_shape() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["detail"][0]["type"], "enum", "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "applies_to"]), "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "applies_to"]),
+        "{body}"
+    );
 
     // Rien n'a été écrit (3 validations rejetées + les 14 seeds v1+006).
     let user = common::token_for(&key, "alice", "user");
@@ -412,7 +440,9 @@ async fn create_type_validation_422_pydantic_shape() {
 
 #[tokio::test]
 async fn create_duplicate_code_422() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -474,7 +504,9 @@ async fn create_duplicate_code_422() {
 
 #[tokio::test]
 async fn put_type_updates_and_404() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -550,7 +582,11 @@ async fn put_type_updates_and_404() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "libelle"]), "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "libelle"]),
+        "{body}"
+    );
 
     state.pool.close().await;
     teardown_db(&db.name).await;
@@ -562,7 +598,9 @@ async fn put_type_updates_and_404() {
 
 #[tokio::test]
 async fn delete_type_with_documents_409() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -607,12 +645,11 @@ async fn delete_type_with_documents_409() {
 
     // Type toujours actif en base (aucune écriture).
     let pool_check = fresh_pool(&db.url).await;
-    let actif: (bool,) =
-        sqlx::query_as("SELECT actif FROM document_types WHERE id = $1")
-            .bind(SEED_TYPE_CONTRAT)
-            .fetch_one(&pool_check)
-            .await
-            .expect("type intact");
+    let actif: (bool,) = sqlx::query_as("SELECT actif FROM document_types WHERE id = $1")
+        .bind(SEED_TYPE_CONTRAT)
+        .fetch_one(&pool_check)
+        .await
+        .expect("type intact");
     assert!(actif.0, "409 : le type n'est PAS désactivé");
     pool_check.close().await;
 
@@ -635,7 +672,11 @@ async fn delete_type_with_documents_409() {
     )
     .await;
     assert_eq!(status, 409, "soft-deleted compte aussi : {body}");
-    assert_eq!(body, json!({"detail": "Type utilisé par des documents"}), "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Type utilisé par des documents"}),
+        "{body}"
+    );
 
     // Type sans document → soft delete OK (« Type désactivé »).
     let (status, body) = serve(
@@ -653,12 +694,11 @@ async fn delete_type_with_documents_409() {
 
     // En base : actif=false (la ligne reste — pas de hard delete).
     let pool_check = fresh_pool(&db.url).await;
-    let actif: (bool,) =
-        sqlx::query_as("SELECT actif FROM document_types WHERE id = $1")
-            .bind(SEED_TYPE_DIPLOME)
-            .fetch_one(&pool_check)
-            .await
-            .expect("type conservé");
+    let actif: (bool,) = sqlx::query_as("SELECT actif FROM document_types WHERE id = $1")
+        .bind(SEED_TYPE_DIPLOME)
+        .fetch_one(&pool_check)
+        .await
+        .expect("type conservé");
     assert!(!actif.0, "soft delete : actif=false");
     pool_check.close().await;
 
@@ -686,7 +726,9 @@ async fn delete_type_with_documents_409() {
 
 #[tokio::test]
 async fn toggle_then_list() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -721,7 +763,12 @@ async fn toggle_then_list() {
     // Désactivation (toggle).
     let (status, body) = serve(
         router.clone(),
-        request("DELETE", &format!("/api/document-types/{id}"), Some(&admin), None),
+        request(
+            "DELETE",
+            &format!("/api/document-types/{id}"),
+            Some(&admin),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -742,10 +789,7 @@ async fn toggle_then_list() {
         15,
         "l'inactif reste listé (14 seeds + le créé) : {list}"
     );
-    let codes: Vec<&str> = items
-        .iter()
-        .map(|t| t["code"].as_str().unwrap())
-        .collect();
+    let codes: Vec<&str> = items.iter().map(|t| t["code"].as_str().unwrap()).collect();
     let mut sorted_seeds: Vec<&(&str, &str)> = SEEDED_TYPES.iter().collect();
     sorted_seeds.sort_by_key(|(_, libelle)| libelle.to_lowercase());
     let expected: Vec<&str> = sorted_seeds.iter().map(|(code, _)| *code).collect();
@@ -767,7 +811,9 @@ async fn toggle_then_list() {
 
 #[tokio::test]
 async fn list_types_requires_user() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -813,7 +859,9 @@ async fn list_types_requires_user() {
 /// rien à faire côté rétention : domain n'affecte pas retention_until).
 #[tokio::test]
 async fn put_updates_domain_visible_in_read() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -857,7 +905,10 @@ async fn put_updates_domain_visible_in_read() {
         .find(|t| t["id"] == json!(SEED_TYPE_CONTRAT))
         .expect("contrat présent");
     assert_eq!(contrat["domain"], "rh", "lecture live : {contrat}");
-    assert_eq!(contrat["retention_years"], 5, "rétention exposée : {contrat}");
+    assert_eq!(
+        contrat["retention_years"], 5,
+        "rétention exposée : {contrat}"
+    );
 
     // PUT SANS domain → inchangé (reste rh).
     let (status, body) = serve(
@@ -885,7 +936,9 @@ async fn put_updates_domain_visible_in_read() {
 /// jamais 500).
 #[tokio::test]
 async fn put_domain_invalid_422() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -911,8 +964,7 @@ async fn put_domain_invalid_422() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
-        body["detail"],
-        "Domaine invalide : rh, medicosocial ou both attendu",
+        body["detail"], "Domaine invalide : rh, medicosocial ou both attendu",
         "{body}"
     );
 
@@ -927,7 +979,9 @@ async fn put_domain_invalid_422() {
 
 #[tokio::test]
 async fn create_type_accepts_domain_and_retention() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -1004,8 +1058,7 @@ async fn create_type_accepts_domain_and_retention() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
-        body["detail"],
-        "Domaine invalide : rh, medicosocial ou both attendu",
+        body["detail"], "Domaine invalide : rh, medicosocial ou both attendu",
         "{body}"
     );
 
@@ -1028,8 +1081,7 @@ async fn create_type_accepts_domain_and_retention() {
         .await;
         assert_eq!(status, 422, "retention_years={years} : {body}");
         assert_eq!(
-            body["detail"],
-            "retention_years doit être entre 1 et 100",
+            body["detail"], "retention_years doit être entre 1 et 100",
             "{body}"
         );
     }
@@ -1054,10 +1106,11 @@ async fn create_type_accepts_domain_and_retention() {
     assert!(body["retention_years"].is_null(), "{body}");
 
     // Les 422 n'ont rien écrit (3 valides seulement).
-    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM document_types WHERE code LIKE 'g16-%'")
-        .fetch_one(&state.pool)
-        .await
-        .expect("count");
+    let count: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM document_types WHERE code LIKE 'g16-%'")
+            .fetch_one(&state.pool)
+            .await
+            .expect("count");
     assert_eq!(count.0, 3, "les 422 n'écrivent rien : {}", count.0);
 
     state.pool.close().await;
@@ -1079,7 +1132,9 @@ async fn create_type_accepts_domain_and_retention() {
 /// `string_pattern_mismatch`, au POST comme au PUT.
 #[tokio::test]
 async fn type_code_charset_rejected() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -1137,8 +1192,7 @@ async fn type_code_charset_rejected() {
         .await;
         assert_eq!(status, 422, "code={code:?} : {body}");
         assert_eq!(
-            body["detail"][0]["type"],
-            "string_pattern_mismatch",
+            body["detail"][0]["type"], "string_pattern_mismatch",
             "code={code:?} : {body}"
         );
         assert_eq!(body["detail"][0]["loc"], json!(["body", "code"]), "{body}");
@@ -1170,8 +1224,7 @@ async fn type_code_charset_rejected() {
         .await;
         assert_eq!(status, 422, "PUT code={code:?} : {body}");
         assert_eq!(
-            body["detail"][0]["type"],
-            "string_pattern_mismatch",
+            body["detail"][0]["type"], "string_pattern_mismatch",
             "PUT code={code:?} : {body}"
         );
     }
@@ -1185,8 +1238,10 @@ async fn type_code_charset_rejected() {
 
     // Rien n'a été écrit à côté : les seeds (14 : v1 + 006) + le type du PUT
     // seulement.
-    let count: (i64,) =
-        sqlx::query_as("SELECT count(*) FROM document_types").fetch_one(&state.pool).await.expect("count");
+    let count: (i64,) = sqlx::query_as("SELECT count(*) FROM document_types")
+        .fetch_one(&state.pool)
+        .await
+        .expect("count");
     assert_eq!(count.0, 15, "les 422 n'écrivent rien : {}", count.0);
 
     state.pool.close().await;
@@ -1197,7 +1252,9 @@ async fn type_code_charset_rejected() {
 /// (bornes incluses), majuscules acceptées (miroir `is_safe_component`).
 #[tokio::test]
 async fn type_code_charset_accepted() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -1206,14 +1263,9 @@ async fn type_code_charset_accepted() {
     let router = app_router(state.clone());
     let admin = common::token_for(&key, "root", "admin");
 
-    for (index, code) in [
-        "a",
-        "contrat-travail",
-        "PV2024",
-        &"x".repeat(64),
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, code) in ["a", "contrat-travail", "PV2024", &"x".repeat(64)]
+        .into_iter()
+        .enumerate()
     {
         let (status, body) = serve(
             router.clone(),
@@ -1244,7 +1296,9 @@ async fn type_code_charset_accepted() {
 
 #[tokio::test]
 async fn seed_catalogue_elargi() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -1337,7 +1391,9 @@ async fn seed_catalogue_elargi() {
 
 #[tokio::test]
 async fn meta_schema_roundtrip_and_validation() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;
@@ -1442,11 +1498,10 @@ async fn meta_schema_roundtrip_and_validation() {
     assert_eq!(status, 422, "{body}");
 
     // PUT sans meta_schema → inchangé (dual_option) ; PUT null → NULL.
-    let type_id: String =
-        sqlx::query_scalar("SELECT id FROM document_types WHERE code = 't-meta'")
-            .fetch_one(&state.pool)
-            .await
-            .expect("type t-meta");
+    let type_id: String = sqlx::query_scalar("SELECT id FROM document_types WHERE code = 't-meta'")
+        .fetch_one(&state.pool)
+        .await
+        .expect("type t-meta");
     let (status, body) = serve(
         router.clone(),
         request(
@@ -1497,7 +1552,9 @@ async fn meta_schema_roundtrip_and_validation() {
 /// - `reset-meta` : clé perso hors base par défaut → NULL.
 #[tokio::test]
 async fn preview_key_choix_et_validation() {
-    let Some(db) = setup_test_db().await else { return };
+    let Some(db) = setup_test_db().await else {
+        return;
+    };
     let server = MockServer::start().await;
     let key = common::generate_key();
     let pool = fresh_pool(&db.url).await;

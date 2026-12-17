@@ -76,7 +76,9 @@ pub fn persons_router(state: Arc<AppState>) -> Router {
         .route("/api/persons", axum::routing::post(persons_create))
         .route(
             "/api/persons/{id}",
-            get(persons_detail).put(persons_update).delete(persons_delete),
+            get(persons_detail)
+                .put(persons_update)
+                .delete(persons_delete),
         )
         .route_layer(Extension(require_role(RoleLevel::VIEWER)))
         .with_state(state)
@@ -329,10 +331,7 @@ async fn persons_detail(
     let person = match persons::get_person(&state.pool, &id).await {
         Ok(Some(person)) => person,
         Ok(None) => {
-            return detail_response(
-                StatusCode::NOT_FOUND,
-                "Personne introuvable".to_string(),
-            )
+            return detail_response(StatusCode::NOT_FOUND, "Personne introuvable".to_string())
         }
         Err(err) => return db_error("Lecture fiche identité", err),
     };
@@ -342,8 +341,7 @@ async fn persons_detail(
         Ok(min) => min,
         Err(err) => return db_error("Lecture seuil persons_crud", err),
     };
-    let show_notes =
-        guard.payload().get_app_role_level(&state.cfg.app_slug) >= crud_min.level();
+    let show_notes = guard.payload().get_app_role_level(&state.cfg.app_slug) >= crud_min.level();
     let mut item = person_item(&person);
     if !show_notes {
         if let Some(obj) = item.as_object_mut() {
@@ -382,26 +380,19 @@ async fn persons_update(
     let existing = match persons::get_person(&state.pool, &id).await {
         Ok(Some(person)) => person,
         Ok(None) => {
-            return detail_response(
-                StatusCode::NOT_FOUND,
-                "Personne introuvable".to_string(),
-            )
+            return detail_response(StatusCode::NOT_FOUND, "Personne introuvable".to_string())
         }
         Err(err) => return db_error("Lecture fiche identité", err),
     };
     let actif = input.actif.unwrap_or(existing.actif);
-    let updated = match persons::update_person(&state.pool, &id, &input.to_new_person(), actif)
-        .await
-    {
-        Ok(Some(person)) => person,
-        Ok(None) => {
-            return detail_response(
-                StatusCode::NOT_FOUND,
-                "Personne introuvable".to_string(),
-            )
-        }
-        Err(err) => return db_error("Modification fiche identité", err),
-    };
+    let updated =
+        match persons::update_person(&state.pool, &id, &input.to_new_person(), actif).await {
+            Ok(Some(person)) => person,
+            Ok(None) => {
+                return detail_response(StatusCode::NOT_FOUND, "Personne introuvable".to_string())
+            }
+            Err(err) => return db_error("Modification fiche identité", err),
+        };
     // Renommage → propagation (snapshot documents + jobs sync). Le filtre
     // est ext_id seul : le kind n'est pas propagé aux documents (voir
     // persons::propagate_rename). L'échec est une 500 : la fiche est déjà
@@ -409,8 +400,7 @@ async fn persons_update(
     // n'ont pas suivi.
     if updated.nom != existing.nom || updated.prenom != existing.prenom {
         if let Err(err) =
-            persons::propagate_rename(&state.pool, &updated.id, &updated.nom, &updated.prenom)
-                .await
+            persons::propagate_rename(&state.pool, &updated.id, &updated.nom, &updated.prenom).await
         {
             return db_error("Propagation renommage identité", err);
         }
@@ -425,10 +415,7 @@ async fn persons_update(
         )
         .await
         {
-            tracing::warn!(
-                "⚠️ Refresh suggestions identity ({}) : {err}",
-                updated.id
-            );
+            tracing::warn!("⚠️ Refresh suggestions identity ({}) : {err}", updated.id);
         }
     }
     Json(person_item(&updated)).into_response()
@@ -457,10 +444,7 @@ async fn persons_delete(
     match persons::get_person(&state.pool, &id).await {
         Ok(Some(_)) => {}
         Ok(None) => {
-            return detail_response(
-                StatusCode::NOT_FOUND,
-                "Personne introuvable".to_string(),
-            )
+            return detail_response(StatusCode::NOT_FOUND, "Personne introuvable".to_string())
         }
         Err(err) => return db_error("Lecture fiche identité", err),
     }

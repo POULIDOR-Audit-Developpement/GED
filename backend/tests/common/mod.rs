@@ -215,11 +215,8 @@ pub fn multipart_request(uri: &str, token: Option<&str>, parts: &[MpPart]) -> Re
             }
             _ => {
                 body.extend_from_slice(
-                    format!(
-                        "Content-Disposition: form-data; name=\"{}\"\r\n",
-                        part.name
-                    )
-                    .as_bytes(),
+                    format!("Content-Disposition: form-data; name=\"{}\"\r\n", part.name)
+                        .as_bytes(),
                 );
             }
         }
@@ -229,19 +226,14 @@ pub fn multipart_request(uri: &str, token: Option<&str>, parts: &[MpPart]) -> Re
     }
     body.extend_from_slice(format!("--{}--\r\n", MULTIPART_BOUNDARY).as_bytes());
 
-    let mut builder = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(
-            "content-type",
-            format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
-        );
+    let mut builder = Request::builder().method("POST").uri(uri).header(
+        "content-type",
+        format!("multipart/form-data; boundary={MULTIPART_BOUNDARY}"),
+    );
     if let Some(token) = token {
         builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
     }
-    builder
-        .body(Body::from(body))
-        .expect("requête multipart")
+    builder.body(Body::from(body)).expect("requête multipart")
 }
 
 /// Variante de [`serve`] pour les réponses binaires (download Task 7) :
@@ -584,8 +576,7 @@ pub async fn fresh_pool(url: &str) -> PgPool {
 /// Migrations de l'app (001 GED) + crate socle embarquée (090+ outbox) —
 /// dossiers FUSIONNÉS, hub-client embarqué dans backend/ (≠ squelette).
 pub async fn apply_app_migrations(pool: &PgPool) {
-    let crate_migrations =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hub-client/migrations");
+    let crate_migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hub-client/migrations");
     let app_migrations = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
     apply_migrations(pool, vec![crate_migrations, app_migrations])
         .await

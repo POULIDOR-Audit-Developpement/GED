@@ -183,7 +183,16 @@ async fn insert_attached_doc(ctx: &Ctx, text: &str) -> String {
     id
 }
 
-async fn ext_of(ctx: &Ctx, doc_id: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>) {
+async fn ext_of(
+    ctx: &Ctx,
+    doc_id: &str,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     sqlx::query_as(
         "SELECT ext_source, ext_kind, ext_id, ext_nom, ext_prenom \
          FROM documents WHERE id = $1",
@@ -205,13 +214,11 @@ async fn events_count(ctx: &Ctx, doc_id: &str) -> i64 {
 
 /// Nombre de jobs `identity` d'un document.
 async fn identity_jobs(ctx: &Ctx, doc_id: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'identity'",
-    )
-    .bind(doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs identity")
+    sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'identity'")
+        .bind(doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count jobs identity")
 }
 
 /// Suggestion identity d'un document (result JSON), si posée.
@@ -252,7 +259,11 @@ async fn exact_match_auto_attaches_despite_case_and_accents() {
 
     // ext_* posés : source locale + snapshot de la fiche (jamais le texte).
     let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom) = ext_of(&ctx, &doc).await;
-    assert_eq!(ext_source.as_deref(), Some("local"), "ext_source épinglé local");
+    assert_eq!(
+        ext_source.as_deref(),
+        Some("local"),
+        "ext_source épinglé local"
+    );
     assert_eq!(ext_kind.as_deref(), Some("client"));
     assert_eq!(ext_id.as_deref(), Some("p1"));
     assert_eq!(
@@ -262,22 +273,23 @@ async fn exact_match_auto_attaches_despite_case_and_accents() {
     );
 
     // Traçabilité : event identity_auto (CHECK élargie 017) + job sync Meili.
-    assert_eq!(events_count(&ctx, &doc).await, 1, "event identity_auto tracé");
-    let (event,): (String,) = sqlx::query_as(
-        "SELECT event FROM ai_events WHERE document_id = $1",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture ai_events");
+    assert_eq!(
+        events_count(&ctx, &doc).await,
+        1,
+        "event identity_auto tracé"
+    );
+    let (event,): (String,) = sqlx::query_as("SELECT event FROM ai_events WHERE document_id = $1")
+        .bind(&doc)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture ai_events");
     assert_eq!(event, "identity_auto");
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs sync");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs sync");
     assert!(sync_jobs >= 1, "≥ 1 job sync Meili : {sync_jobs}");
 
     // Aucune suggestion (auto ≠ suggestion).
@@ -332,12 +344,7 @@ async fn accented_person_matches_unaccented_text() {
 async fn unaccented_person_matches_accented_text() {
     let Some(ctx) = mount(&[]).await else { return };
     seed_person(&ctx, "p1", "client", "Martin", "Emilie").await;
-    let doc = insert_doc_with_text(
-        &ctx,
-        Some(SEED_CONTRAT),
-        "Rapport pour ÉMILIE MARTIN",
-    )
-    .await;
+    let doc = insert_doc_with_text(&ctx, Some(SEED_CONTRAT), "Rapport pour ÉMILIE MARTIN").await;
 
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
@@ -366,7 +373,8 @@ async fn spaced_out_name_never_matches() {
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert_eq!(
-        outcome, IdentityOutcome::Nothing,
+        outcome,
+        IdentityOutcome::Nothing,
         "espaces = séparateurs : pas de faux positif : {outcome:?}"
     );
 
@@ -402,7 +410,9 @@ async fn homonyms_never_auto_attach() {
     assert!(ext_source.is_none() && ext_id.is_none(), "ext_* intacts");
 
     // Suggestion kind identity avec 2 matches (id/kind/nom/prenom/dossierRef).
-    let result = identity_suggestion(&ctx, &doc).await.expect("suggestion posée");
+    let result = identity_suggestion(&ctx, &doc)
+        .await
+        .expect("suggestion posée");
     let matches = result["matches"].as_array().expect("matches array");
     assert_eq!(matches.len(), 2, "2 homonymes : {result}");
     for (m, expected_id) in matches.iter().zip(["h1", "h2"]) {
@@ -415,14 +425,17 @@ async fn homonyms_never_auto_attach() {
     assert_eq!(matches[0]["kind"], json!("client"));
 
     // Pas d'event (aucun rattachement), pas de job sync.
-    assert_eq!(events_count(&ctx, &doc).await, 0, "aucun event : rien rattaché");
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs sync");
+    assert_eq!(
+        events_count(&ctx, &doc).await,
+        0,
+        "aucun event : rien rattaché"
+    );
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs sync");
     assert_eq!(sync_jobs, 0, "aucun sync : rien à réindexer");
 
     ctx.teardown().await;
@@ -449,13 +462,12 @@ async fn identity_job_skips_document_already_attached() {
     assert_eq!(ext_source.as_deref(), Some("local"));
     assert_eq!(events_count(&ctx, &doc).await, 0);
     assert!(identity_suggestion(&ctx, &doc).await.is_none());
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs sync");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs sync");
     assert_eq!(sync_jobs, 0);
 
     ctx.teardown().await;
@@ -574,7 +586,9 @@ async fn knob_off_disables_job() {
         eprintln!("⏭️ SKIP : pdftotext absent de l'hôte (rejeu in-container)");
         return;
     }
-    let Some(ctx) = mount(&[("GED_IDENTITY_MATCH", "0")]).await else { return };
+    let Some(ctx) = mount(&[("GED_IDENTITY_MATCH", "0")]).await else {
+        return;
+    };
     assert!(!ctx.ged.ged_identity_match, "prérequis : knob OFF");
 
     seed_person(&ctx, "p1", "client", "Dupont", "Marie").await;
@@ -593,8 +607,7 @@ async fn knob_off_disables_job() {
     // MAIS le candidat doc-ia est TENTÉ — ici court-circuité PAR LE GATE
     // GED_AI_ENABLED (défaut OFF) → Nothing contractuel, zéro appel HTTP.
     // Rien modifié : ni ext_*, ni event, ni suggestion, ni job sync.
-    let bare = insert_doc_with_text(&ctx, Some(SEED_CONTRAT), "")
-        .await;
+    let bare = insert_doc_with_text(&ctx, Some(SEED_CONTRAT), "").await;
     sqlx::query("UPDATE documents SET text_content = NULL WHERE id = $1")
         .bind(&bare)
         .execute(&ctx.state.pool)
@@ -602,19 +615,19 @@ async fn knob_off_disables_job() {
         .expect("text NULL");
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &bare).await;
     assert_eq!(
-        outcome, IdentityOutcome::Nothing,
+        outcome,
+        IdentityOutcome::Nothing,
         "sans texte : gate IA OFF → Nothing (pas de scan, pas de candidat) : {outcome:?}"
     );
     let (ext_source, _, ext_id, _, _) = ext_of(&ctx, &bare).await;
     assert!(ext_source.is_none() && ext_id.is_none(), "rien modifié");
     assert_eq!(events_count(&ctx, &bare).await, 0);
     assert!(identity_suggestion(&ctx, &bare).await.is_none());
-    let (jobs_bare,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1")
-            .bind(&bare)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("count jobs");
+    let (jobs_bare,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1")
+        .bind(&bare)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count jobs");
     assert_eq!(jobs_bare, 0, "aucun job enfilé par le no-op");
 
     ctx.teardown().await;
@@ -661,8 +674,7 @@ async fn mount_docia_done(ai: &MockServer, nom: &str, prenom: &str) {
     Mock::given(method("POST"))
         .and(path("/api/v1/analyses"))
         .respond_with(
-            ResponseTemplate::new(202)
-                .set_body_json(json!({"id": "a1", "status": "pending"})),
+            ResponseTemplate::new(202).set_body_json(json!({"id": "a1", "status": "pending"})),
         )
         .mount(ai)
         .await;
@@ -696,7 +708,12 @@ async fn candidate_doc_ia_creates_suggestion() {
     else {
         return;
     };
-    mount_docia_done(ctx.ai.as_ref().expect("doc-ia mocké"), "  Lefevre  ", "Julien").await;
+    mount_docia_done(
+        ctx.ai.as_ref().expect("doc-ia mocké"),
+        "  Lefevre  ",
+        "Julien",
+    )
+    .await;
     // Une fiche LOCALE qui ne matche pas le texte : le scan du Task 2 reste
     // muet → c'est bien la branche candidat qui répond.
     seed_person(&ctx, "p1", "client", "Martin", "Claire").await;
@@ -737,13 +754,12 @@ async fn candidate_doc_ia_creates_suggestion() {
     );
     // Ni event, ni job sync (rien rattaché).
     assert_eq!(events_count(&ctx, &doc).await, 0, "aucun event");
-    let (sync_jobs,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(&doc)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs sync");
+    let (sync_jobs,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(&doc)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs sync");
     assert_eq!(sync_jobs, 0, "aucun sync : rien à réindexer");
 
     // Contrat du profil envoyé à doc-ia : champs nom/prenom avec les
@@ -768,7 +784,10 @@ async fn candidate_doc_ia_creates_suggestion() {
         corps.contains("Prénom figurant dans le document"),
         "profil : description du champ prenom : {corps}"
     );
-    assert!(corps.contains("test.pdf"), "part file : le document est envoyé");
+    assert!(
+        corps.contains("test.pdf"),
+        "part file : le document est envoyé"
+    );
 
     ctx.teardown().await;
 }
@@ -854,7 +873,9 @@ async fn candidate_matching_homonyms_suggests_matches() {
     let result = identity_suggestion(&ctx, &doc)
         .await
         .expect("suggestion posée");
-    let matches = result["matches"].as_array().expect("matches (pas candidate)");
+    let matches = result["matches"]
+        .as_array()
+        .expect("matches (pas candidate)");
     assert_eq!(matches.len(), 2, "2 homonymes via re-scan : {result}");
     assert!(result.get("candidate").is_none(), "{result}");
 
@@ -1063,8 +1084,7 @@ async fn mount_docia_raw(ai: &MockServer, body: Value) {
     Mock::given(method("POST"))
         .and(path("/api/v1/analyses"))
         .respond_with(
-            ResponseTemplate::new(202)
-                .set_body_json(json!({"id": "a1", "status": "pending"})),
+            ResponseTemplate::new(202).set_body_json(json!({"id": "a1", "status": "pending"})),
         )
         .mount(ai)
         .await;
@@ -1097,7 +1117,8 @@ async fn scanned_doc_candidate_best_effort() {
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
     assert_eq!(
-        outcome, IdentityOutcome::Suggested,
+        outcome,
+        IdentityOutcome::Suggested,
         "scanné + doc-ia → suggestion candidate : {outcome:?}"
     );
     let result = identity_suggestion(&ctx, &doc)
@@ -1168,8 +1189,15 @@ async fn candidate_empty_fields_means_nothing() {
 
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
-    assert_eq!(outcome, IdentityOutcome::Nothing, "nom vide → Nothing : {outcome:?}");
-    assert!(identity_suggestion(&ctx, &doc).await.is_none(), "zéro suggestion");
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "nom vide → Nothing : {outcome:?}"
+    );
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "zéro suggestion"
+    );
 
     ctx.teardown().await;
 }
@@ -1199,8 +1227,15 @@ async fn candidate_over_80_chars_means_nothing() {
 
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
-    assert_eq!(outcome, IdentityOutcome::Nothing, "nom > 80 → Nothing : {outcome:?}");
-    assert!(identity_suggestion(&ctx, &doc).await.is_none(), "zéro suggestion");
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "nom > 80 → Nothing : {outcome:?}"
+    );
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "zéro suggestion"
+    );
 
     ctx.teardown().await;
 }
@@ -1225,8 +1260,15 @@ async fn candidate_status_not_done_means_nothing() {
 
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
-    assert_eq!(outcome, IdentityOutcome::Nothing, "status ≠ done → Nothing : {outcome:?}");
-    assert!(identity_suggestion(&ctx, &doc).await.is_none(), "zéro suggestion");
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "status ≠ done → Nothing : {outcome:?}"
+    );
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "zéro suggestion"
+    );
 
     ctx.teardown().await;
 }
@@ -1252,8 +1294,15 @@ async fn candidate_missing_fields_means_nothing() {
 
     let outcome = run_identity_job(&ctx.state.pool, &ctx.state, &ctx.ged, &doc).await;
 
-    assert_eq!(outcome, IdentityOutcome::Nothing, "fields manquant → Nothing : {outcome:?}");
-    assert!(identity_suggestion(&ctx, &doc).await.is_none(), "zéro suggestion");
+    assert_eq!(
+        outcome,
+        IdentityOutcome::Nothing,
+        "fields manquant → Nothing : {outcome:?}"
+    );
+    assert!(
+        identity_suggestion(&ctx, &doc).await.is_none(),
+        "zéro suggestion"
+    );
 
     ctx.teardown().await;
 }
@@ -1290,13 +1339,12 @@ async fn reindex_does_not_enqueue_identity() {
     assert_eq!(body["message"], json!("Réindexation planifiée"));
 
     // extract SEUL — zéro job `identity` enfilé par le reindex.
-    let types: Vec<String> = sqlx::query_scalar(
-        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
-    )
-    .bind(&doc)
-    .fetch_all(&ctx.state.pool)
-    .await
-    .expect("jobs du document");
+    let types: Vec<String> =
+        sqlx::query_scalar("SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type")
+            .bind(&doc)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("jobs du document");
     assert_eq!(types, vec!["extract"], "0 job identity : {types:?}");
 
     ctx.teardown().await;

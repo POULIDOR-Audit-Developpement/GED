@@ -98,12 +98,28 @@ mod tests {
             assert!(!schema.is_empty(), "{code}: la base ne doit pas être vide");
             let mut seen = std::collections::HashSet::new();
             for field in &schema {
-                let key = field.get("key").and_then(|v| v.as_str()).expect("{code}: key");
-                assert!(!key.is_empty() && key.chars().count() <= 64, "{code}: clé {key}");
-                assert!(seen.insert(key), "{code}: clé dupliquée {key}");
-                assert!(!field.get("label").and_then(|v| v.as_str()).unwrap_or("").is_empty(), "{code}: label");
+                let key = field
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .expect("{code}: key");
                 assert!(
-                    matches!(field.get("kind").and_then(|v| v.as_str()), Some("text" | "number" | "date")),
+                    !key.is_empty() && key.chars().count() <= 64,
+                    "{code}: clé {key}"
+                );
+                assert!(seen.insert(key), "{code}: clé dupliquée {key}");
+                assert!(
+                    !field
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .is_empty(),
+                    "{code}: label"
+                );
+                assert!(
+                    matches!(
+                        field.get("kind").and_then(|v| v.as_str()),
+                        Some("text" | "number" | "date")
+                    ),
                     "{code}: kind invalide"
                 );
             }
@@ -125,7 +141,10 @@ mod tests {
             let expected = format!(
                 "UPDATE document_types SET meta_schema = $json${json}$json$::jsonb WHERE code = '{code}' AND meta_schema IS NULL;"
             );
-            assert!(sql.contains(&expected), "{code}: énoncé absent ou divergent");
+            assert!(
+                sql.contains(&expected),
+                "{code}: énoncé absent ou divergent"
+            );
         }
     }
 

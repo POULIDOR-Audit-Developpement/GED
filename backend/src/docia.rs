@@ -28,6 +28,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tracing::{error, info, warn};
 
+use crate::settings::GedSettings;
+
 use hub_client::m2m::ResponseFormat;
 use hub_client::state::AppState;
 
@@ -127,7 +129,11 @@ pub async fn post_analysis(
         warn!("⚠️ POST analyses doc-ia : HTTP {}", statut.as_u16());
         return None;
     }
-    let corps: Value = reponse.json().await.inspect_err(|err| warn!("⚠️ corps 202 doc-ia illisible : {err}")).ok()?;
+    let corps: Value = reponse
+        .json()
+        .await
+        .inspect_err(|err| warn!("⚠️ corps 202 doc-ia illisible : {err}"))
+        .ok()?;
     corps
         .get("id")
         .and_then(Value::as_str)
@@ -166,9 +172,7 @@ pub async fn poll_analysis(state: &AppState, analysis_id: &str, patience_ms: u64
                 // immédiate).
                 match reponse.json {
                     Some(corps) => match corps.get("status").and_then(Value::as_str) {
-                        Some("done") | Some("error") | Some("skipped") => {
-                            terminal = Some(corps)
-                        }
+                        Some("done") | Some("error") | Some("skipped") => terminal = Some(corps),
                         _ => {}
                     },
                     None => warn!("⚠️ GET analyse doc-ia : corps non JSON — re-polling"),
@@ -224,4 +228,40 @@ pub async fn get_models_with_timeout(state: &AppState, timeout: Duration) -> Opt
         return None;
     }
     reponse.json().await.ok()
+}
+
+/// Attend la disponibilité doc-ia AVANT l'envoi d'une analyse (design
+/// 2026-12-17-ged-ia-depot-phase1 : « attendre simplement que l'IA soit
+/// disponible avant d'envoyer le doc, next au premier fail ») — sonde
+/// [`get_models_with_timeout`] toutes les 1 s jusqu'à joignable ou
+/// échéance `GED_AI_TIMEOUT_MS` (knob existant). `false` = jamais
+/// joignable dans la patience : l'appelant trace l'échec
+/// (`classify_failed`/`meta_failed`) et passe à la suite — aucun envoi à
+/// l'aveugle, AUCUN retry (l'envoi, quand il part, est unique).
+///
+/// Trade-off opérationnel (revue 2026-12-17) : pendant une panne doc-ia,
+/// CHAQUE document en attente occupe un slot du worker jusqu'à la borne
+/// (job `meta` en cascade = un second) — l'ingestion reste nominale
+/// (l'extraction des autres documents avance entre deux slots libres) au
+/// prix d'une file ralentie. En cas de panne connue, baisser
+/// `GED_AI_TIMEOUT_MS` fait renoncer vite ; runbook documenté dans
+/// `.env.example` (knob GED_AI_TIMEOUT_MS).
+pub async fn wait_for_docia(state: &AppState, ged: &GedSettings) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(ged.ged_ai_timeout_ms);
+    loop {
+        if get_models_with_timeout(state, Duration::from_secs(2))
+            .await
+            .is_some()
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!(
+                "⚠️ doc-ia injoignable après {} ms — envoi abandonné (aucun retry)",
+                ged.ged_ai_timeout_ms
+            );
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }

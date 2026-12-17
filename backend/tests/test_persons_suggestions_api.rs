@@ -115,14 +115,12 @@ async fn seed_suggestion(ctx: &Ctx, doc_id: &str, kind: &str, result: Value, age
 
 /// Nombre de lignes ai_suggestions d'un document pour un kind donné.
 async fn suggestions_count(ctx: &Ctx, doc_id: &str, kind: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT COUNT(*) FROM ai_suggestions WHERE document_id = $1 AND kind = $2",
-    )
-    .bind(doc_id)
-    .bind(kind)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count ai_suggestions")
+    sqlx::query_scalar("SELECT COUNT(*) FROM ai_suggestions WHERE document_id = $1 AND kind = $2")
+        .bind(doc_id)
+        .bind(kind)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("count ai_suggestions")
 }
 
 /// Fiche locale à id FIXE (miroir test_identity_job::seed_person).
@@ -219,8 +217,14 @@ async fn suggestions_read_user_ok() {
 async fn suggestions_delete_manager_only() {
     let Some(ctx) = mount().await else { return };
     let doc = insert_doc(&ctx).await;
-    seed_suggestion(&ctx, &doc, "identity", json!({"candidate": {"nom": "Lefevre", "prenom": "Julien"}}), 5)
-        .await;
+    seed_suggestion(
+        &ctx,
+        &doc,
+        "identity",
+        json!({"candidate": {"nom": "Lefevre", "prenom": "Julien"}}),
+        5,
+    )
+    .await;
 
     // USER (< manager) → 403 byte-exact hub-client (jamais réécrit).
     let (status, body) = serve(
@@ -239,7 +243,11 @@ async fn suggestions_delete_manager_only() {
         json!({"detail": "Rôle insuffisant. Requis: manager, Actuel: user"}),
         "message byte-exact hub-client : {body}"
     );
-    assert_eq!(suggestions_count(&ctx, &doc, "identity").await, 1, "rien supprimé");
+    assert_eq!(
+        suggestions_count(&ctx, &doc, "identity").await,
+        1,
+        "rien supprimé"
+    );
 
     // MANAGER → 204 (corps vide) + ligne absente en base.
     let (status, body) = serve(
@@ -254,7 +262,11 @@ async fn suggestions_delete_manager_only() {
     .await;
     assert_eq!(status, 204, "{body}");
     assert_eq!(body, Value::Null, "204 sans corps : {body}");
-    assert_eq!(suggestions_count(&ctx, &doc, "identity").await, 0, "ligne supprimée");
+    assert_eq!(
+        suggestions_count(&ctx, &doc, "identity").await,
+        0,
+        "ligne supprimée"
+    );
 
     // Deuxième DELETE → 404 (aucune suggestion de ce kind).
     let (status, body) = serve(
@@ -307,11 +319,27 @@ async fn attach_clears_identity_suggestion() {
     seed_person(&ctx, "p1", "client", "DUPONT", "Eve").await;
     let doc = insert_doc(&ctx).await;
     // Suggestion identity (fantôme potentielle) + classify (doit SURVIVRE).
-    seed_suggestion(&ctx, &doc, "identity", json!({"candidate": {"nom": "DUPONT", "prenom": "Eve"}}), 5)
-        .await;
-    seed_suggestion(&ctx, &doc, "classify", json!({"classification": [{"code": "contrat"}]}), 60)
-        .await;
-    assert_eq!(suggestions_count(&ctx, &doc, "identity").await, 1, "prérequis");
+    seed_suggestion(
+        &ctx,
+        &doc,
+        "identity",
+        json!({"candidate": {"nom": "DUPONT", "prenom": "Eve"}}),
+        5,
+    )
+    .await;
+    seed_suggestion(
+        &ctx,
+        &doc,
+        "classify",
+        json!({"classification": [{"code": "contrat"}]}),
+        60,
+    )
+    .await;
+    assert_eq!(
+        suggestions_count(&ctx, &doc, "identity").await,
+        1,
+        "prérequis"
+    );
 
     // Rattachement manuel : PUT ext_kind+ext_id (résolution locale Task 1).
     let (status, body) = serve(
@@ -326,7 +354,11 @@ async fn attach_clears_identity_suggestion() {
     .await;
     assert_eq!(status, 200, "rattachement réussi : {body}");
     assert_eq!(body["extId"], json!("p1"), "identité posée : {body}");
-    assert_eq!(body["extNom"], json!("DUPONT"), "snapshot de la fiche : {body}");
+    assert_eq!(
+        body["extNom"],
+        json!("DUPONT"),
+        "snapshot de la fiche : {body}"
+    );
 
     // La suggestion identity est PURGÉE (jamais de fantôme après
     // rattachement manuel) ; les autres kinds restent intacts.

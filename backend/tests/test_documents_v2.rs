@@ -142,16 +142,16 @@ async fn upload_duplicate_sha256_409() {
     // Premier dépôt → 201.
     let (status, body) = upload_one(&ctx, "premier.pdf", &content, None).await;
     assert_eq!(status, 201, "{body}");
-    let first_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let first_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Mêmes octets (nom différent) → 201 : ignoré + rapporté, un seul doc.
     let (status, body) = upload_one(&ctx, "second.pdf", &content, None).await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["items"], json!([]), "{body}");
-    assert_eq!(
-        body["skipped"][0]["reason"], "duplicate_existing",
-        "{body}"
-    );
+    assert_eq!(body["skipped"][0]["reason"], "duplicate_existing", "{body}");
     assert_eq!(body["skipped"][0]["existing_document_id"], json!(first_id));
 
     // Un seul document en base (le second ignoré).
@@ -165,7 +165,12 @@ async fn upload_duplicate_sha256_409() {
     // Batch : 1 nouveau fichier + 1 doublon → le nouveau est créé, le
     // doublon ignoré (le lot n'est plus bloqué).
     let parts = vec![
-        file_part("files", "nouveau.pdf", "application/pdf", b"brand-new".to_vec()),
+        file_part(
+            "files",
+            "nouveau.pdf",
+            "application/pdf",
+            b"brand-new".to_vec(),
+        ),
         file_part("files", "doublon.pdf", "application/pdf", content.clone()),
         text_part("type_id", SEED_CONTRAT),
     ];
@@ -177,7 +182,11 @@ async fn upload_duplicate_sha256_409() {
     )
     .await;
     let items = body["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "le nouveau créé, le doublon ignoré : {body}");
+    assert_eq!(
+        items.len(),
+        1,
+        "le nouveau créé, le doublon ignoré : {body}"
+    );
     assert_eq!(items[0]["filename"], json!("nouveau.pdf"));
     assert_eq!(body["skipped"].as_array().unwrap().len(), 1, "{body}");
     let (_, list) = serve(
@@ -190,7 +199,12 @@ async fn upload_duplicate_sha256_409() {
     // Soft delete du premier → le même contenu re-déposable (201).
     let (status, _) = serve(
         ctx.router.clone(),
-        request("DELETE", &format!("/api/documents/{first_id}"), Some(&ctx.manager), None),
+        request(
+            "DELETE",
+            &format!("/api/documents/{first_id}"),
+            Some(&ctx.manager),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 200);
@@ -220,11 +234,15 @@ async fn metadata_validation() {
     let (status, body) = upload_one(&ctx, "avec-meta.pdf", b"meta", Some(ok_meta)).await;
     assert_eq!(status, 201, "{body}");
     let item = &body["items"].as_array().unwrap()[0];
-    assert_eq!(item["metadata"], json!({
-        "financeur": "CDAD",
-        "montant": 1500,
-        "imbrique": {"niveau": {"profond": 1}},
-    }), "resérialisé dans l'item : {item}");
+    assert_eq!(
+        item["metadata"],
+        json!({
+            "financeur": "CDAD",
+            "montant": 1500,
+            "imbrique": {"niveau": {"profond": 1}},
+        }),
+        "resérialisé dans l'item : {item}"
+    );
     let doc_id = item["id"].as_str().unwrap().to_string();
 
     // Relecture PUT (notes seules) : metadata intacte dans l'item.
@@ -244,7 +262,10 @@ async fn metadata_validation() {
     // Champ metadata absent → null dans l'item.
     let (status, body) = upload_one(&ctx, "sans-meta.pdf", b"vide", None).await;
     assert_eq!(status, 201, "{body}");
-    assert!(body["items"].as_array().unwrap()[0]["metadata"].is_null(), "{body}");
+    assert!(
+        body["items"].as_array().unwrap()[0]["metadata"].is_null(),
+        "{body}"
+    );
 
     // Profondeur 4 → 422.
     let (status, body) = upload_one(
@@ -326,15 +347,16 @@ async fn upload_intra_batch_duplicate_409() {
     )
     .await;
     assert_eq!(list_len(&list), 1, "un seul doc : {list}");
-    let volume = std::fs::read_dir(
-        std::path::Path::new(&ctx.state.cfg.uploads_dir),
-    )
-    .expect("uploads dir lisible")
-    .filter_map(|entry| entry.ok())
-    .count();
+    let volume = std::fs::read_dir(std::path::Path::new(&ctx.state.cfg.uploads_dir))
+        .expect("uploads dir lisible")
+        .filter_map(|entry| entry.ok())
+        .count();
     // Racine du volume = l'arbo du doc CONSERVÉ (general/none/contrat/…) ;
     // l'ignoré n'a jamais été persisté (aucun fichier à lui).
-    assert_eq!(volume, 1, "l'arbo du conservé seul à la racine : {volume} entrées");
+    assert_eq!(
+        volume, 1,
+        "l'arbo du conservé seul à la racine : {volume} entrées"
+    );
 
     ctx.teardown().await;
 }
@@ -387,12 +409,25 @@ async fn metadata_key_limit_is_characters_not_bytes() {
 #[tokio::test]
 async fn list_meta_filter() {
     let Some(ctx) = mount(&[]).await else { return };
-    let (status, body) =
-        upload_one(&ctx, "cdad.pdf", b"a", Some(r#"{"financeur":"CDAD","ville":"Lyon"}"#)).await;
+    let (status, body) = upload_one(
+        &ctx,
+        "cdad.pdf",
+        b"a",
+        Some(r#"{"financeur":"CDAD","ville":"Lyon"}"#),
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
-    let cdad_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
-    let (status, _) =
-        upload_one(&ctx, "autre.pdf", b"b", Some(r#"{"financeur":"Departement"}"#)).await;
+    let cdad_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _) = upload_one(
+        &ctx,
+        "autre.pdf",
+        b"b",
+        Some(r#"{"financeur":"Departement"}"#),
+    )
+    .await;
     assert_eq!(status, 201);
 
     // meta={"financeur":"CDAD"} → contient (1 seul), même avec d'autres clés.
@@ -445,7 +480,10 @@ async fn statuses_four_states() {
     let Some(ctx) = mount(&[]).await else { return };
     let (status, body) = upload_one(&ctx, "statuts.pdf", b"s", None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Cycle des 4 états via PATCH.
     for wanted in ["brouillon", "en_attente_signature", "actif", "archive"] {
@@ -515,7 +553,11 @@ async fn statuses_four_states() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "status"]), "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "status"]),
+        "{body}"
+    );
 
     ctx.teardown().await;
 }
@@ -529,7 +571,10 @@ async fn put_retention_prolongation() {
     let Some(ctx) = mount(&[]).await else { return };
     let (status, body) = upload_one(&ctx, "prolonge.pdf", b"p", None).await;
     assert_eq!(status, 201, "{body}");
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // retention_until absent à l'upload (aucun hook ici — Task 5).
     let (_, body) = serve(
@@ -601,7 +646,11 @@ async fn put_retention_prolongation() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["metadata"], json!({"source": "contrat-2026"}), "{body}");
+    assert_eq!(
+        body["metadata"],
+        json!({"source": "contrat-2026"}),
+        "{body}"
+    );
 
     let (status, body) = serve(
         ctx.router.clone(),
@@ -674,13 +723,12 @@ async fn ai_keys_of(ctx: &Ctx, id: &str) -> std::collections::BTreeSet<String> {
 
 /// Nombre de jobs `sync` du document.
 async fn sync_jobs_of(ctx: &Ctx, id: &str) -> i64 {
-    let (n,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
-    )
-    .bind(id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("compte jobs sync");
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'")
+            .bind(id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("compte jobs sync");
     n
 }
 
@@ -706,7 +754,10 @@ async fn put_metadata_edit_evicts_only_changed_keys() {
     let keys = ai_keys_of(&ctx, &id).await;
     assert_eq!(
         keys,
-        ["titre", "date_debut", "montant"].into_iter().map(String::from).collect(),
+        ["titre", "date_debut", "montant"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         "fournisseur modifié → éviction ciblée, autres clés intactes"
     );
     assert_eq!(sync_jobs_of(&ctx, &id).await, 1, "UN job sync enfilé");
@@ -734,7 +785,10 @@ async fn put_title_edit_evicts_titre_only() {
     let keys = ai_keys_of(&ctx, &id).await;
     assert_eq!(
         keys,
-        ["date_debut", "fournisseur", "montant"].into_iter().map(String::from).collect(),
+        ["date_debut", "fournisseur", "montant"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         "titre modifié → « titre » seul retiré, metadata intactes"
     );
 
@@ -767,7 +821,11 @@ async fn put_notes_only_touches_nothing() {
             .collect(),
         "notes seules : ai_meta_keys INTACT (dirty-tracking)"
     );
-    assert_eq!(sync_jobs_of(&ctx, &id).await, 0, "aucun job sync (rien changé)");
+    assert_eq!(
+        sync_jobs_of(&ctx, &id).await,
+        0,
+        "aucun job sync (rien changé)"
+    );
 
     ctx.teardown().await;
 }
@@ -854,7 +912,11 @@ async fn put_metadata_identical_touches_nothing() {
             .collect(),
         "metadata identique : ai_meta_keys INTACT"
     );
-    assert_eq!(sync_jobs_of(&ctx, &id).await, 0, "metadata identique : aucun job sync");
+    assert_eq!(
+        sync_jobs_of(&ctx, &id).await,
+        0,
+        "metadata identique : aucun job sync"
+    );
 
     ctx.teardown().await;
 }

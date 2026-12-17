@@ -168,11 +168,13 @@ async fn insert_running_job(
 /// Remet un job en 'pending' avec updated_at backdaté (simulation de replay
 /// — contourne le backoff attempts*10 s pour la tentative suivante).
 async fn reset_pending(ctx: &Ctx, job_id: &str) {
-    sqlx::query("UPDATE jobs SET state='pending', updated_at = NOW() - interval '1 hour' WHERE id = $1")
-        .bind(job_id)
-        .execute(&ctx.state.pool)
-        .await
-        .expect("reset job pending");
+    sqlx::query(
+        "UPDATE jobs SET state='pending', updated_at = NOW() - interval '1 hour' WHERE id = $1",
+    )
+    .bind(job_id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("reset job pending");
 }
 
 /// (state, attempts, last_error) d'un job — lecture EN BASE.
@@ -187,14 +189,12 @@ async fn job_row(ctx: &Ctx, job_id: &str) -> (String, i32, Option<String>) {
 }
 
 async fn search_status_of(ctx: &Ctx, document_id: &str) -> String {
-    sqlx::query_as::<_, (String,)>(
-        "SELECT search_status FROM documents WHERE id = $1",
-    )
-    .bind(document_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture search_status")
-    .0
+    sqlx::query_as::<_, (String,)>("SELECT search_status FROM documents WHERE id = $1")
+        .bind(document_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture search_status")
+        .0
 }
 
 async fn scalar_count(ctx: &Ctx, sql: &str) -> i64 {
@@ -207,13 +207,12 @@ async fn scalar_count(ctx: &Ctx, sql: &str) -> i64 {
 
 /// Nombre de jobs `extract` d'un document (tous states) — lecture EN BASE.
 async fn extract_job_count(ctx: &Ctx, document_id: &str) -> i64 {
-    let (count,): (i64,) = sqlx::query_as(
-        "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'extract'",
-    )
-    .bind(document_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("count jobs extract");
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'extract'")
+            .bind(document_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("count jobs extract");
     count
 }
 
@@ -235,7 +234,10 @@ async fn claim_is_exclusive_and_ordered() {
     assert_eq!(id_a, job_a, "ORDER BY created_at : le plus ancien d'abord");
     assert_eq!(doc_a, doc1);
     assert_eq!(kind_a, "extract");
-    assert_eq!(attempts_a, 0, "attempts initial (porté par le re-queue, pas le claim)");
+    assert_eq!(
+        attempts_a, 0,
+        "attempts initial (porté par le re-queue, pas le claim)"
+    );
 
     // 2. Exclusivité : job_a est passé 'running' → le 2e claim renvoie
     //    job_b, jamais job_a.
@@ -255,18 +257,33 @@ async fn claim_is_exclusive_and_ordered() {
     //    chaque job échoue UNE fois (fichier inexistant) → attempts 0 → 1.
     reset_pending(&ctx, &job_a).await;
     reset_pending(&ctx, &job_b).await;
-    assert!(run_once(&ctx.state, &ctx.ged).await, "1re itération : un job traité");
-    assert!(run_once(&ctx.state, &ctx.ged).await, "2e itération : l'AUTRE job traité");
     assert!(
-        !run_once(&ctx.state, &ctx.ged).await,
-        "backoff attempts*10 s : les deux échecs viennent d'être re-queués"
+        run_once(&ctx.state, &ctx.ged).await,
+        "1re itération : un job traité"
     );
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "2e itération : l'AUTRE job traité"
+    );
+    // Design 2026-12-17-ged-ia-depot-phase1 : le premier échec d'extraction
+    // est TERMINAL (zéro retry) — les 2 jobs sont en 'error', les pivots
+    // ont enfilé leurs `sync` (la 3e itération les avale, d'où l'absence
+    // d'assertion « plus rien à traiter » ici). Attempts incrémentés.
     let (state_a, attempts_a, _) = job_row(&ctx, &job_a).await;
     let (state_b, attempts_b, _) = job_row(&ctx, &job_b).await;
     assert_eq!(attempts_a, 1, "attempts incrémenté par l'échec");
     assert_eq!(attempts_b, 1);
-    assert_eq!(state_a, "pending", "re-queue tant que attempts < 3");
-    assert_eq!(state_b, "pending");
+    assert_eq!(state_a, "error", "échec d'extraction terminal (zéro retry)");
+    assert_eq!(state_b, "error");
+    let extracts_pending = scalar_count(
+        &ctx,
+        &format!(
+            "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
+             AND job_type = 'extract' AND document_id IN ('{doc1}', '{doc2}')"
+        ),
+    )
+    .await;
+    assert_eq!(extracts_pending, 0, "aucun extract re-queué");
 
     ctx.teardown().await;
 }
@@ -352,14 +369,18 @@ async fn run_batch_drains_pending_in_one_cycle() {
     for job in &jobs {
         let (state, attempts, _) = job_row(&ctx, job).await;
         assert_eq!(attempts, 1, "chaque job a été traité (échec +1) : {job}");
-        assert_eq!(state, "pending", "re-queue (attempts < 3) : {job}");
+        // Design 2026-12-17 : échec d'extraction TERMINAL (zéro retry) —
+        // 'error' au lieu de l'ancienne re-queue ; le pivot a enfilé un
+        // `sync` par document (traités au cycle suivant).
+        assert_eq!(state, "error", "échec terminal, pas de re-queue : {job}");
     }
 
-    // Backoff intact : re-queués à l'instant → aucun re-claim immédiat.
+    // Cycle suivant : les 5 `sync` enfilés par les pivots sont traités
+    // (Meili mocké) — plus aucun extract à re-claimer (zéro retry).
     assert_eq!(
         run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 8, 2).await,
-        0,
-        "backoff attempts*10 s après le drain"
+        5,
+        "les sync du pivot sont drainés au cycle suivant"
     );
 
     // batch_size borne le cycle : 5 jobs ré-armés, batch 2 → SEULEMENT les
@@ -393,15 +414,31 @@ async fn run_batch_drains_pending_in_one_cycle() {
 fn worker_knobs_parse_env() {
     assert_eq!(parse_usize_env(None, 8, 1, 100), 8, "absent → défaut");
     assert_eq!(parse_usize_env(Some(""), 8, 1, 100), 8, "vide → défaut");
-    assert_eq!(parse_usize_env(Some("abc"), 8, 1, 100), 8, "non numérique → défaut");
-    assert_eq!(parse_usize_env(Some("0"), 8, 1, 100), 1, "borné au min (jamais 0)");
+    assert_eq!(
+        parse_usize_env(Some("abc"), 8, 1, 100),
+        8,
+        "non numérique → défaut"
+    );
+    assert_eq!(
+        parse_usize_env(Some("0"), 8, 1, 100),
+        1,
+        "borné au min (jamais 0)"
+    );
     assert_eq!(
         parse_usize_env(Some("-3"), 8, 1, 100),
         8,
         "négatif : non-parsable en usize → défaut (miroir 'abc')"
     );
-    assert_eq!(parse_usize_env(Some("1000"), 8, 1, 100), 100, "borné au max");
-    assert_eq!(parse_usize_env(Some("3"), 8, 1, 100), 3, "valeur dans les bornes");
+    assert_eq!(
+        parse_usize_env(Some("1000"), 8, 1, 100),
+        100,
+        "borné au max"
+    );
+    assert_eq!(
+        parse_usize_env(Some("3"), 8, 1, 100),
+        3,
+        "valeur dans les bornes"
+    );
 }
 
 /// Auto-scaling (vague 2.1) : la concurrence suit la backlog pending —
@@ -417,7 +454,11 @@ fn concurrency_for_backlog_scales() {
     assert_eq!(concurrency_for_backlog(16, 8, 1, 4), 2, "2× batch → 2");
     assert_eq!(concurrency_for_backlog(17, 8, 1, 4), 3, "> 2× batch → 3");
     assert_eq!(concurrency_for_backlog(25, 8, 1, 4), 4, "> 3× batch → max");
-    assert_eq!(concurrency_for_backlog(400, 8, 1, 4), 4, "dépôt massif → max");
+    assert_eq!(
+        concurrency_for_backlog(400, 8, 1, 4),
+        4,
+        "dépôt massif → max"
+    );
     // Bornes hostiles : min ≤ résultat ≤ max, max ≥ min, jamais 0.
     assert_eq!(concurrency_for_backlog(100, 8, 3, 3), 3, "min = max");
     assert_eq!(concurrency_for_backlog(0, 8, 2, 4), 2, "repos = min (2)");
@@ -451,7 +492,11 @@ async fn claim_sets_owner_and_lease() {
 
     let claimed = claim_jobs(&ctx.state.pool, "inst-a", 900, 1).await;
     let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
-    assert_eq!(ids, vec![job.as_str()], "le job pending est claimé : {ids:?}");
+    assert_eq!(
+        ids,
+        vec![job.as_str()],
+        "le job pending est claimé : {ids:?}"
+    );
 
     let (claimed_by, lease_until): (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
         sqlx::query_as("SELECT claimed_by, lease_until FROM jobs WHERE id = $1")
@@ -488,7 +533,11 @@ async fn expired_lease_reclaimable() {
 
     let claimed = claim_jobs(&ctx.state.pool, "inst-b", 900, 1).await;
     let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
-    assert_eq!(ids, vec![job.as_str()], "bail expiré → re-claimable : {ids:?}");
+    assert_eq!(
+        ids,
+        vec![job.as_str()],
+        "bail expiré → re-claimable : {ids:?}"
+    );
 
     let (claimed_by,): (Option<String>,) =
         sqlx::query_as("SELECT claimed_by FROM jobs WHERE id = $1")
@@ -496,7 +545,11 @@ async fn expired_lease_reclaimable() {
             .fetch_one(&ctx.state.pool)
             .await
             .expect("lecture job");
-    assert_eq!(claimed_by.as_deref(), Some("inst-b"), "propriété transférée");
+    assert_eq!(
+        claimed_by.as_deref(),
+        Some("inst-b"),
+        "propriété transférée"
+    );
 
     ctx.teardown().await;
 }
@@ -536,7 +589,11 @@ async fn null_lease_running_reclaimable() {
 
     let claimed = claim_jobs(&ctx.state.pool, "inst-b", 900, 1).await;
     let ids: Vec<&str> = claimed.iter().map(|(id, _, _, _)| id.as_str()).collect();
-    assert_eq!(ids, vec![job.as_str()], "running sans lease → claimable : {ids:?}");
+    assert_eq!(
+        ids,
+        vec![job.as_str()],
+        "running sans lease → claimable : {ids:?}"
+    );
 
     let (claimed_by,): (Option<String>,) =
         sqlx::query_as("SELECT claimed_by FROM jobs WHERE id = $1")
@@ -544,7 +601,11 @@ async fn null_lease_running_reclaimable() {
             .fetch_one(&ctx.state.pool)
             .await
             .expect("lecture job");
-    assert_eq!(claimed_by.as_deref(), Some("inst-b"), "propriété transférée");
+    assert_eq!(
+        claimed_by.as_deref(),
+        Some("inst-b"),
+        "propriété transférée"
+    );
 
     ctx.teardown().await;
 }
@@ -569,7 +630,10 @@ async fn boot_does_not_reset_foreign_running() {
     let doc_backfill = insert_document(&ctx, "boot/backfill.pdf").await;
 
     let created = boot_worker(&ctx.state.pool).await;
-    assert_eq!(created, 1, "backfill : le doc sans job est en file : {created}");
+    assert_eq!(
+        created, 1,
+        "backfill : le doc sans job est en file : {created}"
+    );
 
     let (state,): (String,) = sqlx::query_as("SELECT state FROM jobs WHERE id = $1")
         .bind(&foreign)
@@ -599,40 +663,49 @@ async fn boot_does_not_reset_foreign_running() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn extract_failure_after_3_attempts() {
+async fn extract_failure_is_terminal_and_enqueues_sync() {
     let Some(ctx) = mount().await else { return };
-    // Fichier inexistant sur le volume → chaque extraction échoue.
+    // Fichier inexistant sur le volume → l'extraction échoue. Design
+    // 2026-12-17-ged-ia-depot-phase1 : ZÉRO retry (« next au premier
+    // fail ») — le premier échec est DÉFINITIF (state='error' + document
+    // 'failed'), sans re-queue. Ici IA désactivée (mount() de test_worker)
+    // : la bascule doc-ia (pinée par test_ai_classify) ne part pas, mais la
+    // fin de chaîne (sync) reste enfilée — le document reste retrouvable
+    // par titre.
     let doc = insert_document(&ctx, "missing/inexistant.pdf").await;
     let job = insert_job(&ctx, &doc, "extract", 0).await;
 
-    // 3 tentatives simulées : chaque tour est réarmé en pending backdaté
-    // (UPDATE manuel du champ attempts — miroir du brief : le backoff réel
-    // attend attempts*10 s).
-    for tour in 1..=3 {
-        reset_pending(&ctx, &job).await;
-        assert!(run_once(&ctx.state, &ctx.ged).await, "tour {tour} : job claimé et traité");
-        let (state, attempts, last_error) = job_row(&ctx, &job).await;
-        if tour < 3 {
-            assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
-            assert_eq!(attempts, tour as i32, "tour {tour} : attempts incrémenté");
-        } else {
-            assert_eq!(state, "error", "tour 3 : échec définitif");
-            assert_eq!(attempts, 3);
-            assert!(
-                last_error.is_some(),
-                "last_error tracé pour diagnostic"
-            );
-        }
-        assert_eq!(
-            search_status_of(&ctx, &doc).await,
-            if tour < 3 { "pending" } else { "failed" },
-            "search_status ne bascule qu'à l'échec DÉFINITIF"
-        );
-    }
+    assert!(run_once(&ctx.state, &ctx.ged).await, "job claimé et traité");
+    let (state, attempts, last_error) = job_row(&ctx, &job).await;
+    assert_eq!(state, "error", "échec direct, aucune re-queue (zéro retry)");
+    assert_eq!(attempts, 1, "une seule tentative consommée");
+    assert!(last_error.is_some(), "last_error tracé pour diagnostic");
+    assert_eq!(
+        search_status_of(&ctx, &doc).await,
+        "failed",
+        "search_status bascule à l'échec (extraction locale impossible)"
+    );
 
-    // Review Focus 1 : le worker ne crash jamais — la boucle continue
-    // (aucun job eligible → run_once renvoie false sans paniquer).
-    assert!(!run_once(&ctx.state, &ctx.ged).await);
+    // Review Focus 1 : zéro retry sur l'extraction — aucun job `extract`
+    // restant traitable ; le seul job enfilé est le `sync` du pivot.
+    let extracts_pending = scalar_count(
+        &ctx,
+        "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
+         AND job_type = 'extract'",
+    )
+    .await;
+    assert_eq!(extracts_pending, 0, "aucun extract re-queué (zéro retry)");
+
+    // Fin de chaîne : le sync reste enfilé même en échec d'extraction
+    // (doc retrouvable par titre/personne dans Meili).
+    let syncs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&doc)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs sync lus");
+    assert_eq!(syncs, 1, "sync enfilé malgré l'échec d'extraction");
 
     ctx.teardown().await;
 }
@@ -673,7 +746,10 @@ async fn sync_failure_keeps_search_status_intact() {
     // 3 tentatives simulées (replay manuel du backoff, miroir du brief).
     for tour in 1..=3 {
         reset_pending(&ctx, &job).await;
-        assert!(run_once(&ctx.state, &ctx.ged).await, "tour {tour} : job sync claimé");
+        assert!(
+            run_once(&ctx.state, &ctx.ged).await,
+            "tour {tour} : job sync claimé"
+        );
         let (state, attempts, last_error) = job_row(&ctx, &job).await;
         if tour < 3 {
             assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
@@ -722,7 +798,9 @@ async fn sweep_purges_expired() {
     tokio::fs::create_dir_all(full.parent().expect("parent"))
         .await
         .expect("mkdir expired/");
-    tokio::fs::write(&full, b"%PDF-1.4 expire").await.expect("write fichier");
+    tokio::fs::write(&full, b"%PDF-1.4 expire")
+        .await
+        .expect("write fichier");
     // Rétention échue hier + un job lié (doit disparaître par CASCADE).
     sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE - 1 WHERE id = $1")
         .bind(&doc)
@@ -779,7 +857,11 @@ async fn sweep_purges_expired() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("purge_log écrit AVANT la suppression");
-    assert_eq!(log_document_id.as_deref(), Some(doc.as_str()), "document_id");
+    assert_eq!(
+        log_document_id.as_deref(),
+        Some(doc.as_str()),
+        "document_id"
+    );
     assert_eq!(log_titre, "Document test", "titre");
     assert_eq!(log_filename, "test.pdf", "filename");
     assert_eq!(log_sha.as_deref(), Some("0".repeat(64).as_str()), "sha256");
@@ -806,7 +888,9 @@ async fn sweep_keeps_not_expired() {
         tokio::fs::create_dir_all(full.parent().expect("parent"))
             .await
             .expect("mkdir kept/");
-        tokio::fs::write(&full, b"%PDF-1.4 garde").await.expect("write fichier");
+        tokio::fs::write(&full, b"%PDF-1.4 garde")
+            .await
+            .expect("write fichier");
     }
     // retention_until = today : strictement `< today` requis → conservé ;
     // today+1 → conservé.
@@ -822,7 +906,11 @@ async fn sweep_keeps_not_expired() {
         .expect("retention tomorrow");
 
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 0, "rien à purger");
+    assert_eq!(
+        sweep_retention(&ctx.state, &ctx.ged, today).await,
+        0,
+        "rien à purger"
+    );
 
     assert_eq!(
         scalar_count(&ctx, "SELECT count(*) FROM documents").await,
@@ -859,11 +947,13 @@ async fn sweep_purges_done_jobs_older_than_7_days() {
     let old_done = insert_job(&ctx, &doc, "extract", 0).await;
     let recent_done = insert_job(&ctx, &doc, "sync", 0).await;
     let old_pending = insert_job(&ctx, &doc, "extract", 0).await;
-    sqlx::query("UPDATE jobs SET state = 'done', updated_at = NOW() - interval '8 days' WHERE id = $1")
-        .bind(&old_done)
-        .execute(&ctx.state.pool)
-        .await
-        .expect("job done ancien");
+    sqlx::query(
+        "UPDATE jobs SET state = 'done', updated_at = NOW() - interval '8 days' WHERE id = $1",
+    )
+    .bind(&old_done)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("job done ancien");
     sqlx::query("UPDATE jobs SET state = 'done', updated_at = NOW() WHERE id = $1")
         .bind(&recent_done)
         .execute(&ctx.state.pool)
@@ -878,7 +968,11 @@ async fn sweep_purges_done_jobs_older_than_7_days() {
 
     // Aucun document échu : la purge ne porte QUE sur la file jobs.
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 0, "aucun doc purgé");
+    assert_eq!(
+        sweep_retention(&ctx.state, &ctx.ged, today).await,
+        0,
+        "aucun doc purgé"
+    );
 
     let remaining: Vec<(String, String)> =
         sqlx::query_as("SELECT id, state FROM jobs ORDER BY created_at")
@@ -915,7 +1009,9 @@ async fn mount_expired_document(ctx: &Ctx, relative: &str) -> PathBuf {
     tokio::fs::create_dir_all(full.parent().expect("parent"))
         .await
         .expect("mkdir échu");
-    tokio::fs::write(&full, b"%PDF-1.4 expire").await.expect("write fichier échu");
+    tokio::fs::write(&full, b"%PDF-1.4 expire")
+        .await
+        .expect("write fichier échu");
     sqlx::query("UPDATE documents SET retention_until = CURRENT_DATE - 1 WHERE id = $1")
         .bind(&doc)
         .execute(&ctx.state.pool)
@@ -974,7 +1070,10 @@ async fn sweep_skipped_when_lock_held() {
             .fetch_one(&mut *lock_conn)
             .await
             .expect("pg_advisory_unlock");
-    assert!(unlocked, "unlock = true : le lock était détenu par cette session");
+    assert!(
+        unlocked,
+        "unlock = true : le lock était détenu par cette session"
+    );
     drop(lock_conn);
     other.close().await;
 
@@ -999,7 +1098,11 @@ async fn sweep_runs_when_free() {
     let full = mount_expired_document(&ctx, "free/doc.pdf").await;
 
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(sweep_retention(&ctx.state, &ctx.ged, today).await, 1, "purge normale");
+    assert_eq!(
+        sweep_retention(&ctx.state, &ctx.ged, today).await,
+        1,
+        "purge normale"
+    );
 
     assert!(!full.exists(), "fichier supprimé");
     assert_eq!(
@@ -1150,7 +1253,9 @@ async fn bench_ingestion_throughput() {
         std::fs::create_dir_all(full.parent().expect("parent")).expect("mkdir bench/");
         std::fs::write(
             &full,
-            minimal_pdf(&format!("Contrat de maintenance numero {index} ref BENCH2026")),
+            minimal_pdf(&format!(
+                "Contrat de maintenance numero {index} ref BENCH2026"
+            )),
         )
         .expect("écriture PDF bench");
         let doc = insert_document(&ctx, &relative).await;
@@ -1234,6 +1339,13 @@ async fn mount_ai() -> Option<(Ctx, MockServer)> {
     // les tests méta passaient « pour de mauvaises raisons » (aucun appel,
     // les mocks chat-completions étant morts depuis la bascule 742c6be).
     common::mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
+    // Sonde de santé /models (design 2026-12-17 : `wait_for_docia` vérifie
+    // la disponibilité AVANT chaque envoi) — doc-ia toujours sain ici.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(&ai_server)
+        .await;
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     Some((
         Ctx {
@@ -1342,7 +1454,14 @@ async fn insert_ai_document(
     titre: Option<&str>,
     metadata: Option<Value>,
 ) -> String {
-    insert_ai_document_pdf(ctx, type_id, titre, metadata, minimal_pdf("Facture EDF de mars")).await
+    insert_ai_document_pdf(
+        ctx,
+        type_id,
+        titre,
+        metadata,
+        minimal_pdf("Facture EDF de mars"),
+    )
+    .await
 }
 
 /// Variante avec bytes PDF explicites (v2.1 : PDF « scan » SANS couche
@@ -1380,16 +1499,16 @@ async fn insert_ai_document_pdf(
 
 #[tokio::test]
 async fn meta_job_first_extraction_applies_suggestions() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     // Schéma du type facture : une clé suggérée.
-    sqlx::query(
-        "UPDATE document_types SET meta_schema = $2 WHERE id = $1",
-    )
-    .bind(SEED_FACTURE)
-    .bind(json!([{"key": "numero", "label": "Numéro", "kind": "text"}]))
-    .execute(&ctx.state.pool)
-    .await
-    .expect("schema facture");
+    sqlx::query("UPDATE document_types SET meta_schema = $2 WHERE id = $1")
+        .bind(SEED_FACTURE)
+        .bind(json!([{"key": "numero", "label": "Numéro", "kind": "text"}]))
+        .execute(&ctx.state.pool)
+        .await
+        .expect("schema facture");
 
     // Ordre des analyses (FIFO) : 1 = classification, 2 = meta (job posé
     // en cascade par l'extract).
@@ -1412,7 +1531,10 @@ async fn meta_job_first_extraction_applies_suggestions() {
     let id = insert_ai_document(&ctx, None, None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
-    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "meta traité (claimé avant les sync)"
+    );
     // Drain des jobs sync (extract + meta enfilent chacun le leur).
     let mut drained = 0;
     while run_once(&ctx.state, &ctx.ged).await {
@@ -1420,20 +1542,39 @@ async fn meta_job_first_extraction_applies_suggestions() {
         assert!(drained <= 4, "drain : boucle infinie de jobs");
     }
 
-    let (titre, metadata, date_debut, date_fin, ai_meta, _type) =
-        sqlx::query_as::<_, (String, Option<Value>, Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, bool, Option<String>)>(
-            "SELECT titre, metadata, date_debut, date_fin, ai_meta_suggested, type_id \
+    let (titre, metadata, date_debut, date_fin, ai_meta, _type) = sqlx::query_as::<
+        _,
+        (
+            String,
+            Option<Value>,
+            Option<chrono::NaiveDate>,
+            Option<chrono::NaiveDate>,
+            bool,
+            Option<String>,
+        ),
+    >(
+        "SELECT titre, metadata, date_debut, date_fin, ai_meta_suggested, type_id \
              FROM documents WHERE id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .expect("état méta");
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
     assert_eq!(_type.as_deref(), Some(SEED_FACTURE), "type posé par l'IA");
     assert_eq!(titre, "Facture EDF mars 2026", "titre suggéré appliqué");
-    assert_eq!(date_debut, Some(chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap()));
-    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 4, 15).unwrap()));
-    assert_eq!(metadata, Some(json!({"numero": "F-2026-031"})), "clé du schéma appliquée");
+    assert_eq!(
+        date_debut,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap())
+    );
+    assert_eq!(
+        date_fin,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 4, 15).unwrap())
+    );
+    assert_eq!(
+        metadata,
+        Some(json!({"numero": "F-2026-031"})),
+        "clé du schéma appliquée"
+    );
     assert!(ai_meta, "flag ai_meta_suggested posé");
 
     // Rétention recalculée AVANT sync (miroir v1 : le doc IA-daté doit être
@@ -1460,7 +1601,10 @@ async fn meta_job_first_extraction_applies_suggestions() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("post-états");
-    assert_eq!(retention, Some(chrono::NaiveDate::from_ymd_opt(2036, 4, 15).unwrap()));
+    assert_eq!(
+        retention,
+        Some(chrono::NaiveDate::from_ymd_opt(2036, 4, 15).unwrap())
+    );
     assert_eq!(metas, 1, "exactement UN job meta");
     assert!(syncs >= 1, "sync Meili enfilé après meta");
 
@@ -1469,7 +1613,9 @@ async fn meta_job_first_extraction_applies_suggestions() {
 
 #[tokio::test]
 async fn meta_job_already_typed_first_extraction_no_classify() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     // Doc DÉJÀ TYPOSé à l'ingestion + première extraction → SEULE la méta
     // doit appeler doc-ia (pas de classification).
     mount_docia_post(&ai, "m1").await;
@@ -1484,7 +1630,10 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
     let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
-    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "meta traité (claimé avant les sync)"
+    );
     // Drain des syncs.
     while run_once(&ctx.state, &ctx.ged).await {}
 
@@ -1494,13 +1643,12 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
         "typed → PAS de classification, meta seul (l'analyse du job `identity`, \
          profil « identité » distinct, est hors périmètre de ce pin)"
     );
-    let (titre, ai_meta): (String, bool) = sqlx::query_as(
-        "SELECT titre, ai_meta_suggested FROM documents WHERE id = $1",
-    )
-    .bind(&id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("état");
+    let (titre, ai_meta): (String, bool) =
+        sqlx::query_as("SELECT titre, ai_meta_suggested FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("état");
     assert_eq!(titre, "Titre IA");
     assert!(ai_meta);
     ctx.teardown().await;
@@ -1508,7 +1656,9 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
 
 #[tokio::test]
 async fn meta_job_not_enqueued_when_classification_fails() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     // AUCUN mock → classification échoue (404) → PAS de job meta.
     let id = insert_ai_document(&ctx, None, None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
@@ -1535,7 +1685,9 @@ async fn meta_job_not_enqueued_when_classification_fails() {
 
 #[tokio::test]
 async fn meta_job_never_enqueued_on_reindex() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     // Doc déjà EXTRAIT (text_content présent, déjà typé) + job extract =
     // réindex PUT/admin → AUCUN appel IA, AUCUN job meta (Review Focus 2 :
     // pas d'enrichissement rétroactif du corpus).
@@ -1566,7 +1718,9 @@ async fn meta_job_never_enqueued_on_reindex() {
 
 #[tokio::test]
 async fn meta_job_never_touches_human_title_or_existing_keys() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     sqlx::query("UPDATE document_types SET meta_schema = $2 WHERE id = $1")
         .bind(SEED_FACTURE)
         .bind(json!([{"key": "numero", "label": "Numéro", "kind": "text"}]))
@@ -1599,32 +1753,44 @@ async fn meta_job_never_touches_human_title_or_existing_keys() {
     .await;
     insert_job(&ctx, &id, "extract", 2).await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
-    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité (claimé avant les sync)");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "meta traité (claimé avant les sync)"
+    );
     // Drain des syncs.
     while run_once(&ctx.state, &ctx.ged).await {}
 
-    let (titre, metadata, date_fin, ai_meta): (String, Option<Value>, Option<chrono::NaiveDate>, bool) =
-        sqlx::query_as(
-            "SELECT titre, metadata, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .expect("état méta");
+    let (titre, metadata, date_fin, ai_meta): (
+        String,
+        Option<Value>,
+        Option<chrono::NaiveDate>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT titre, metadata, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
     assert_eq!(titre, "Mon titre manuel", "titre humain JAMAIS écrasé");
     assert_eq!(
         metadata,
         Some(json!({"numero": "MANUEL"})),
         "clé existante JAMAIS écrasée"
     );
-    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 5, 20).unwrap()));
+    assert_eq!(
+        date_fin,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 5, 20).unwrap())
+    );
     assert!(ai_meta, "dates posées = flag");
     ctx.teardown().await;
 }
 
 #[tokio::test]
 async fn meta_job_invalid_json_no_writes() {
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     // Shape doc-ia MALFORMÉE (champs en chaînes nues au lieu de {value}) :
     // `field_value` ignore tout — aucune écriture, le job meta se termine
     // NORMALEMENT (jamais d'échec).
@@ -1643,7 +1809,10 @@ async fn meta_job_invalid_json_no_writes() {
     let id = insert_ai_document(&ctx, Some(SEED_FACTURE), None, None).await;
     insert_job(&ctx, &id, "extract", 2).await;
     assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
-    assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité sans échec");
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "meta traité sans échec"
+    );
 
     let (titre, ai_meta, metas): (String, bool, i64) = sqlx::query_as(
         "SELECT titre, ai_meta_suggested, \
@@ -1654,18 +1823,22 @@ async fn meta_job_invalid_json_no_writes() {
     .fetch_one(&ctx.state.pool)
     .await
     .expect("état méta");
-    assert_ne!(titre, "Titre IA écrasant", "aucune écriture depuis une shape malformée");
+    assert_ne!(
+        titre, "Titre IA écrasant",
+        "aucune écriture depuis une shape malformée"
+    );
     assert!(!ai_meta, "pas de flag sans écriture");
     assert_eq!(metas, 1, "job meta terminé NORMALEMENT (jamais d'échec)");
     ctx.teardown().await;
 }
 
-
 #[tokio::test]
 async fn meta_job_vision_without_ocr_end_to_end() {
     // v2.1 — scan SANS couche texte (pdftotext vide → OCR vide → Text("")) :
     // classification VISION puis job meta travaillent sur l'image seule.
-    let Some((ctx, ai)) = mount_ai().await else { return };
+    let Some((ctx, ai)) = mount_ai().await else {
+        return;
+    };
     if !has_bin("pdftotext") || !has_bin("pdftoppm") || !has_bin("tesseract") {
         eprintln!("⏭️ SKIP : poppler/tesseract absents de l'hôte");
         return;
@@ -1692,17 +1865,28 @@ async fn meta_job_vision_without_ocr_end_to_end() {
     assert!(run_once(&ctx.state, &ctx.ged).await, "meta traité");
     while run_once(&ctx.state, &ctx.ged).await {}
 
-    let (type_id, titre, date_fin, ai_meta): (Option<String>, String, Option<chrono::NaiveDate>, bool) =
-        sqlx::query_as(
-            "SELECT type_id, titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
-        )
-        .bind(&id)
-        .fetch_one(&ctx.state.pool)
-        .await
-        .expect("état méta");
-    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "classé par vision sans texte");
+    let (type_id, titre, date_fin, ai_meta): (
+        Option<String>,
+        String,
+        Option<chrono::NaiveDate>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT type_id, titre, date_fin, ai_meta_suggested FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("état méta");
+    assert_eq!(
+        type_id.as_deref(),
+        Some(SEED_FACTURE),
+        "classé par vision sans texte"
+    );
     assert_eq!(titre, "Scan facture EDF", "titre suggéré sur scan");
-    assert_eq!(date_fin, Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 31).unwrap()));
+    assert_eq!(
+        date_fin,
+        Some(chrono::NaiveDate::from_ymd_opt(2026, 7, 31).unwrap())
+    );
     assert!(ai_meta);
     ctx.teardown().await;
 }

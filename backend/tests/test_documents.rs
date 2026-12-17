@@ -44,14 +44,15 @@ const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
 const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 
-/// DocumentItem : 27 clés exactes (colonnes documents exposées +
+/// DocumentItem : 28 clés exactes (colonnes documents exposées +
 /// search_status/retention_until/metadata v2 Task 4 + identité externe
 /// Task 5 : extKind/extId/extNom/extPrenom/personName — camelCase, miroir
 /// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007
 /// + aiMetaSuggested IA v2 migration 009, design 2026-11-29 Task 3
 /// + aiMetaKeys suivi d'origine par champ, migration 010, design
-/// 2026-11-30) — `stored_path` JAMAIS exposé, `person_id`/`person_*` du
-/// JOIN persons disparus (shape unique, Tasks 8/10/11/12).
+/// 2026-11-30 + aiOptOut opt-out IA au dépôt, migration 021, design
+/// 2026-12-17-ged-ia-depot-phase1) — `stored_path` JAMAIS exposé,
+/// `person_id`/`person_*` du JOIN persons disparus (shape unique).
 fn assert_document_item_shape(item: &Value) {
     let obj = item.as_object().expect("objet DocumentItem");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -61,6 +62,7 @@ fn assert_document_item_shape(item: &Value) {
         vec![
             "aiMetaKeys",
             "aiMetaSuggested",
+            "aiOptOut",
             "aiSuggested",
             "created_at",
             "date_debut",
@@ -89,7 +91,7 @@ fn assert_document_item_shape(item: &Value) {
         ],
         "shape DocumentItem exacte : {item}"
     );
-    assert_eq!(obj.len(), 27, "set de clés épinglé (aucune extra) : {item}");
+    assert_eq!(obj.len(), 28, "set de clés épinglé (aucune extra) : {item}");
     assert!(
         obj.get("stored_path").is_none(),
         "stored_path jamais exposé : {item}"
@@ -183,13 +185,7 @@ impl Ctx {
 
 /// Seed direct d'une fiche locale avec id FIXE (l'id devient l'`ext_id`
 /// des uploads/PUT) — miroir des anciens helpers mock_pm/seed_cache.
-async fn seed_person(
-    ctx: &Ctx,
-    id: &str,
-    kind: &str,
-    nom: &str,
-    prenom: &str,
-) {
+async fn seed_person(ctx: &Ctx, id: &str, kind: &str, nom: &str, prenom: &str) {
     sqlx::query("INSERT INTO persons (id, kind, nom, prenom) VALUES ($1, $2, $3, $4)")
         .bind(id)
         .bind(kind)
@@ -233,7 +229,11 @@ fn expected_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// INSERT direct d'un document rattaché à une identité locale (fixtures
@@ -314,7 +314,12 @@ async fn upload_single_document_201() {
     // complètes.
     let content = b"%PDF-1.4 contrat dupont".to_vec();
     let parts = [
-        file_part("files", "contrat-dupont.pdf", "application/pdf", content.clone()),
+        file_part(
+            "files",
+            "contrat-dupont.pdf",
+            "application/pdf",
+            content.clone(),
+        ),
         text_part("ext_kind", "client"),
         text_part("ext_id", "42"),
         text_part("type_id", SEED_CONTRAT),
@@ -362,13 +367,12 @@ async fn upload_single_document_201() {
         .expect("created_at rfc3339");
 
     // Source épinglée en base : le rattachement vient de la fiche LOCALE.
-    let (ext_source, ext_kind, ext_id): (String, String, String) = sqlx::query_as(
-        "SELECT ext_source, ext_kind, ext_id FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_source, ext_kind, ext_id): (String, String, String) =
+        sqlx::query_as("SELECT ext_source, ext_kind, ext_id FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(ext_source, "local", "source serveur, jamais le client");
     assert_eq!((ext_kind.as_str(), ext_id.as_str()), ("client", "42"));
 
@@ -383,16 +387,29 @@ async fn upload_single_document_201() {
         .join("contrat")
         .join(&ym)
         .join(format!("{doc_id}.pdf"));
-    assert!(expected_file.exists(), "fichier présent : {}", expected_file.display());
+    assert!(
+        expected_file.exists(),
+        "fichier présent : {}",
+        expected_file.display()
+    );
     let stored = std::fs::read(&expected_file).expect("octets stockés");
     assert_eq!(stored, content, "roundtrip disque");
 
     // Second upload SANS titre → titre = nom de fichier (défaut du plan).
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "avenant.pdf", b"av").await;
+    let (status, body) = upload_one(
+        &ctx,
+        Some(("client", "42")),
+        SEED_CONTRAT,
+        "avenant.pdf",
+        b"av",
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
     let item = &body["items"].as_array().unwrap()[0];
-    assert_eq!(item["titre"], "avenant.pdf", "titre défaut = filename : {item}");
+    assert_eq!(
+        item["titre"], "avenant.pdf",
+        "titre défaut = filename : {item}"
+    );
 
     ctx.teardown().await;
 }
@@ -427,22 +444,27 @@ async fn upload_typed_resolves_snapshot_from_persons() {
     .await;
     assert_eq!(status, 201, "{body}");
     let item = &body["items"].as_array().unwrap()[0];
-    assert_eq!(item["extNom"], "DUPONT", "nom du mock, pas du client : {body}");
+    assert_eq!(
+        item["extNom"], "DUPONT",
+        "nom du mock, pas du client : {body}"
+    );
     assert_eq!(item["extPrenom"], "Eve", "{body}");
     assert_eq!(item["personName"], "DUPONT Eve", "{body}");
     assert_eq!(item["extKind"], "client", "{body}");
     assert_eq!(item["extId"], "42", "{body}");
 
     // ext_source épinglé en base + snapshot persisté.
-    let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) = sqlx::query_as(
-        "SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1",
-    )
-    .bind(item["id"].as_str().expect("id"))
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) =
+        sqlx::query_as("SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(item["id"].as_str().expect("id"))
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(ext_source, "local");
-    assert_eq!((ext_nom.as_str(), ext_prenom.as_deref()), ("DUPONT", Some("Eve")));
+    assert_eq!(
+        (ext_nom.as_str(), ext_prenom.as_deref()),
+        ("DUPONT", Some("Eve"))
+    );
 
     // Id inconnu → 422 fail-closed, RIEN écrit (plus de repli réseau : la
     // résolution est une simple lecture locale).
@@ -475,14 +497,16 @@ async fn upload_typed_resolves_snapshot_from_persons() {
 async fn upload_typed_unknown_id_is_422() {
     let Some(ctx) = mount(&[]).await else { return };
 
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "9999")), SEED_CONTRAT, "unknown.pdf", b"n").await;
+    let (status, body) = upload_one(
+        &ctx,
+        Some(("client", "9999")),
+        SEED_CONTRAT,
+        "unknown.pdf",
+        b"n",
+    )
+    .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(
-        body,
-        json!({"detail": "Identité inconnue"}),
-        "{body}"
-    );
+    assert_eq!(body, json!({"detail": "Identité inconnue"}), "{body}");
 
     // Rien écrit.
     let (_, list) = serve(
@@ -558,9 +582,14 @@ async fn upload_applies_to_vs_ext_kind_is_422() {
 
     // Type « diplome » (applies_to salarie) sur identité client → 422
     // explicite (la résolution identité a réussi, la cohérence échoue).
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_DIPLOME, "diplome.pdf", b"diplome bytes")
-            .await;
+    let (status, body) = upload_one(
+        &ctx,
+        Some(("client", "42")),
+        SEED_DIPLOME,
+        "diplome.pdf",
+        b"diplome bytes",
+    )
+    .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
         body,
@@ -591,8 +620,14 @@ async fn sha256_duplicate_skipped_not_blocking() {
     let content = b"%PDF-1.4 contrat mixte".to_vec();
 
     // Premier dépôt TYPÉ → 201.
-    let (status, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "type.pdf", &content).await;
+    let (status, body) = upload_one(
+        &ctx,
+        Some(("client", "42")),
+        SEED_CONTRAT,
+        "type.pdf",
+        &content,
+    )
+    .await;
     assert_eq!(status, 201, "{body}");
     let typed_id = body["items"][0]["id"].as_str().unwrap().to_string();
     let typed_titre = body["items"][0]["titre"].as_str().unwrap().to_string();
@@ -664,8 +699,7 @@ async fn intra_batch_duplicate_first_kept() {
 async fn all_duplicates_skipped_201() {
     let Some(ctx) = mount(&[]).await else { return };
     let content = b"%PDF-1.4 uniquement doublon".to_vec();
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "premier.pdf", &content).await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "premier.pdf", &content).await;
     assert_eq!(status, 201, "{body}");
 
     let parts = [file_part(
@@ -700,8 +734,7 @@ async fn type_ids_aligned_after_skip() {
     let Some(ctx) = mount(&[]).await else { return };
     // Existant : le contenu du fichier du milieu (doublon à détecter).
     let content_dup = b"%PDF-1.4 doublon centre".to_vec();
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "centre.pdf", &content_dup).await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "centre.pdf", &content_dup).await;
     assert_eq!(status, 201, "{body}");
 
     // Lot [nouveau A, doublon, nouveau C] — type_ids DISTINCTS
@@ -725,7 +758,11 @@ async fn type_ids_aligned_after_skip() {
     let items = body["items"].as_array().expect("items : {body}");
     assert_eq!(items.len(), 2, "{body}");
     assert_eq!(items[0]["filename"], json!("a.pdf"));
-    assert_eq!(items[0]["type_code"], json!("facture"), "pas de décalage : {body}");
+    assert_eq!(
+        items[0]["type_code"],
+        json!("facture"),
+        "pas de décalage : {body}"
+    );
     assert_eq!(items[1]["filename"], json!("c.pdf"));
     assert_eq!(items[1]["type_code"], json!("facture"), "{body}");
     assert_eq!(body["skipped"].as_array().map(Vec::len), Some(1), "{body}");
@@ -739,18 +776,20 @@ async fn type_ids_aligned_after_skip() {
 async fn skipped_file_invalid_type_no_422() {
     let Some(ctx) = mount(&[]).await else { return };
     let content_dup = b"%PDF-1.4 doublon".to_vec();
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "centre.pdf", &content_dup).await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "centre.pdf", &content_dup).await;
     assert_eq!(status, 201, "{body}");
 
     let parts = [
         file_part("files", "doublon.pdf", "application/pdf", content_dup),
-        file_part("files", "nouveau.pdf", "application/pdf", b"%PDF-1.4 n".to_vec()),
+        file_part(
+            "files",
+            "nouveau.pdf",
+            "application/pdf",
+            b"%PDF-1.4 n".to_vec(),
+        ),
         text_part(
             "type_ids",
-            &format!(
-                "[\"00000000-0000-4000-8000-000000000000\", \"{SEED_CONTRAT}\"]"
-            ),
+            &format!("[\"00000000-0000-4000-8000-000000000000\", \"{SEED_CONTRAT}\"]"),
         ),
     ];
     let (status, body) = serve(
@@ -771,8 +810,7 @@ async fn skipped_file_invalid_type_no_422() {
 async fn soft_deleted_does_not_skip() {
     let Some(ctx) = mount(&[]).await else { return };
     let content = b"%PDF-1.4 re-deposable".to_vec();
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "v1.pdf", &content).await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "v1.pdf", &content).await;
     assert_eq!(status, 201, "{body}");
 
     sqlx::query("UPDATE documents SET deleted_at = NOW()")
@@ -780,8 +818,7 @@ async fn soft_deleted_does_not_skip() {
         .await
         .expect("soft-delete");
 
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "v2.pdf", &content).await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "v2.pdf", &content).await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{body}");
     assert_eq!(body["skipped"], json!([]), "{body}");
@@ -795,16 +832,13 @@ async fn soft_deleted_does_not_skip() {
 
 #[tokio::test]
 async fn upload_oversize_422() {
-    let Some(ctx) =
-        mount(&[("GED_MAX_FILE_SIZE_BYTES", "10".to_string())]).await
-    else {
+    let Some(ctx) = mount(&[("GED_MAX_FILE_SIZE_BYTES", "10".to_string())]).await else {
         return;
     };
 
     // 11 octets > limite 10 octets → 422 « Fichier trop volumineux »
     // (détecté PENDANT le streaming, avant tout accès DB/résolution).
-    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "gros.bin", &[0u8; 11])
-        .await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "gros.bin", &[0u8; 11]).await;
     assert_eq!(status, 422, "{body}");
     let detail = body["detail"].as_str().expect("détail string");
     assert!(
@@ -825,9 +859,7 @@ async fn upload_oversize_422() {
 async fn upload_too_many_files_422() {
     // Limite épinglée à 10 : le DÉFAUT est 1000 (dépôt en masse), la
     // mécanique du 422 au 11e fichier reste la même (env explicite).
-    let Some(ctx) =
-        mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await
-    else {
+    let Some(ctx) = mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await else {
         return;
     };
 
@@ -860,9 +892,7 @@ async fn upload_too_many_files_422() {
 async fn upload_too_many_files_aborts_early() {
     // Limite épinglée à 10 (le défaut est 1000) : le streaming abandonne
     // dès la part excédentaire (n° 11), sans lire la suite.
-    let Some(ctx) =
-        mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await
-    else {
+    let Some(ctx) = mount(&[("GED_MAX_FILES_PER_UPLOAD", "10".to_string())]).await else {
         return;
     };
 
@@ -910,7 +940,12 @@ async fn streamed_upload_roundtrip() {
     let small: Vec<u8> = (0..70_000u32).map(|i| (i % 249) as u8).collect();
     let parts = [
         file_part("files", "gros.bin", "application/octet-stream", big.clone()),
-        file_part("files", "moyen.bin", "application/octet-stream", small.clone()),
+        file_part(
+            "files",
+            "moyen.bin",
+            "application/octet-stream",
+            small.clone(),
+        ),
         text_part("type_id", SEED_CONTRAT),
     ];
     let (status, body) = serve(
@@ -946,7 +981,11 @@ async fn streamed_upload_roundtrip() {
             .join(format!("{doc_id}.{ext}"));
         let stored = std::fs::read(&stored_path)
             .unwrap_or_else(|err| panic!("fichier stocké {} : {err}", stored_path.display()));
-        assert_eq!(stored.as_slice(), content.as_slice(), "roundtrip {filename}");
+        assert_eq!(
+            stored.as_slice(),
+            content.as_slice(),
+            "roundtrip {filename}"
+        );
 
         // Et le download renvoie les mêmes octets (roundtrip complet).
         let (status, _, bytes) = serve_raw(
@@ -974,9 +1013,24 @@ async fn streamed_upload_roundtrip() {
 #[tokio::test]
 async fn list_filters_q_ext_name_and_ext_id() {
     let Some(ctx) = mount(&[]).await else { return };
-    let dupont_id = insert_ext_document(&ctx, SEED_CONTRAT, "client", "101", "Dupont", Some("Bernard")).await;
-    let diplome_martin =
-        insert_ext_document(&ctx, SEED_DIPLOME, "salarie", "202", "Martin", Some("Claire")).await;
+    let dupont_id = insert_ext_document(
+        &ctx,
+        SEED_CONTRAT,
+        "client",
+        "101",
+        "Dupont",
+        Some("Bernard"),
+    )
+    .await;
+    let diplome_martin = insert_ext_document(
+        &ctx,
+        SEED_DIPLOME,
+        "salarie",
+        "202",
+        "Martin",
+        Some("Claire"),
+    )
+    .await;
 
     // Shape keyset : première page complète (2 items ≤ défaut 20), pas de
     // fenêtrage (has_more=false, cursor absent).
@@ -1072,9 +1126,17 @@ async fn list_filters_q_ext_name_and_ext_id() {
 #[tokio::test]
 async fn list_filters_by_ext_kind() {
     let Some(ctx) = mount(&[]).await else { return };
-    let _client = insert_ext_document(&ctx, SEED_CONTRAT, "client", "101", "Dupont", Some("Eve")).await;
-    let salarie =
-        insert_ext_document(&ctx, SEED_CONTRAT, "salarie", "202", "Martin", Some("Claire")).await;
+    let _client =
+        insert_ext_document(&ctx, SEED_CONTRAT, "client", "101", "Dupont", Some("Eve")).await;
+    let salarie = insert_ext_document(
+        &ctx,
+        SEED_CONTRAT,
+        "salarie",
+        "202",
+        "Martin",
+        Some("Claire"),
+    )
+    .await;
     // Document général (sans identité) : hors filtre ext_kind.
     let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "general.pdf", b"g").await;
     assert_eq!(body["items"].as_array().unwrap().len(), 1, "{body}");
@@ -1082,7 +1144,12 @@ async fn list_filters_by_ext_kind() {
     // ext_kind=salarie → le 2e document seul.
     let (_, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?ext_kind=salarie", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?ext_kind=salarie",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(list_len(&list), 1, "filtre ext_kind=salarie : {list}");
@@ -1092,7 +1159,12 @@ async fn list_filters_by_ext_kind() {
     // ext_kind=client → le 1er seul (le général sort).
     let (_, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?ext_kind=client", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?ext_kind=client",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(list_len(&list), 1, "filtre ext_kind=client : {list}");
@@ -1101,7 +1173,12 @@ async fn list_filters_by_ext_kind() {
     // Hors enum → 422 (jamais de filtre ignoré silencieusement).
     let (status, body) = serve(
         ctx.router,
-        request("GET", "/api/documents?ext_kind=bogus", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?ext_kind=bogus",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(status, 422, "{body}");
@@ -1143,11 +1220,13 @@ async fn item_exposes_person_name_from_ext() {
     assert_eq!(body["extId"], "201");
     assert_eq!(body["extNom"], "DUPONT");
     assert_eq!(body["extPrenom"], "Eve");
-    assert_eq!(body["personName"], "DUPONT Eve", "nom concaténé trim : {body}");
+    assert_eq!(
+        body["personName"], "DUPONT Eve",
+        "nom concaténé trim : {body}"
+    );
 
     // Prénom absent → personName = ext_nom seul (trim, pas d'espace fin).
-    let doc2 =
-        insert_ext_document(&ctx, SEED_CONTRAT, "salarie", "202", "MARTIN", None).await;
+    let doc2 = insert_ext_document(&ctx, SEED_CONTRAT, "salarie", "202", "MARTIN", None).await;
     let (_, list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents?ext_id=202", Some(&ctx.user), None),
@@ -1155,12 +1234,18 @@ async fn item_exposes_person_name_from_ext() {
     .await;
     let body = &list["items"][0];
     assert_eq!(body["id"], doc2, "{list}");
-    assert_eq!(body["personName"], "MARTIN", "prenom NULL → nom seul : {body}");
+    assert_eq!(
+        body["personName"], "MARTIN",
+        "prenom NULL → nom seul : {body}"
+    );
     assert!(body["extPrenom"].is_null(), "{body}");
 
     // Document général (upload sans identité) → personName null.
     let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "gen.pdf", b"g").await;
-    let gen_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let gen_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (_, list) = serve(
         ctx.router.clone(),
         request(
@@ -1171,7 +1256,11 @@ async fn item_exposes_person_name_from_ext() {
         ),
     )
     .await;
-    assert_eq!(list_len(&list), 0, "un général ne matche jamais ext_id : {list}");
+    assert_eq!(
+        list_len(&list),
+        0,
+        "un général ne matche jamais ext_id : {list}"
+    );
     let (_, list) = serve(
         ctx.router.clone(),
         request(
@@ -1275,7 +1364,10 @@ async fn download_roundtrip_bytes() {
 
     let content: Vec<u8> = (0..=255u8).collect();
     let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "blob.pdf", &content).await;
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // user (lecture) → stream du fichier stocké.
     let (status, headers, bytes) = serve_raw(
@@ -1292,8 +1384,7 @@ async fn download_roundtrip_bytes() {
     assert_eq!(bytes.as_ref(), content.as_slice(), "roundtrip octets");
     assert_eq!(headers["content-type"], "application/pdf", "mime stocké");
     assert_eq!(
-        headers["content-disposition"],
-        "attachment; filename=\"blob.pdf\"",
+        headers["content-disposition"], "attachment; filename=\"blob.pdf\"",
         "Content-Disposition attachment"
     );
 
@@ -1344,7 +1435,10 @@ async fn soft_delete_hides_from_lists() {
     seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
     let (_, body) = upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "keep.pdf", b"k").await;
-    let keep_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let keep_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let (_, body) = upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "gone.pdf", b"g").await;
     let gone_item = body["items"].as_array().unwrap()[0].clone();
     let gone_id = gone_item["id"].as_str().unwrap().to_string();
@@ -1369,7 +1463,11 @@ async fn soft_delete_hides_from_lists() {
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
     .await;
-    assert_eq!(list_len(&list), 1, "soft delete masque de la liste : {list}");
+    assert_eq!(
+        list_len(&list),
+        1,
+        "soft delete masque de la liste : {list}"
+    );
     assert_eq!(list["items"][0]["id"], keep_id);
 
     // download du deleted → 404.
@@ -1433,8 +1531,7 @@ async fn general_document_requires_both_type_422() {
     );
 
     // Type « both » sans fiche → 201, ext_*/personName null, arbo general/none/.
-    let (status, body) =
-        upload_one(&ctx, None, SEED_CONTRAT, "info-pratique.pdf", b"i").await;
+    let (status, body) = upload_one(&ctx, None, SEED_CONTRAT, "info-pratique.pdf", b"i").await;
     assert_eq!(status, 201, "{body}");
     let item = &body["items"].as_array().unwrap()[0];
     assert_document_item_shape(item);
@@ -1472,9 +1569,11 @@ async fn put_updates_metadata_and_revalidates_kind() {
     let Some(ctx) = mount(&[]).await else { return };
     seed_person(&ctx, "42", "client", "DUPONT", "Eve").await;
 
-    let (_, body) =
-        upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "doc.pdf", b"d").await;
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let (_, body) = upload_one(&ctx, Some(("client", "42")), SEED_CONTRAT, "doc.pdf", b"d").await;
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // PUT métadonnées → 200 DocumentItem à jour.
     let (status, body) = serve(
@@ -1498,7 +1597,10 @@ async fn put_updates_metadata_and_revalidates_kind() {
     assert_eq!(body["date_debut"], "2026-02-01");
     assert_eq!(body["date_fin"], "2027-02-01");
     assert_eq!(body["notes"], "mise à jour");
-    assert_eq!(body["extKind"], "client", "identité inchangée par défaut : {body}");
+    assert_eq!(
+        body["extKind"], "client",
+        "identité inchangée par défaut : {body}"
+    );
 
     // Date invalide au PUT → 422 « Date invalide : date_fin ».
     let (status, body) = serve(
@@ -1512,7 +1614,11 @@ async fn put_updates_metadata_and_revalidates_kind() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body, json!({"detail": "Date invalide : date_fin"}), "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Date invalide : date_fin"}),
+        "{body}"
+    );
 
     // Re-validation : type salarie sur identité client (inchangée) → 422
     // (le kind effectif du PUT = kind de l'identité externe du document).
@@ -1583,7 +1689,10 @@ async fn put_updates_metadata_and_revalidates_kind() {
 async fn patch_status_lifecycle() {
     let Some(ctx) = mount(&[]).await else { return };
     let (_, body) = upload_one(&ctx, None, SEED_CONTRAT, "s.pdf", b"s").await;
-    let doc_id = body["items"].as_array().unwrap()[0]["id"].as_str().unwrap().to_string();
+    let doc_id = body["items"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // archive → 200 status=archive.
     let (status, body) = serve(
@@ -1603,7 +1712,12 @@ async fn patch_status_lifecycle() {
     // Filtre explicite status=archive.
     let (_, list) = serve(
         ctx.router.clone(),
-        request("GET", "/api/documents?status=archive", Some(&ctx.user), None),
+        request(
+            "GET",
+            "/api/documents?status=archive",
+            Some(&ctx.user),
+            None,
+        ),
     )
     .await;
     assert_eq!(list_len(&list), 1, "filtre status : {list}");
@@ -1635,7 +1749,11 @@ async fn patch_status_lifecycle() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(body["detail"][0]["type"], "enum", "{body}");
-    assert_eq!(body["detail"][0]["loc"], json!(["body", "status"]), "{body}");
+    assert_eq!(
+        body["detail"][0]["loc"],
+        json!(["body", "status"]),
+        "{body}"
+    );
 
     // user → 403 manager (écriture).
     let (status, body) = serve(
@@ -1691,7 +1809,11 @@ async fn upload_validation_errors() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body, json!({"detail": "Date invalide : date_fin"}), "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Date invalide : date_fin"}),
+        "{body}"
+    );
 
     // date_debut invalide → « Date invalide : date_debut ».
     let parts = [
@@ -1705,7 +1827,11 @@ async fn upload_validation_errors() {
     )
     .await;
     assert_eq!(status, 422, "{body}");
-    assert_eq!(body, json!({"detail": "Date invalide : date_debut"}), "{body}");
+    assert_eq!(
+        body,
+        json!({"detail": "Date invalide : date_debut"}),
+        "{body}"
+    );
 
     // type inconnu → 404 « Type introuvable » (contrôlé AVANT la résolution
     // identité — aucune lecture persons).
@@ -1734,7 +1860,12 @@ async fn upload_validation_errors() {
     // `documents.type_id` est nullable, la shape pydantic « Field required »
     // a disparu — contract piné aussi dans
     // test_type_optional::upload_without_type_201_null).
-    let parts = [file_part("files", "d.pdf", "application/pdf", b"d".to_vec())];
+    let parts = [file_part(
+        "files",
+        "d.pdf",
+        "application/pdf",
+        b"d".to_vec(),
+    )];
     let (status, body) = serve(
         ctx.router,
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
@@ -1842,7 +1973,10 @@ async fn stats_counts_documents_by_status() {
     // Un document actif (statut par défaut à l'upload).
     let (status, created) = upload_one(&ctx, None, SEED_CONTRAT, "stats.pdf", b"s").await;
     assert_eq!(status, 201, "{created}");
-    let doc_id = created["items"][0]["id"].as_str().expect("id créé").to_string();
+    let doc_id = created["items"][0]["id"]
+        .as_str()
+        .expect("id créé")
+        .to_string();
 
     let (_, body) = serve(
         ctx.router.clone(),
@@ -1926,8 +2060,7 @@ async fn skipped_invisible_doc_redacted() {
     .await
     .expect("INSERT type rh");
     let content = b"%PDF-1.4 confidentiel rh".to_vec();
-    let (status, body) =
-        upload_one(&ctx, None, rh_id, "conf.pdf", &content).await;
+    let (status, body) = upload_one(&ctx, None, rh_id, "conf.pdf", &content).await;
     assert_eq!(status, 201, "{body}");
     let conf_titre = body["items"][0]["titre"].as_str().unwrap().to_string();
 
@@ -1939,9 +2072,12 @@ async fn skipped_invisible_doc_redacted() {
     // domaine rh, invisible pour lui).
     grant_domains(&ctx.state.pool, "bob", &["medicosocial"]).await;
     let bob = common::token_for(&ctx.key, "bob", "manager");
-    let parts = [
-        file_part("files", "fuite.pdf", "application/pdf", content.clone()),
-    ];
+    let parts = [file_part(
+        "files",
+        "fuite.pdf",
+        "application/pdf",
+        content.clone(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&bob), &parts),
@@ -1961,9 +2097,12 @@ async fn skipped_invisible_doc_redacted() {
     );
 
     // Contrôle positif : chef (habilité rh) voit l'id + le titre.
-    let parts = [
-        file_part("files", "chef.pdf", "application/pdf", content.clone()),
-    ];
+    let parts = [file_part(
+        "files",
+        "chef.pdf",
+        "application/pdf",
+        content.clone(),
+    )];
     let (status, body) = serve(
         ctx.router.clone(),
         multipart_request("/api/documents", Some(&ctx.manager), &parts),
@@ -1973,7 +2112,8 @@ async fn skipped_invisible_doc_redacted() {
     let skipped = body["skipped"].as_array().expect("skipped chef : {body}");
     assert_eq!(skipped.len(), 1, "{body}");
     assert_eq!(
-        skipped[0]["existing_titre"], json!(conf_titre),
+        skipped[0]["existing_titre"],
+        json!(conf_titre),
         "habilité : titre divulgué (contrôle positif)"
     );
 
@@ -2032,13 +2172,12 @@ async fn put_attach_identity_and_reserved_type() {
     assert_eq!(body["personName"], "MARTIN Jean", "{body}");
 
     // ext_source épinglé en base + snapshot persisté (résolution locale).
-    let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) = sqlx::query_as(
-        "SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_source, ext_nom, ext_prenom): (String, String, Option<String>) =
+        sqlx::query_as("SELECT ext_source, ext_nom, ext_prenom FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(ext_source, "local");
     assert_eq!(
         (ext_nom.as_str(), ext_prenom.as_deref()),
@@ -2067,7 +2206,8 @@ async fn put_detach_identity_with_reserved_type_422() {
     let bulletin = seed_bulletin_id(&ctx.state.pool).await;
 
     // Doc rattaché à un salarié avec le type réservé (cohérent).
-    let doc_id = insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
+    let doc_id =
+        insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
 
     // Détachement SANS changement de type → le type existant (salarie)
     // deviendrait incohérent sur un doc général → 422 explicite.
@@ -2083,19 +2223,17 @@ async fn put_detach_identity_with_reserved_type_422() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
-        body["detail"],
-        "Type incohérent avec la nouvelle identité — changez aussi le type",
+        body["detail"], "Type incohérent avec la nouvelle identité — changez aussi le type",
         "{body}"
     );
 
     // Rien n'a bougé (écriture refusée avant UPDATE).
-    let (ext_kind, ext_id): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT ext_kind, ext_id FROM documents WHERE id = $1",
-    )
-    .bind(&doc_id)
-    .fetch_one(&ctx.state.pool)
-    .await
-    .expect("lecture document");
+    let (ext_kind, ext_id): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT ext_kind, ext_id FROM documents WHERE id = $1")
+            .bind(&doc_id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("lecture document");
     assert_eq!(
         (ext_kind.as_deref(), ext_id.as_deref()),
         (Some("salarie"), Some("S1")),
@@ -2109,7 +2247,8 @@ async fn put_detach_identity_with_reserved_type_422() {
 async fn put_detach_identity_with_both_type_200() {
     let Some(ctx) = mount(&[]).await else { return };
     let bulletin = seed_bulletin_id(&ctx.state.pool).await;
-    let doc_id = insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
+    let doc_id =
+        insert_ext_document(&ctx, &bulletin, "salarie", "S1", "MARTIN", Some("Jean")).await;
 
     // Détachement + passage au type « both » DANS LE MÊME PUT → 200.
     let (status, body) = serve(
@@ -2161,7 +2300,8 @@ async fn put_identity_unknown_fail_closed() {
     let Some(ctx) = mount(&[]).await else { return };
     // AUCUNE fiche locale pour l'id visé → 422 « Identité inconnue ».
 
-    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
     let (status, body) = serve(
         ctx.router.clone(),
@@ -2177,12 +2317,11 @@ async fn put_identity_unknown_fail_closed() {
     assert_eq!(body["detail"], "Identité inconnue", "{body}");
 
     // Fail-closed : l'ancienne identité est intacte.
-    let ext_id: Option<String> =
-        sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
-            .bind(&doc_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture document");
+    let ext_id: Option<String> = sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
+        .bind(&doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture document");
     assert_eq!(ext_id.as_deref(), Some("42"), "identité inchangée");
 
     ctx.teardown().await;
@@ -2194,7 +2333,8 @@ async fn put_attach_identity_reads_local_persons() {
     // Fiche locale salariée S2 (id fixe = ext_id, design 2026-12-02).
     seed_person(&ctx, "S2", "salarie", "LEMOINE", "Ada").await;
 
-    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
     // PUT → snapshot LEMOINE Ada lu dans `persons` (miroir upload).
     let (status, body) = serve(
@@ -2217,7 +2357,8 @@ async fn put_attach_identity_reads_local_persons() {
 #[tokio::test]
 async fn put_identity_partial_422() {
     let Some(ctx) = mount(&[]).await else { return };
-    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
     // ext_kind seul → 422 (miroir upload, pair).
     let (status, body) = serve(
@@ -2232,8 +2373,7 @@ async fn put_identity_partial_422() {
     .await;
     assert_eq!(status, 422, "{body}");
     assert_eq!(
-        body["detail"],
-        "ext_kind et ext_id doivent être fournis ensemble",
+        body["detail"], "ext_kind et ext_id doivent être fournis ensemble",
         "{body}"
     );
 
@@ -2251,12 +2391,11 @@ async fn put_identity_partial_422() {
     assert_eq!(status, 422, "{body}");
 
     // Identité inchangée après les refus.
-    let ext_id: Option<String> =
-        sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
-            .bind(&doc_id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("lecture document");
+    let ext_id: Option<String> = sqlx::query_scalar("SELECT ext_id FROM documents WHERE id = $1")
+        .bind(&doc_id)
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("lecture document");
     assert_eq!(ext_id.as_deref(), Some("42"));
 
     ctx.teardown().await;
@@ -2265,7 +2404,8 @@ async fn put_identity_partial_422() {
 #[tokio::test]
 async fn put_identity_unchanged_when_absent() {
     let Some(ctx) = mount(&[]).await else { return };
-    let doc_id = insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
+    let doc_id =
+        insert_ext_document(&ctx, SEED_FACTURE, "client", "42", "DUPONT", Some("Eve")).await;
 
     // PUT sans ext_* : identité strictement inchangée (pin existant étendu
     // aux nouveaux champs dual_option).

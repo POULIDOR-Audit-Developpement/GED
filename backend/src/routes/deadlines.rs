@@ -30,9 +30,9 @@ use tracing::error;
 use hub_client::auth::{require_role, RoleLevel};
 use hub_client::state::AppState;
 
+use super::detail_response;
 use super::documents::{document_item_json, DocumentRow, SELECT_DOCUMENT};
 use super::domain::allowed_domains;
-use super::detail_response;
 
 /// Routeur deadlines — fusionné dans [`super::ged_router`] (lecture seule).
 pub fn deadlines_router(state: Arc<AppState>) -> Router {
@@ -76,8 +76,7 @@ async fn list_deadlines(
 
     // Cloisonnement fail-closed (Task 3 v2) : habilitations en base —
     // `Some([])` → aucune échéance SANS requête (liste 200 vide).
-    let domains =
-        allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
+    let domains = allowed_domains(&state.pool, guard.payload(), &state.cfg.app_slug).await;
     if let Some(list) = &domains {
         if list.is_empty() {
             return Json(json!([])).into_response();
@@ -93,8 +92,10 @@ async fn list_deadlines(
          WHERE d.deleted_at IS NULL AND d.date_fin IS NOT NULL AND d.date_fin <= $1"
     );
     if domains.is_some() {
-        sql.push_str(" AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
-                      OR d.type_id IS NULL)");
+        sql.push_str(
+            " AND (t.domain = 'both' OR t.domain = ANY($2::text[]) \
+                      OR d.type_id IS NULL)",
+        );
     }
     sql.push_str(" ORDER BY d.date_fin ASC, d.id DESC");
     let mut rows_q = sqlx::query_as::<_, DocumentRow>(&sql).bind(horizon);

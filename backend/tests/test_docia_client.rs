@@ -19,9 +19,10 @@ mod common;
 use std::sync::Arc;
 
 use common::{
-    apply_app_migrations, fresh_pool, setup_test_db, state_with_jwks_isolated, teardown_db,
+    apply_app_migrations, fresh_pool, map, setup_test_db, state_with_jwks_isolated, teardown_db,
     test_config,
 };
+use ged_am::settings::GedSettings;
 use hub_client::state::AppState;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
@@ -123,10 +124,7 @@ async fn post_analysis_202_returns_id() {
         .expect("header Authorization présent");
     assert_eq!(auth, "Bearer m2m-test-token", "token minté du stub Hub");
     assert_eq!(
-        requete
-            .headers
-            .get("x-slug")
-            .and_then(|v| v.to_str().ok()),
+        requete.headers.get("x-slug").and_then(|v| v.to_str().ok()),
         Some("doc-ia"),
         "header X-Slug"
     );
@@ -185,8 +183,7 @@ async fn poll_analysis_done_returns_result() {
         .expect("done → Some");
     assert_eq!(corps["status"], "done");
     assert_eq!(
-        corps["result"]["classification"][0]["code"],
-        "facture",
+        corps["result"]["classification"][0]["code"], "facture",
         "shape doc-ia : classification NICHÉE sous result"
     );
     ctx.teardown().await;
@@ -226,5 +223,44 @@ async fn get_models_renvoie_la_sante_du_modele() {
     let corps = ged_am::docia::get_models(&ctx.state).await.expect("models");
     assert_eq!(corps["active"], "docia-llm");
     assert_eq!(corps["ollama_ok"], true);
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — wait_for_docia (design 2026-12-17 : « attendre que l'IA soit
+// disponible avant d'envoyer, next au premier fail ») — patience bornée
+// GED_AI_TIMEOUT_MS, sonde GET /api/v1/models, ZÉRO envoi à l'aveugle.
+// ---------------------------------------------------------------------------
+
+/// doc-ia injoignable (aucune route mockée) → `false` DANS la patience
+/// (GED_AI_TIMEOUT_MS court en test) — jamais d'attente infinie.
+#[tokio::test]
+async fn wait_for_docia_gives_up_within_patience() {
+    let Some(ctx) = mount().await else { return };
+    let ged = GedSettings::from_map(&map(&[("GED_AI_TIMEOUT_MS", "300")]));
+    let debut = std::time::Instant::now();
+    let up = ged_am::docia::wait_for_docia(&ctx.state, &ged).await;
+    assert!(!up, "doc-ia muet → false");
+    let elapsed = debut.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(15),
+        "patience bornée (pas de boucle infinie) : {elapsed:?}"
+    );
+    ctx.teardown().await;
+}
+
+/// doc-ia joignable (GET /models 200) → `true` immédiatement (le sondage
+/// ne retarde pas l'envoi quand le service est là).
+#[tokio::test]
+async fn wait_for_docia_true_when_models_ok() {
+    let Some(ctx) = mount().await else { return };
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(&ctx.ai)
+        .await;
+    let ged = GedSettings::from_map(&map(&[("GED_AI_TIMEOUT_MS", "5000")]));
+    let up = ged_am::docia::wait_for_docia(&ctx.state, &ged).await;
+    assert!(up, "doc-ia joignable → true");
     ctx.teardown().await;
 }

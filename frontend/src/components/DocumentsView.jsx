@@ -106,12 +106,14 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
   // undefined = tick de ce set pas encore reçu → ids supposés actifs
   // (badge immédiat au dépôt, lib/aiLive).
   const activeIds = ticker.data?.active ? new Set(ticker.data.active) : undefined
-  // Design 2026-12-14-meta-fail-visibility : relances IA échouées (dernier
-  // event = meta_failed) — épurées des ids ACTIFS (pas d'alerte pendant un
-  // job en vol, le badge live suffit) ; undefined = tick pas reçu, aucune
-  // alerte supposée. Passé au viewer → panneau métadonnées.
-  const metaFailedIds = ticker.data?.meta_failed
-    ? new Set(ticker.data.meta_failed.filter((id) => !activeIds?.has(id)))
+  // Design 2026-12-14-meta-fail-visibility + 2026-12-17-ged-ia-depot-phase1 :
+  // détections/enrichissements IA échoués (dernier event = meta_failed ou
+  // classify_failed, ticker `ai_failed`) — épurés des ids ACTIFS (pas
+  // d'alerte pendant un job en vol, le badge live suffit) ; undefined =
+  // tick pas reçu, aucune alerte supposée. Passé au viewer → panneau
+  // métadonnées, et au tableau → badge « IA indisponible ».
+  const aiFailedIds = ticker.data?.ai_failed
+    ? new Set(ticker.data.ai_failed.filter((id) => !activeIds?.has(id)))
     : undefined
   const actions = useDocumentActions()
   const { authFetch } = useAuth()
@@ -379,6 +381,9 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
               onAnalyze={handleAnalyze}
               reindexPending={actions.reindexPending}
               processing={processingMap}
+              /* Design 2026-12-17 : badge statique « IA indisponible » sur
+                 les documents dont le dernier event IA est un échec. */
+              aiFailedIds={aiFailedIds}
               /* Menu contextuel clic droit (Task 10) : types pour le retype
                  rapide, ancrage métadonnées pour le dialogue d'édition. */
               types={types}
@@ -413,7 +418,7 @@ export default function DocumentsView({ canWrite, searchSeed, onOpenFiche }) {
              Modifier (canWrite) rouvre le dialogue d'édition ancré
              « métadonnées » (même construction que le menu contextuel). */
           types={types}
-          metaFailedIds={metaFailedIds}
+          aiFailedIds={aiFailedIds}
           onEditMetadata={
             canWrite
               ? () => actions.openEdit({ ...viewerDoc, _initialSection: 'metadata' })

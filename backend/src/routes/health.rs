@@ -86,11 +86,12 @@ async fn health_deps(
     // Sonde Meilisearch — GET /health best-effort (bool pur, timeout
     // MEILI_TIMEOUT_MS côté client).
     let started = Instant::now();
-    let meili_ok = crate::meili::MeiliClient::from_settings(&ged).healthy().await;
+    let meili_ok = crate::meili::MeiliClient::from_settings(&ged)
+        .healthy()
+        .await;
     let meilisearch = probe(if meili_ok { "up" } else { "down" }, started);
 
-    let degraded =
-        postgres["status"] == "down" || meilisearch["status"] == "down";
+    let degraded = postgres["status"] == "down" || meilisearch["status"] == "down";
     Json(json!({
         "status": if degraded { "degraded" } else { "healthy" },
         "app": state.cfg.app_slug,
