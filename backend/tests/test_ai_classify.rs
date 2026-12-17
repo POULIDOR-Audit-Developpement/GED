@@ -60,6 +60,12 @@ struct Ctx {
 }
 
 async fn mount(enabled: bool) -> Option<Ctx> {
+    mount_with_timeout(enabled, "10000").await
+}
+
+/// Variante Task 5 : patience doc-ia ajustable (tests d'échec — l'attente
+/// de disponibilité doit renoncer vite, cf. `wait_for_docia`).
+async fn mount_with_timeout(enabled: bool, timeout_ms: &str) -> Option<Ctx> {
     let db = setup_test_db().await?;
     let server = MockServer::start().await;
     mount_meili(&server).await;
@@ -75,8 +81,8 @@ async fn mount(enabled: bool) -> Option<Ctx> {
     );
     cfg.insert("MEILI_URL".to_string(), server.uri());
     // v0.4 bascule doc-ia : GED_AI_TIMEOUT_MS = patience TOTALE de polling
-    // (défaut prod 60 s ; 10 s ici pour les tests de timeout).
-    cfg.insert("GED_AI_TIMEOUT_MS".to_string(), "10000".to_string());
+    // (défaut prod 60 s ; valeur du test sinon 10 s pour les timeouts).
+    cfg.insert("GED_AI_TIMEOUT_MS".to_string(), timeout_ms.to_string());
     if enabled {
         cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
     }
@@ -150,6 +156,17 @@ async fn insert_job(pool: &PgPool, document_id: &str, job_type: &str) {
         .execute(pool)
         .await
         .expect("INSERT job IA");
+}
+
+/// GET /api/v1/models → 200 : doc-ia SAIN — consommé par
+/// `wait_for_docia` (design 2026-12-17 : l'IA sonde la santé avant
+/// d'envoyer). À monter dans tout test qui exerce une analyse réussie.
+async fn mount_docia_models(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(server)
+        .await;
 }
 
 /// POST /api/v1/analyses → 202 {id, pending} — premier pas doc-ia.
@@ -250,6 +267,7 @@ async fn classify_happy_path_applies_type_and_retention() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "a1").await;
     mount_docia_result(&ctx.ai_server, "a1", "done", Some("facture")).await;
     let applied = ged_am::ai::classify_document(
@@ -336,6 +354,7 @@ async fn classify_unknown_code_no_write() {
     )
     .await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "a2").await;
     // doc-ia renvoie bulletin_salaire (hors catalogue du doc général) —
     // défense en profondeur ged-am : aucune écriture.
@@ -360,6 +379,7 @@ async fn classify_catalogue_filtered_by_ext_kind() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture 150 euros")).await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "a3").await;
     mount_docia_result(&ctx.ai_server, "a3", "done", Some("facture")).await;
     let applied = ged_am::ai::classify_document(
@@ -439,6 +459,7 @@ async fn worker_hook_first_extraction_only() {
         .execute(&ctx.state.pool)
         .await
         .expect("UPDATE stored_path");
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "w1").await;
     mount_docia_result(&ctx.ai_server, "w1", "done", Some("facture")).await;
 
@@ -477,6 +498,7 @@ async fn worker_hook_first_extraction_only() {
     .execute(&ctx.state.pool)
     .await
     .expect("UPDATE vidage type");
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "w2").await;
     mount_docia_result(&ctx.ai_server, "w2", "done", Some("facture")).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
@@ -534,6 +556,7 @@ async fn worker_hook_disabled_no_call() {
         .expect("UPDATE stored_path");
     // Review I3 : l'invariant doit être épinglé sur l'endpoint VIVANT
     // (doc-ia) — un stub sur un endpoint mort passerait trivialement.
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "w3").await;
     mount_docia_result(&ctx.ai_server, "w3", "done", Some("facture")).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
@@ -705,6 +728,7 @@ async fn meta_scan_sans_texte_via_doc_ia() {
     // Doc TYPÉ sans texte (scan) : le fichier est envoyé à doc-ia, qui fait
     // son OCR/vision — ged-am ne s'occupe plus du texte.
     let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "m1").await;
     // Shape doc-ia : champs NICHÉS sous result.fields {value, confidence}.
     Mock::given(method("GET"))
@@ -813,6 +837,7 @@ async fn meta_marks_only_written_metadata_keys() {
         .execute(&ctx.state.pool)
         .await
         .expect("meta_schema fixture");
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "m2").await;
     // doc-ia renvoie la clé du schéma + une clé hors schéma — la garde
     // ged-am ignore hors_schema (le modèle ne fait jamais autorité).
@@ -965,6 +990,7 @@ async fn classify_skipped_no_meta_job() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "sk1").await;
     mount_docia_skipped(&ctx.ai_server, "sk1").await;
 
@@ -998,6 +1024,7 @@ async fn classify_error_status_no_write() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "er1").await;
     mount_docia_result(&ctx.ai_server, "er1", "error", None).await;
 
@@ -1026,6 +1053,7 @@ async fn classify_poll_timeout_leaves_untyped() {
     let Some(ctx) = mount(true).await else { return };
     let id = insert_doc(&ctx.state.pool, None, None, Some("Facture")).await;
     write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "to1").await;
     mount_docia_result(&ctx.ai_server, "to1", "running", None).await;
 
@@ -1068,6 +1096,7 @@ async fn meta_titre_custom_not_overwritten() {
         .execute(&ctx.state.pool)
         .await
         .expect("vidage date_debut (fixture)");
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "mt1").await;
     Mock::given(method("GET"))
         .and(path("/api/v1/analyses/mt1"))
@@ -1222,6 +1251,7 @@ async fn extract_failure_pivots_to_docia_and_completes_chain() {
     let id = insert_doc(&ctx.state.pool, None, None, None).await;
     std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), corrupt_pdf())
         .expect("écriture upload corrompu");
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "p1").await;
     mount_docia_result(&ctx.ai_server, "p1", "done", Some("facture")).await;
     insert_job(&ctx.state.pool, &id, "extract").await;
@@ -1304,5 +1334,95 @@ async fn extract_failure_pivots_to_docia_and_completes_chain() {
     .expect("jobs extract lus");
     assert_eq!(extracts_pending, 0, "aucun re-try extract (zéro retry)");
 
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 5 — disponibilité doc-ia + ENVOI UNIQUE + event `classify_failed`
+// (design 2026-12-17 : « attendre que l'IA soit disponible avant d'envoyer
+// le doc, next au premier fail ») — miroir meta_failed (migration 019).
+// ---------------------------------------------------------------------------
+
+/// IA « découverte » mais MUETTE (aucune route) : le wait sonde /models
+/// jusqu'à la patience COURTE puis renonce SANS POSTer → event
+/// `classify_failed` (avant : silence total, aucun event).
+#[tokio::test]
+async fn classify_unreachable_records_classify_failed() {
+    let Some(ctx) = mount_with_timeout(true, "800").await else {
+        return;
+    };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    write_upload(&ctx, &id);
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
+    )
+    .await;
+    assert!(!applied, "doc-ia muet : aucune classification");
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM ai_events WHERE document_id = $1")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("events lus");
+    assert!(
+        events.contains(&"classify_failed".to_string()),
+        "event classify_failed tracé : {events:?}"
+    );
+    // Aucun POST d'analyse (le wait renonce AVANT l'envoi).
+    assert_eq!(
+        docia_calls(&ctx.ai_server).await,
+        0,
+        "aucun envoi à l'aveugle (wait avant envoi)"
+    );
+    ctx.teardown().await;
+}
+
+/// POST /analyses en 503 : le wait voit /models OK, l'envoi part UNE fois
+/// et échoue → event `classify_failed`, AUCUN retry (envoi unique).
+#[tokio::test]
+async fn classify_post_503_single_send_and_event() {
+    let Some(ctx) = mount_with_timeout(true, "800").await else {
+        return;
+    };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    write_upload(&ctx, &id);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(&ctx.ai_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&ctx.ai_server)
+        .await;
+    let applied = ged_am::ai::classify_document(
+        &ctx.state.pool,
+        &ctx.ged,
+        &ctx.state,
+        ctx.uploads.path().to_str().unwrap(),
+        &id,
+    )
+    .await;
+    assert!(!applied, "503 : aucune classification");
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM ai_events WHERE document_id = $1")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("events lus");
+    assert!(
+        events.contains(&"classify_failed".to_string()),
+        "event classify_failed tracé : {events:?}"
+    );
+    let calls = docia_calls(&ctx.ai_server).await;
+    assert_eq!(
+        calls, 1,
+        "ENVOI UNIQUE (aucun retry) : {calls} analyses lancées"
+    );
     ctx.teardown().await;
 }

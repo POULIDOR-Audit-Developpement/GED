@@ -1339,6 +1339,13 @@ async fn mount_ai() -> Option<(Ctx, MockServer)> {
     // les tests méta passaient « pour de mauvaises raisons » (aucun appel,
     // les mocks chat-completions étant morts depuis la bascule 742c6be).
     common::mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
+    // Sonde de santé /models (design 2026-12-17 : `wait_for_docia` vérifie
+    // la disponibilité AVANT chaque envoi) — doc-ia toujours sain ici.
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(&ai_server)
+        .await;
     let state = state_with_jwks(&server, pool, &key, cfg).await;
     Some((
         Ctx {

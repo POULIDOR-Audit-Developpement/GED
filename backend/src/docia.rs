@@ -28,6 +28,8 @@ use std::time::Duration;
 use serde_json::Value;
 use tracing::{error, info, warn};
 
+use crate::settings::GedSettings;
+
 use hub_client::m2m::ResponseFormat;
 use hub_client::state::AppState;
 
@@ -226,4 +228,32 @@ pub async fn get_models_with_timeout(state: &AppState, timeout: Duration) -> Opt
         return None;
     }
     reponse.json().await.ok()
+}
+
+/// Attend la disponibilité doc-ia AVANT l'envoi d'une analyse (design
+/// 2026-12-17-ged-ia-depot-phase1 : « attendre simplement que l'IA soit
+/// disponible avant d'envoyer le doc, next au premier fail ») — sonde
+/// [`get_models_with_timeout`] toutes les 1 s jusqu'à joignable ou
+/// échéance `GED_AI_TIMEOUT_MS` (knob existant). `false` = jamais
+/// joignable dans la patience : l'appelant trace l'échec
+/// (`classify_failed`/`meta_failed`) et passe à la suite — aucun envoi à
+/// l'aveugle, AUCUN retry (l'envoi, quand il part, est unique).
+pub async fn wait_for_docia(state: &AppState, ged: &GedSettings) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(ged.ged_ai_timeout_ms);
+    loop {
+        if get_models_with_timeout(state, Duration::from_secs(2))
+            .await
+            .is_some()
+        {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!(
+                "⚠️ doc-ia injoignable après {} ms — envoi abandonné (aucun retry)",
+                ged.ged_ai_timeout_ms
+            );
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }

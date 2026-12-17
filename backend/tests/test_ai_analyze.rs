@@ -138,6 +138,16 @@ async fn insert_attached_doc(pool: &PgPool, type_id: Option<&str>) -> String {
     id
 }
 
+/// GET /api/v1/models → 200 : doc-ia SAIN — consommé par `wait_for_docia`
+/// (design 2026-12-17 : l'IA sonde la santé avant d'envoyer).
+async fn mount_docia_models(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(server)
+        .await;
+}
+
 /// POST /api/v1/analyses → 202 {id, pending} — premier pas doc-ia.
 async fn mount_docia_post(server: &MockServer, id: &str) {
     Mock::given(method("POST"))
@@ -213,6 +223,8 @@ async fn analyze_sans_type_planifie_classify() {
     };
     let doc_id = insert_doc(&ctx.state.pool, None).await;
     write_upload(&ctx, &doc_id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "a1").await;
     mount_docia_result(&ctx.ai_server, "a1", "facture").await;
 
@@ -271,6 +283,7 @@ async fn analyze_type_pose_planifie_meta() {
     };
     let doc_id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE)).await;
     write_upload(&ctx, &doc_id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "a2").await;
 
     let (status, body) = serve(
@@ -457,6 +470,7 @@ async fn classify_job_deja_type_noop() {
     };
     let doc_id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE)).await;
     write_upload(&ctx, &doc_id);
+    mount_docia_models(&ctx.ai_server).await;
     mount_docia_post(&ctx.ai_server, "w1").await;
     // Enfilement DIRECT du job (simule : planifié sans type, typé depuis).
     let job_id = uuid::Uuid::new_v4().to_string();

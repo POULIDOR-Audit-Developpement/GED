@@ -141,6 +141,16 @@ pub async fn classify_document(
             return false;
         }
     };
+    // Design 2026-12-17-ged-ia-depot-phase1 : attendre la disponibilité
+    // doc-ia AVANT l'envoi (borné GED_AI_TIMEOUT_MS, sondes /models) —
+    // jamais joignable dans la patience → event `classify_failed` (miroir
+    // meta_failed, migration 021) et on passe à la suite, sans POSTer à
+    // l'aveugle. L'envoi, quand il part, est UNIQUE (aucun retry).
+    if !docia::wait_for_docia(state, ged).await {
+        warn!("🤖 IA {document_id} : doc-ia indisponible — classification abandonnée");
+        record_event(pool, document_id, "classify_failed", None).await;
+        return false;
+    }
     let Some(analysis_id) = docia::post_analysis(
         state,
         file_bytes,
@@ -151,6 +161,7 @@ pub async fn classify_document(
     .await
     else {
         warn!("🤖 IA {document_id} : doc-ia indisponible (POST) — aucun enrichissement");
+        record_event(pool, document_id, "classify_failed", None).await;
         return false;
     };
 
@@ -160,11 +171,13 @@ pub async fn classify_document(
     //    non appliquée → pas de job `meta`).
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 IA {document_id} : patience doc-ia épuisée — aucun enrichissement");
+        record_event(pool, document_id, "classify_failed", None).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
     if status != "done" {
         warn!("🤖 IA {document_id} : doc-ia status={status} — aucun enrichissement");
+        record_event(pool, document_id, "classify_failed", None).await;
         return false;
     }
     let result = corps.get("result").cloned().unwrap_or(Value::Null);
@@ -339,6 +352,14 @@ pub async fn extract_meta(
         }
     };
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+    // Design 2026-12-17 : attendre la disponibilité doc-ia AVANT l'envoi
+    // (borné, sondes /models) — jamais joignable dans la patience →
+    // `meta_failed` (déjà tracé ci-dessous) sans POSTer à l'aveugle.
+    if !docia::wait_for_docia(state, ged).await {
+        warn!("🤖 meta {document_id} : doc-ia indisponible — enrichissement abandonné");
+        record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
+        return false;
+    }
     let Some(analysis_id) = docia::post_analysis(state, file_bytes, &filename, mime, profile).await
     else {
         warn!("🤖 meta {document_id} : doc-ia indisponible (POST) — aucun enrichissement");

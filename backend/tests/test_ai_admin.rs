@@ -182,7 +182,14 @@ const SEED_FACTURE: &str = "85b08343-8246-4b7a-a371-a4559e5b5e82";
 async fn classify_traces_suggested_event() {
     let Some(ctx) = mount(true).await else { return };
     let doc = insert_doc(&ctx.state.pool, None, false, false).await;
-    // Stubs doc-ia (bascule v0.4) : POST 202 + GET done (facture).
+    // Stubs doc-ia (bascule v0.4) : sonde /models (design 2026-12-17 :
+    // `wait_for_docia` vérifie la santé AVANT d'envoyer) + POST 202 +
+    // GET done (facture).
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"active": true})))
+        .mount(&ctx.ai_server)
+        .await;
     Mock::given(method("POST"))
         .and(path("/api/v1/analyses"))
         .respond_with(ResponseTemplate::new(202).set_body_json(json!({
