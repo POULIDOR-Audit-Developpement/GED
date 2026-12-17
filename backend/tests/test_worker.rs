@@ -265,16 +265,25 @@ async fn claim_is_exclusive_and_ordered() {
         run_once(&ctx.state, &ctx.ged).await,
         "2e itération : l'AUTRE job traité"
     );
-    assert!(
-        !run_once(&ctx.state, &ctx.ged).await,
-        "backoff attempts*10 s : les deux échecs viennent d'être re-queués"
-    );
+    // Design 2026-12-17-ged-ia-depot-phase1 : le premier échec d'extraction
+    // est TERMINAL (zéro retry) — les 2 jobs sont en 'error', les pivots
+    // ont enfilé leurs `sync` (la 3e itération les avale, d'où l'absence
+    // d'assertion « plus rien à traiter » ici). Attempts incrémentés.
     let (state_a, attempts_a, _) = job_row(&ctx, &job_a).await;
     let (state_b, attempts_b, _) = job_row(&ctx, &job_b).await;
     assert_eq!(attempts_a, 1, "attempts incrémenté par l'échec");
     assert_eq!(attempts_b, 1);
-    assert_eq!(state_a, "pending", "re-queue tant que attempts < 3");
-    assert_eq!(state_b, "pending");
+    assert_eq!(state_a, "error", "échec d'extraction terminal (zéro retry)");
+    assert_eq!(state_b, "error");
+    let extracts_pending = scalar_count(
+        &ctx,
+        &format!(
+            "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
+             AND job_type = 'extract' AND document_id IN ('{doc1}', '{doc2}')"
+        ),
+    )
+    .await;
+    assert_eq!(extracts_pending, 0, "aucun extract re-queué");
 
     ctx.teardown().await;
 }
@@ -360,14 +369,18 @@ async fn run_batch_drains_pending_in_one_cycle() {
     for job in &jobs {
         let (state, attempts, _) = job_row(&ctx, job).await;
         assert_eq!(attempts, 1, "chaque job a été traité (échec +1) : {job}");
-        assert_eq!(state, "pending", "re-queue (attempts < 3) : {job}");
+        // Design 2026-12-17 : échec d'extraction TERMINAL (zéro retry) —
+        // 'error' au lieu de l'ancienne re-queue ; le pivot a enfilé un
+        // `sync` par document (traités au cycle suivant).
+        assert_eq!(state, "error", "échec terminal, pas de re-queue : {job}");
     }
 
-    // Backoff intact : re-queués à l'instant → aucun re-claim immédiat.
+    // Cycle suivant : les 5 `sync` enfilés par les pivots sont traités
+    // (Meili mocké) — plus aucun extract à re-claimer (zéro retry).
     assert_eq!(
         run_batch(&ctx.state, &ctx.ged, "test-instance", 900, 8, 2).await,
-        0,
-        "backoff attempts*10 s après le drain"
+        5,
+        "les sync du pivot sont drainés au cycle suivant"
     );
 
     // batch_size borne le cycle : 5 jobs ré-armés, batch 2 → SEULEMENT les
@@ -673,9 +686,15 @@ async fn extract_failure_is_terminal_and_enqueues_sync() {
         "search_status bascule à l'échec (extraction locale impossible)"
     );
 
-    // Review Focus 1 : le worker ne crash jamais — la boucle continue
-    // (aucun job eligible → run_once renvoie false sans paniquer).
-    assert!(!run_once(&ctx.state, &ctx.ged).await);
+    // Review Focus 1 : zéro retry sur l'extraction — aucun job `extract`
+    // restant traitable ; le seul job enfilé est le `sync` du pivot.
+    let extracts_pending = scalar_count(
+        &ctx,
+        "SELECT count(*) FROM jobs WHERE state IN ('pending','running') \
+         AND job_type = 'extract'",
+    )
+    .await;
+    assert_eq!(extracts_pending, 0, "aucun extract re-queué (zéro retry)");
 
     // Fin de chaîne : le sync reste enfilé même en échec d'extraction
     // (doc retrouvable par titre/personne dans Meili).

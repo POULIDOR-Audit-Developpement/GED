@@ -577,6 +577,50 @@ async fn process_job(
     }
 }
 
+/// Chaîne IA classification→meta — PARTAGÉE entre le chemin succès et le
+/// chemin échec d'extraction (design 2026-12-17-ged-ia-depot-phase1 : le
+/// pivot au premier échec fait EXACTEMENT ce que faisait le chemin succès).
+/// - `had_type` : le document était déjà typé → jamais re-classé (les types
+///   posés par un humain restent inviolables, garde v1) mais `meta` part.
+/// - `had_text` : text_content était NON NULL avant extraction → première
+///   extraction seulement (un réindex PUT/admin n'est JAMAIS re-classé ni
+///   enrichi — aucun enrichissement rétroactif du corpus).
+/// - `ai_opt_out` : opt-out au dépôt (migration 021) → AUCUNE écriture
+///   automatique (classify/meta sautés). La relance manuelle manager (job
+///   `classify`) n'a PAS cette garde. Échec de classification → pas de
+///   meta (une seule tentative par ingestion). Best-effort total : le
+///   résultat est ignoré — l'IA ne fait jamais échouer le worker.
+async fn run_classify_and_meta(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    document_id: &str,
+    had_type: bool,
+    had_text: bool,
+    ai_opt_out: bool,
+) {
+    let mut classified = false;
+    if ged.ged_ai_enabled && !ai_opt_out && !had_text && !had_type {
+        // v0.4 bascule doc-ia : le FICHIER est envoyé au service partagé
+        // M2M (extraction/OCR/vision chez doc-ia — plus aucune
+        // rasterisation locale). Best-effort inchangé.
+        classified =
+            ai::classify_document(&state.pool, ged, state, &state.cfg.uploads_dir, document_id)
+                .await;
+    }
+    if ged.ged_ai_enabled && !ai_opt_out && !had_text && (classified || had_type) {
+        let meta_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')")
+                .bind(&meta_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+        {
+            error!("❌ Enqueue job meta ({document_id}) : {err}");
+        }
+    }
+}
+
 /// Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path` —
 /// JAMAIS reconstruit autrement), extraction embarquée, écriture de
 /// `text_content` + `search_status`. Erreur → [`fail_job`] (retry puis
@@ -639,53 +683,25 @@ async fn process_extract(
                 .await;
                 return;
             }
-            // Classification IA v1 (design 2026-11-29-ged-ia-classification)
-            // : première extraction (text_content NULL AVANT extraction —
-            // un réindex PUT n'est JAMAIS re-classé) + document sans type.
-            // Best-effort : le résultat booléen est ignoré — l'IA ne fait
-            // jamais échouer l'ingestion, et le job `sync` enqueue plus bas
-            // indexera le type appliqué (une seule passe Meili).
-            let mut classified = false;
-            // Opt-out au dépôt (migration 021, design 2026-12-17) : AUCUNE
-            // écriture automatique (classify/meta/identity sautés) —
-            // extraction + sync restent inconditionnels ; la relance
-            // manuelle manager (job `classify`) n'a PAS cette garde.
-            if ged.ged_ai_enabled && !ai_opt_out && text_content.is_none() && type_id.is_none() {
-                // v0.4 bascule doc-ia : le FICHIER est envoyé au service
-                // partagé M2M (extraction/OCR/vision chez doc-ia — plus
-                // aucune rasterisation locale). Best-effort inchangé.
-                classified = ai::classify_document(
-                    &state.pool,
-                    ged,
-                    &state,
-                    &state.cfg.uploads_dir,
-                    document_id,
-                )
-                .await;
-            }
-            // Job `meta` (Task 5, design 2026-11-29-ged-corrections-ia-liste)
-            // : PREMIÈRE extraction uniquement (les réindex PUT/admin ne
-            // déclenchent JAMAIS de meta — aucun enrichissement rétroactif
-            // du corpus), quand la classification a RÉUSSI ou que le document
-            // était DÉJÀ typé. Échec de classification → pas de meta (une
-            // seule tentative par ingestion). Best-effort (INSERT loggé).
-            if ged.ged_ai_enabled
-                && !ai_opt_out
-                && text_content.is_none()
-                && (classified || type_id.is_some())
-            {
-                let meta_job_id = uuid::Uuid::new_v4().to_string();
-                if let Err(err) = sqlx::query(
-                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')",
-                )
-                .bind(&meta_job_id)
-                .bind(document_id)
-                .execute(&state.pool)
-                .await
-                {
-                    error!("❌ Enqueue job meta ({document_id}) : {err}");
-                }
-            }
+            // Chaîne IA classification→meta — helper partagé avec le chemin
+            // d'échec d'extraction (design 2026-12-17 : le pivot fait ce
+            // que faisait le chemin succès). `text_content.is_some()` =
+            // garde « première extraction » (réindex PUT jamais re-classé).
+            // Classification v1 : première extraction (text_content NULL
+            // AVANT extraction — un réindex PUT n'est JAMAIS re-classé) +
+            // document sans type. Best-effort : le résultat booléen est
+            // ignoré — l'IA ne fait jamais échouer l'ingestion, et le job
+            // `sync` enqueue plus bas indexera le type appliqué (une seule
+            // passe Meili).
+            run_classify_and_meta(
+                state,
+                ged,
+                document_id,
+                type_id.is_some(),
+                text_content.is_some(),
+                ai_opt_out,
+            )
+            .await;
             // Job `identity` (Task 2, design 2026-12-02) : rattachement IA
             // aux identités locales — indépendant de GED_AI_ENABLED (la
             // détection locale ne dépend pas de doc-ia ; le job se
@@ -754,7 +770,65 @@ async fn process_extract(
             }
             info!("📄 Document {document_id} ignoré (mime non extractible) — sync planifié");
         }
-        Err(err) => fail_job(&state.pool, job_id, document_id, attempts, &err, true).await,
+        Err(err) => {
+            // Design 2026-12-17-ged-ia-depot-phase1 : ZÉRO retry sur
+            // l'extraction (« next au premier fail ») — le premier échec est
+            // TERMINAL : job state='error' + document search_status='failed'
+            // (SQL miroir du final de fail_job), PUIS bascule vers la chaîne
+            // IA : doc-ia fait sa propre extraction OCR/vision et lit souvent
+            // ce que pdftotext refuse. Les erreurs DB transitoires (lecture
+            // document, écriture text_content) gardent fail_job retryable —
+            // seul l'échec D'EXTRACTION est terminal. text_content est NULL
+            // ici (jamais extrait) : le pivot compte comme première
+            // extraction. Jamais de panic, la boucle continue.
+            if let Err(db_err) = sqlx::query(
+                "UPDATE jobs SET state='error', attempts=$2, last_error=$3, updated_at=NOW() \
+                 WHERE id = $1",
+            )
+            .bind(job_id)
+            .bind(attempts + 1)
+            .bind(&err)
+            .execute(&state.pool)
+            .await
+            {
+                error!("❌ Job {job_id} : écriture état 'error' impossible : {db_err}");
+            }
+            if let Err(db_err) =
+                sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+            }
+            warn!(
+                "⚠️ Document {document_id} : extraction en échec ({err}) — pivot doc-ia (zéro retry)"
+            );
+            // Bascule IA : mêmes gardes que le chemin succès (IA ON, pas
+            // d'opt-out) ; pas d'identity ici — sans texte local, le scan
+            // ne peut pas tourner.
+            run_classify_and_meta(
+                state,
+                ged,
+                document_id,
+                type_id.is_some(),
+                false,
+                ai_opt_out,
+            )
+            .await;
+            // Fin de chaîne : le sync reste enfilé même en échec
+            // d'extraction — le document reste retrouvable par titre.
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+        }
     }
 }
 
