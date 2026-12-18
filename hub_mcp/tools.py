@@ -1,10 +1,11 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """
 Registre des tools MCP exposes par le serveur Hub Tools.
 Chaque tool utilise hub_client.call_hub_endpoint() pour communiquer avec le HUB.
 """
+import asyncio
 import json
 import sys
 import os
@@ -13,6 +14,175 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
 
 from mcp.types import Tool, TextContent
+
+
+# ============================================================
+# PROFILS D'OUTILS (everyday / support / full)
+# Spec: docs/superpowers/specs/2026-11-04-mcp-profils-design.md §3 (fait foi)
+# ============================================================
+
+DEFAULT_PROFILE = "everyday"
+VALID_PROFILES = ("everyday", "support", "full")
+
+# everyday : observer & communiquer (etat, messages, docs, M2M)
+PROFILE_EVERYDAY_IDS = frozenset({
+    "hub_health",
+    "hub_system_time",
+    "hub_config",
+    "hub_app_list",
+    "hub_app_get",
+    "hub_user_list",
+    "hub_user_get",
+    "hub_auth_me",
+    "hub_message_list",
+    "hub_message_my_list",
+    "hub_message_my_unread_count",
+    "hub_message_read",
+    "hub_message_send",
+    "hub_message_stats",
+    "hub_discover_services",
+    "hub_call_service",
+    "hub_docs_get",
+    "hub_docs_sections",
+    "hub_changelog_get",
+    "hub_changelog_diff",
+    "hub_parc_state",
+})
+
+# support : everyday + diagnostiquer & reparer (audit, backups, registration, atelier, debug auth)
+# Note (C1) : hub_raw_call, hub_backup_restore et hub_atelier_close_all sont
+# reserves au profil full (destructifs / appels bruts) — ils restent dans
+# TOOLS/HANDLERS et sont servis par full via filtrage identite.
+PROFILE_SUPPORT_EXTRA_IDS = frozenset({
+    "hub_admin_ports_status",
+    "hub_app_approve",
+    "hub_app_docker_scan",
+    "hub_app_register",
+    "hub_app_toggle_active",
+    "hub_atelier_list",
+    "hub_audit_error_detail",
+    "hub_audit_errors",
+    "hub_audit_errors_acknowledge",
+    "hub_audit_errors_stats",
+    "hub_audit_logs",
+    "hub_audit_sessions",
+    "hub_audit_sessions_history",
+    "hub_audit_stats",
+    "hub_auth_get_jwks",
+    "hub_auth_token_introspect",
+    "hub_backup_config_get",
+    "hub_backup_config_update",
+    "hub_backup_download",
+    "hub_backup_get_latest",
+    "hub_backup_list",
+    "hub_backup_orphans_list",
+    "hub_backup_stats",
+    "hub_backup_trigger",
+    "hub_message_m2m_send",
+})
+
+
+def resolve_profile(argv=None, environ=None):
+    """Resout le profil MCP : --profile (argv) > HUB_MCP_PROFILE (env) > defaut.
+
+    Leve ValueError (avec la liste des profils valides) si --profile n'a pas
+    de valeur ou si le profil est inconnu.
+    """
+    argv = sys.argv[1:] if argv is None else list(argv)
+    environ = os.environ if environ is None else environ
+    profile = DEFAULT_PROFILE
+    profile_arg_index = None
+    for idx, arg in enumerate(argv):
+        if arg == "--profile":
+            profile_arg_index = idx
+            break
+        if arg.startswith("--profile="):
+            value = arg.split("=", 1)[1]
+            if not value:
+                raise ValueError(
+                    "--profile requiert une valeur. Profils valides: %s" % ", ".join(VALID_PROFILES)
+                )
+            profile = value
+            break
+    if profile_arg_index is not None:
+        if profile_arg_index + 1 >= len(argv) or not argv[profile_arg_index + 1]:
+            raise ValueError(
+                "--profile requiert une valeur. Profils valides: %s" % ", ".join(VALID_PROFILES)
+            )
+        profile = argv[profile_arg_index + 1]
+    elif profile == DEFAULT_PROFILE:
+        env_val = environ.get("HUB_MCP_PROFILE", "")
+        if env_val:
+            profile = env_val
+    if profile not in VALID_PROFILES:
+        raise ValueError(
+            "Profil MCP inconnu: %r. Profils valides: %s" % (profile, ", ".join(VALID_PROFILES))
+        )
+    return profile
+
+
+def filter_tools_by_profile(tools, handlers, profile):
+    """Filtre (tools, handlers) selon le profil. 'full' = tout, sans copie.
+
+    Filtrage en miroir strict : un tool absent de la liste implique son
+    handler absent du dispatch (et reciproquement).
+    """
+    if profile == "full":
+        return tools, handlers
+    if profile == "everyday":
+        allowed = set(PROFILE_EVERYDAY_IDS)
+    elif profile == "support":
+        allowed = set(PROFILE_EVERYDAY_IDS) | set(PROFILE_SUPPORT_EXTRA_IDS)
+    else:
+        raise ValueError(
+            "Profil MCP inconnu: %r. Profils valides: %s" % (profile, ", ".join(VALID_PROFILES))
+        )
+    filtered_tools = [t for t in tools if t.name in allowed]
+    filtered_handlers = {name: h for name, h in handlers.items() if name in allowed}
+    return filtered_tools, filtered_handlers
+
+
+# Marqueur d'origine pose par hub-mcp sur tous ses appels Hub-bound (valeur
+# fixe) : il est emis par hub-mcp uniquement, jamais globalement par le socle
+# (les appels natifs des apps ne doivent jamais etre marques).
+VIA_HEADER = {"X-Hub-Via": "hub-mcp"}
+
+# Sentinelle : distingue « json non fourni » de « json=None » (pas de kwarg
+# json superflu lors de la delegation).
+_UNSET = object()
+
+
+class _ViaHeaderClient:
+    """Proxy mince autour du client Hub resolu : injecte ``X-Hub-Via: hub-mcp``.
+
+    Intercepte ``call_hub_endpoint`` — le canal Hub-bound parametrable utilise
+    par tous les handlers (verifie par grep : aucune autre methode socle
+    Hub-bound a headers parametrables) — et fusionne le marqueur dans les
+    headers ; le marqueur ecrase toute valeur fournie par l'appelant. Tout le
+    reste (attributs, methodes, affectations) est delegue au client tel quel.
+    """
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def call_hub_endpoint(self, path, method="GET", json=_UNSET, headers=None, **kwargs):
+        merged = dict(headers) if headers else {}
+        merged.update(VIA_HEADER)
+        # json n'est transmis que s'il est fourni (sinon on preserve les kwargs
+        # exacts de l'appelant — les clients socle/standalone ont tous un defaut).
+        extra = {} if json is _UNSET else {"json": json}
+        return self._inner.call_hub_endpoint(
+            path, method=method, headers=merged, **extra, **kwargs
+        )
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    def __delattr__(self, name):
+        delattr(object.__getattribute__(self, "_inner"), name)
 
 
 class _LazyHubClient:
@@ -27,6 +197,9 @@ class _LazyHubClient:
        méta-repo POULIDOR — configuré par ``HUB_BASE_URL`` /
        ``HUB_ADMIN_USERNAME`` / ``HUB_ADMIN_PASSWORD``.
 
+    Dans les deux modes, le client resolu est enroule dans ``_ViaHeaderClient``
+    qui marque chaque appel Hub-bound ``X-Hub-Via: hub-mcp``.
+
     Le serveur MCP démarre (et liste ses tools) même si aucun backend n'est
     joignable ; seuls les appels d'outils échouent alors, avec un message clair.
     """
@@ -34,24 +207,30 @@ class _LazyHubClient:
     _client = None
 
     @classmethod
+    def _resolve_raw(cls):
+        """Resout le client brut : backend.hub_client (mode app) sinon standalone."""
+        # 1. Mode app : backend.hub_client (depuis une app HUBapp_TEMPLATE_base)
+        try:
+            from backend.hub_client import hub_client as real
+            return real
+        except Exception:
+            pass
+        # 2. Mode standalone : client HTTP direct (depuis le méta-repo, via env)
+        try:
+            from hub_mcp.standalone_client import StandaloneHubClient
+            return StandaloneHubClient()
+        except Exception as exc2:
+            raise RuntimeError(
+                "hub_mcp: aucun backend utilisable. Soit lancer depuis une app "
+                "HUBapp_TEMPLATE_base (expose `backend.hub_client`), soit définir "
+                "les variables d'env HUB_BASE_URL / HUB_ADMIN_USERNAME / "
+                "HUB_ADMIN_PASSWORD pour le mode standalone (ex: méta-repo, dans .secrets)."
+            ) from exc2
+
+    @classmethod
     def _resolve(cls):
         if cls._client is None:
-            # 1. Mode app : backend.hub_client (depuis une app HUBapp_TEMPLATE_base)
-            try:
-                from backend.hub_client import hub_client as real
-                cls._client = real
-            except Exception:
-                # 2. Mode standalone : client HTTP direct (depuis le méta-repo, via env)
-                try:
-                    from hub_mcp.standalone_client import StandaloneHubClient
-                    cls._client = StandaloneHubClient()
-                except Exception as exc2:
-                    raise RuntimeError(
-                        "hub_mcp: aucun backend utilisable. Soit lancer depuis une app "
-                        "HUBapp_TEMPLATE_base (expose `backend.hub_client`), soit définir "
-                        "les variables d'env HUB_BASE_URL / HUB_ADMIN_USERNAME / "
-                        "HUB_ADMIN_PASSWORD pour le mode standalone (ex: méta-repo, dans .secrets)."
-                    ) from exc2
+            cls._client = _ViaHeaderClient(cls._resolve_raw())
         return cls._client
 
     def __getattr__(self, name):
@@ -72,6 +251,15 @@ hub_client = _LazyHubClient()
 
 TOOLS = [
     # --- Health ---
+    Tool(
+        name="hub_parc_state",
+        description="Etat compact du parc en un appel : sante/version Hub, apps (slug, port, sante, shared), nb users, messages non lus, services partages.",
+        inputSchema={
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    ),
     Tool(
         name="hub_health",
         description="Verifie l'etat de sante du HUB (health check).",
@@ -442,13 +630,84 @@ TOOLS = [
     # --- Admin ---
     Tool(name="hub_admin_settings", description="Lit un parametre du HUB par sa cle (GET /api/settings/{key}). Seule la cle 'account_requests_enabled' est publique ; les autres necessitent un token admin.", inputSchema={"type": "object", "properties": {"key": {"type": "string", "description": "Cle du parametre (ex: account_requests_enabled)"}}, "required": ["key"]}),
     Tool(name="hub_admin_ports_status", description="Statut du pool de ports (admin).", inputSchema={"type": "object", "properties": {}, "required": []}),
+    Tool(name="hub_atelier_list", description="Liste les ateliers actifs du parc (apps en atelier, admin).", inputSchema={"type": "object", "properties": {}, "required": []}),
+    Tool(name="hub_atelier_close_all", description="Ferme tous les ateliers actifs (compose down des projets -ws, admin).", inputSchema={"type": "object", "properties": {}, "required": []}),
 ]
+
+async def _handle_parc_state(args):
+    """Etat compact du parc : agrege les endpoints Hub existants en 1 appel.
+
+    Degradation gracieuse : un endpoint en echec produit des champs null,
+    jamais d'echec global (spec §4).
+    """
+
+    async def safe(coro):
+        try:
+            return await coro
+        except Exception:
+            return None
+
+    health, sys_time, apps, users, unread = await asyncio.gather(
+        safe(hub_client.call_hub_endpoint("/api/health", method="GET")),
+        safe(hub_client.call_hub_endpoint("/api/system/time", method="GET")),
+        safe(hub_client.call_hub_endpoint("/api/apps/", method="GET", params={})),
+        safe(hub_client.call_hub_endpoint("/api/users/", method="GET", params={})),
+        safe(hub_client.call_hub_endpoint("/api/messages/me/unread-count", method="GET")),
+    )
+
+    apps_payload = None
+    if isinstance(apps, list):
+        apps_payload = apps
+    elif isinstance(apps, dict) and isinstance(apps.get("apps"), list):
+        apps_payload = apps["apps"]
+
+    app_entries = None
+    shared_services = None
+    if apps_payload is not None:
+        app_entries = []
+        shared_services = []
+        for app in apps_payload:
+            if not isinstance(app, dict):
+                continue
+            entry = {
+                "slug": app.get("slug"),
+                "name": app.get("name"),
+                # AppResponse n'expose plus port/health (retires du catalogue) :
+                # null documente en v1 (spec §4) ; /api/apps/status (admin-only) en option future.
+                "port": app.get("port"),
+                "healthy": app.get("is_healthy"),
+                "is_shared": app.get("is_shared_service"),
+            }
+            app_entries.append(entry)
+            if entry["is_shared"]:
+                shared_services.append(entry["slug"])
+
+    users_payload = None
+    if isinstance(users, list):
+        users_payload = users
+    elif isinstance(users, dict) and isinstance(users.get("users"), list):
+        users_payload = users["users"]
+
+    return {
+        "hub": {
+            "health": health.get("status") if isinstance(health, dict) else None,
+            "version": health.get("version") if isinstance(health, dict) else None,
+            # Format reel: {"utc_now": ..., "epoch_ms": ...} ; "utc" garde en fallback.
+            "time": (sys_time.get("utc_now") or sys_time.get("utc")) if isinstance(sys_time, dict) else None,
+        },
+        "apps": app_entries,
+        "users_count": len(users_payload) if isinstance(users_payload, list) else None,
+        "unread_messages": unread.get("count") if isinstance(unread, dict) else None,
+        "shared_services": shared_services,
+    }
+
 
 # ============================================================
 # HANDLER DISPATCH
 # ============================================================
 
 HANDLERS = {
+    "hub_parc_state": lambda args: _handle_parc_state(args),
     "hub_health": lambda args: hub_client.call_hub_endpoint("/api/health", method="GET"),
     "hub_config": lambda args: hub_client.call_hub_endpoint("/api/config/hub-host", method="GET"),
     "hub_system_time": lambda args: hub_client.call_hub_endpoint("/api/system/time", method="GET"),
@@ -531,6 +790,8 @@ HANDLERS = {
     # --- Admin ---
     "hub_admin_settings": lambda args: hub_client.call_hub_endpoint(f"/api/settings/{args['key']}", method="GET"),
     "hub_admin_ports_status": lambda args: hub_client.call_hub_endpoint("/api/apps/admin/ports/status", method="GET"),
+    "hub_atelier_list": lambda args: hub_client.call_hub_endpoint("/api/admin/atelier", method="GET"),
+    "hub_atelier_close_all": lambda args: hub_client.call_hub_endpoint("/api/admin/atelier/close-all", method="POST"),
 }
 
 
@@ -618,16 +879,18 @@ async def _handle_user_set_app_roles(args):
 # REGISTRATION
 # ============================================================
 
-def register_all_tools(server):
-    """Enregistre tous les tools et leurs handlers sur le serveur MCP."""
+def register_all_tools(server, profile=DEFAULT_PROFILE):
+    """Enregistre les tools du profil et leurs handlers sur le serveur MCP."""
+
+    tools, handlers = filter_tools_by_profile(TOOLS, HANDLERS, profile)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
-        return TOOLS
+        return tools
 
     @server.call_tool()
     async def call_tool(name: str, arguments: dict) -> list[TextContent]:
-        handler = HANDLERS.get(name)
+        handler = handlers.get(name)
         if handler is None:
             return [TextContent(type="text", text=f"Tool inconnu: {name}")]
 

@@ -1,3 +1,11 @@
+## [0.30.1] - 18 décembre 2026
+
+### 🔗 sync hub-mcp 0.17.0 durci
+
+- `hub_mcp/` resynchronisé depuis hub-mcp 0.17.0 (release publique,
+  durcissement profiles) via `make sync-hub-tooling` (`HUB_MCP_SRC`
+  explicite). Bump patch de traçabilité — aucun changement applicatif.
+
 ## [0.30.0] - 17 décembre 2026
 
 ### ⚡ IA au dépôt — sans court-circuit, échecs visibles, opt-out sans détection

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 POULIDOR Audit & Développement (Valérian Poulidor)
 
 """Client HTTP standalone pour hub-mcp (sans dépendance au ``backend`` d'une app).
@@ -23,6 +23,23 @@ import os
 import threading
 
 import httpx
+
+# Marqueur d'origine pose par hub-mcp (valeur fixe) : il identifie les appels
+# emis par hub-mcp, jamais globalement par le socle (les appels natifs des
+# apps ne doivent jamais etre marques).
+_VIA_HEADER = "X-Hub-Via"
+_VIA_VALUE = "hub-mcp"
+
+
+def _via_headers(extra: dict | None = None) -> dict:
+    """Headers de base + marqueur ``X-Hub-Via: hub-mcp``, fusion avec ``extra``.
+
+    Le marqueur a priorite : il ecrase toute valeur ``X-Hub-Via`` fournie
+    dans ``extra`` (seul hub-mcp emet ce marqueur).
+    """
+    headers = dict(extra) if extra else {}
+    headers[_VIA_HEADER] = _VIA_VALUE
+    return headers
 
 
 class StandaloneHubClient:
@@ -61,6 +78,7 @@ class StandaloneHubClient:
                 "username": self._username,
                 "password": self._password,
             },
+            headers=_via_headers(),
             timeout=10,
         )
         if r.status_code != 200:
@@ -86,7 +104,7 @@ class StandaloneHubClient:
             url = f"{self._base_url}{path}"
             # 2 tentatives max : la 2e après un re-login si 401 (token expiré).
             for attempt in (1, 2):
-                headers = {"Authorization": f"Bearer {self._token}"}
+                headers = _via_headers({"Authorization": f"Bearer {self._token}"})
                 # follow_redirects=True : FastAPI redirige souvent les routes sans
                 # trailing slash (ex: /api/apps → 307 /api/apps/). Sans ça, l'appel
                 # retourne un body vide non-JSON.
@@ -162,7 +180,7 @@ class StandaloneHubClient:
         with self._lock:
             if self._token is None:
                 self._login()
-            headers = {"Authorization": f"Bearer {self._token}"}
+            headers = _via_headers({"Authorization": f"Bearer {self._token}"})
             r = httpx.request(method, full_url, json=json, headers=headers, timeout=30, follow_redirects=True)
             if r.status_code >= 400:
                 raise RuntimeError(
