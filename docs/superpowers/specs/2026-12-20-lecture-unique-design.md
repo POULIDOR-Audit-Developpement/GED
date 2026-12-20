@@ -38,31 +38,42 @@ PAS : `ai_suggestions` continue de stocker la réponse doc-ia **sans le champ
 `text`** (migration 012, `ai.rs` inchangé sur ce point) ; le texte n'est jamais
 exposé par l'API (déjà le cas).
 
-## Décisions structurantes (proposées, à approuver)
+## Décisions structurantes (arbitrées — builder check 2026-12-20 intégré)
 
 1. **pdftotext seul dans `extract`** : le job `extract` n'exécute JAMAIS
    tesseract. `pdftotext` seul (quelques secondes) → texte ≥ 20 car. → chemin
    numérique inchangé (texte local, chaîne actuelle).
 2. **Scan détecté (texte < 20 car.) + IA sollicitable** → **pas d'OCR** :
    `search_status` reste `pending`, la chaîne IA part (classify/meta comme
-   aujourd'hui), et **le premier résultat doc-ia portant `result.text` écrit
-   `text_content` + `search_status='indexed'`** (garde
-   `AND text_content IS NULL` — anti-course entre classify et meta).
-3. **Fallback tesseract** (conservé, mais en filet) :
-   - IA désactivée / opt-out / doc-ia injoignable (wait épuisé) → OCR local
-     immédiat (comportement actuel — les déploiements sans IA restent
-     recherchables) ;
-   - résultat doc-ia sans texte exploitable (< 20 car. aussi) → OCR local à
-     ce moment (une seule tentative).
-4. **Pivot (PDF corrompu)** : inchangé dans son déclenchement ; **en plus**,
-   le texte doc-ia alimente désormais `text_content` (documents corrompus
-   cherchables si doc-ia les lit).
-5. **`identity` et `sync` suivent le texte** : enfilés par extract quand le
-   texte local est écrit (chemin numérique), et par le job qui vient d'écrire
-   le texte doc-ia (classify/meta) sinon — identity exige `text_content`
-   (`identity.rs:235`), sync indexe le texte : les deux doivent venir APRÈS
-   l'écriture du texte. `notify` (phase 2) : enfilage inchangé (par méta) —
-   le payload porte l'identité telle que connue (déjà documenté).
+   aujourd'hui), et **chaque résultat doc-ia portant un texte exploitable
+   écrit `text_content` + `search_status='indexed'` INDÉPENDAMMENT du succès
+   des écritures type/métadonnées** (garde `AND text_content IS NULL` —
+   anti-course entre classify et meta). Justification : classify avec code
+   hors catalogue ou meta sans champ writable ne doivent PAS priver le
+   document de recherchabilité (le texte est du contenu documentaire, pas une
+   « analyse » — l'écriture est gardée et sûre pour la relance manuelle).
+3. **Fallback tesseract** (conservé, en filet) :
+   - **Sonde RAPIDE à l'extract** (1 probe `get_models` timeout 2 s, PAS la
+     patience complète — builder check Q1 : évite « attente 60-180 s + OCR »
+     pire qu'aujourd'hui) : probe KO → OCR immédiat (comportement actuel,
+     ~60 s) ; probe OK → chemin IA (pending), et si doc-ia tombe ENTRE la
+     sonde et le job (race rare), le job IA déclenche le fallback OCR après
+     épuisement du `wait_for_docia` — via un **helper partagé côté worker**
+     (`ocr_fallback_and_finalize`) qui garde la propriété des écritures
+     texte (extraction.rs fournit `ocr_fallback`, worker l'appelle) ;
+   - résultat doc-ia sans texte exploitable (< 20 car.) → OCR local une fois ;
+   - **terminal en double défaillance** (Q3) : scan + doc-ia muet + OCR
+     fallback en échec → `search_status='failed'` + `sync` enfilé
+     (retrouvable par titre) — `'pending'` n'est JAMAIS un état terminal ;
+   - IA désactivée / opt-out → OCR immédiat (comportement actuel).
+4. **Pivot (PDF corrompu)** : inchangé — pdftotext a déjà échoué (pas
+   d'OCR tenté sur un PDF non parseable, Q4) ; IA ON → doc-ia (et son texte
+   alimente `text_content`, documents corrompus cherchables si doc-ia les
+   lit) ; IA OFF → `'failed'` + sync par titre (statu quo).
+5. **`image/*` suit le chemin scan** (Q5 — scan-like par nature, sans
+   seuil) : IA ON → doc-ia seul (pending → texte doc-ia) ; IA OFF →
+   tesseract direct (aujourd'hui). `ExtractOutcome` gagne une variante
+   `Scan` portant la décision au worker (pdftotext < seuil OU mime image).
 6. **Relance manuelle** (`classify`/`meta` via POST /analyze) : les mêmes
    écritures gardées `AND text_content IS NULL` s'appliquent — un réindex
    manuel sur un document déjà indexé ne réécrit pas le texte.
