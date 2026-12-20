@@ -382,6 +382,24 @@ pub async fn mount_hub_m2m_services(server: &MockServer, services: &[(&str, &str
     mount_hub_discovery(server, list).await;
 }
 
+/// PDF valide SANS couche texte (page avec un seul tracé vectoriel) —
+/// pdftotext exit 0 avec < 20 caractères = « scan détecté » (lecture
+/// unique T1). Validé hôte 2026-12-20 (pdftotext renvoie ~1 caractère).
+pub fn scan_pdf() -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    out.extend_from_slice(
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+          2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+          3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >> endobj\n\
+          4 0 obj << /Length 30 >> stream\n\
+          1 w 10 10 m 100 100 l S\n\
+          endstream endobj\n\
+          trailer << /Root 1 0 R /Size 5 >>\n\
+          %%EOF\n",
+    );
+    out
+}
+
 /// Core du stub Hub : register (credentials factices) + token M2M.
 async fn mount_hub_core(server: &MockServer) {
     Mock::given(method("POST"))

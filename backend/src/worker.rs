@@ -63,7 +63,10 @@ use hub_client::state::AppState;
 use sqlx::Connection;
 
 use crate::ai;
-use crate::extraction::{extract_text, truncate_text, ExtractOutcome};
+use crate::docia;
+use crate::extraction::{
+    extract_text, ocr_fallback, truncate_text, ExtractOutcome, SCAN_TEXT_THRESHOLD,
+};
 use crate::identity;
 use crate::meili::MeiliClient;
 use crate::routes::documents::{meili_doc_json, DocumentRow, SELECT_DOCUMENT};
@@ -671,6 +674,84 @@ async fn enqueue_notify_if_due(state: &Arc<AppState>, document_id: &str) {
     }
 }
 
+/// Chaîne « texte indexé » — extraite du bras `Text` historique
+/// (lecture unique T1 : partagée entre le texte local et le texte du
+/// fallback OCR) : écriture `text_content`/`indexed`, chaîne IA
+/// classify→meta, callback app déposante (branches sans méta), job
+/// `identity`, `complete`, enqueue `sync`. Toute panne DB → `fail_job`
+/// retryable (le worker ne rate jamais).
+#[allow(clippy::too_many_arguments)]
+async fn finalize_indexed_text(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    document_id: &str,
+    job_id: &str,
+    attempts: i32,
+    text: &str,
+    type_id: Option<&str>,
+    had_text: Option<&str>,
+    ai_opt_out: bool,
+) {
+    let indexed = sqlx::query(
+        "UPDATE documents SET text_content = $2, search_status='indexed' WHERE id = $1",
+    )
+    .bind(document_id)
+    .bind(text)
+    .execute(&state.pool)
+    .await;
+    if let Err(err) = indexed {
+        fail_job(
+            &state.pool,
+            job_id,
+            document_id,
+            attempts,
+            &format!("écriture text_content : {err}"),
+            true,
+        )
+        .await;
+        return;
+    }
+    let meta_enqueued = run_classify_and_meta(
+        state,
+        ged,
+        document_id,
+        type_id.is_some(),
+        had_text.is_some(),
+        ai_opt_out,
+    )
+    .await;
+    if had_text.is_none() && !meta_enqueued {
+        enqueue_notify_if_due(state, document_id).await;
+    }
+    if ged.ged_identity_match && !ai_opt_out && had_text.is_none() {
+        let identity_job_id = uuid::Uuid::new_v4().to_string();
+        if let Err(err) =
+            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')")
+                .bind(&identity_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+        {
+            error!("❌ Enqueue job identity ({document_id}) : {err}");
+        }
+    }
+    let _ = complete_job(&state.pool, job_id).await;
+    let sync_job_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) =
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+            .bind(&sync_job_id)
+            .bind(document_id)
+            .execute(&state.pool)
+            .await
+    {
+        error!("❌ Enqueue job sync ({document_id}) : {err}");
+    }
+    info!(
+        "📄 Document {document_id} indexé ({} octets de texte extrait)",
+        text.len()
+    );
+}
+
 /// Job `extract` : résout le fichier (`UPLOADS_DIR` + `stored_path` —
 /// JAMAIS reconstruit autrement), extraction embarquée, écriture de
 /// `text_content` + `search_status`. Erreur → [`fail_job`] (retry puis
@@ -712,92 +793,158 @@ async fn process_extract(
 
     let full = StdPath::new(&state.cfg.uploads_dir).join(&stored_path);
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+    // Lecture unique (design 2026-12-20-lecture-unique) : pdftotext SEUL
+    // ici ; `Scan` (scan détecté ou image) → arm dédiée ci-dessous (sonde
+    // doc-ia / OCR fallback), `Err` → pivot, `Text`/`Skipped` → chemins
+    // historiques.
     match extract_text(&full, mime, ged).await {
         Ok(ExtractOutcome::Text(text)) => {
-            let indexed = sqlx::query(
-                "UPDATE documents SET text_content = $2, search_status='indexed' WHERE id = $1",
-            )
-            .bind(document_id)
-            .bind(&text)
-            .execute(&state.pool)
-            .await;
-            if let Err(err) = indexed {
-                fail_job(
-                    &state.pool,
-                    job_id,
-                    document_id,
-                    attempts,
-                    &format!("écriture text_content : {err}"),
-                    true,
-                )
-                .await;
-                return;
-            }
-            // Chaîne IA classification→meta — helper partagé avec le chemin
-            // d'échec d'extraction (design 2026-12-17 : le pivot fait ce
-            // que faisait le chemin succès). `text_content.is_some()` =
-            // garde « première extraction » (réindex PUT jamais re-classé).
-            // Classification v1 : première extraction (text_content NULL
-            // AVANT extraction — un réindex PUT n'est JAMAIS re-classé) +
-            // document sans type. Best-effort : le résultat booléen est
-            // ignoré — l'IA ne fait jamais échouer l'ingestion, et le job
-            // `sync` enqueue plus bas indexera le type appliqué (une seule
-            // passe Meili).
-            let meta_enqueued = run_classify_and_meta(
+            finalize_indexed_text(
                 state,
                 ged,
                 document_id,
-                type_id.is_some(),
-                text_content.is_some(),
+                job_id,
+                attempts,
+                &text,
+                type_id.as_deref(),
+                text_content.as_deref(),
                 ai_opt_out,
             )
             .await;
-            // Phase 2 (design 2026-12-20) : branche SANS méta → c'est
-            // `extract` qui enfile le callback de l'app déposante (garde
-            // première extraction : un réindex n'attend aucun callback).
-            if text_content.is_none() && !meta_enqueued {
-                enqueue_notify_if_due(state, document_id).await;
-            }
-            // Job `identity` (Task 2, design 2026-12-02) : rattachement IA
-            // aux identités locales — indépendant de GED_AI_ENABLED (la
-            // détection locale ne dépend pas de doc-ia ; le job se
-            // re-protège lui-même : Skipped si ext_id déjà posé). PREMIÈRE
-            // extraction uniquement : un réindex PUT (text_content déjà
-            // présent) n'enfile PAS — l'identité d'un document rattaché ou
-            // suggéré n'est jamais revue à l'aveugle. Best-effort (INSERT
-            // loggé — une panne DB ici ne touche pas le résultat extract).
-            if ged.ged_identity_match && !ai_opt_out && text_content.is_none() {
-                let identity_job_id = uuid::Uuid::new_v4().to_string();
-                if let Err(err) = sqlx::query(
-                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+        }
+        Ok(ExtractOutcome::Scan) => {
+            // Lecture unique T2 (revue C1/I4) : le chemin IA-pending est
+            // réservé à la PREMIÈRE extraction (text_content IS NULL). Un
+            // RÉINDEX d'un scan (texte déjà présent) → OCR immédiat + miroir
+            // historique (finalize tel quel : texte ET sync — l'objectif du
+            // réindex est de re-pusher l'état dans Meili), sans notify ni
+            // re-pending. Sonde RAPIDE doc-ia (2 s, PAS la patience).
+            let sollicitable = ged.ged_ai_enabled && !ai_opt_out;
+            let probe_ok = sollicitable
+                && text_content.is_none()
+                && docia::get_models_with_timeout(state, Duration::from_secs(2))
+                    .await
+                    .is_some();
+            if probe_ok {
+                // Chemin IA pending (première extraction) : PAS d'OCR ici,
+                // PAS d'identity/sync — le texte viendra des appels
+                // classify/meta (T3 : capture_docia_text écrit + enfile
+                // identity/sync). `notify` partira de `meta` à sa
+                // complétion (phase 2). search_status reste `pending`.
+                let meta_enqueued = run_classify_and_meta(
+                    state,
+                    ged,
+                    document_id,
+                    type_id.is_some(),
+                    text_content.is_some(),
+                    ai_opt_out,
                 )
-                .bind(&identity_job_id)
-                .bind(document_id)
-                .execute(&state.pool)
-                .await
-                {
-                    error!("❌ Enqueue job identity ({document_id}) : {err}");
+                .await;
+                if text_content.is_none() && !meta_enqueued {
+                    enqueue_notify_if_due(state, document_id).await;
                 }
+                let _ = complete_job(&state.pool, job_id).await;
+                warn!(
+                    "📄 Document {document_id} : scan détecté — texte en attente doc-ia (chemin IA pending)"
+                );
+                return;
             }
-            let _ = complete_job(&state.pool, job_id).await;
-            // Enqueue du sync Meilisearch (Task 7, ruling 1 : l'INSERT est
-            // ajouté EN FIN d'extraction réussie, indexed comme skipped) —
-            // le texte est déjà en base (source de vérité) : une panne
-            // Meili ne fait que retarder le push (retry/backoff du sync).
-            let sync_job_id = uuid::Uuid::new_v4().to_string();
-            if let Err(err) =
-                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+            // OCR immédiat (IA off, opt-out, doc-ia muet à la sonde, OU
+            // réindex) — miroir historique : TOUT texte OCR accepté tel
+            // quel ; sur première extraction, OCR vide/échec → TERMINAL
+            // `failed` + sync + notify (`pending` jamais terminal) ; sur
+            // réindex, échec subprocess → job complété tel quel sans
+            // toucher le statut (le texte/index existants restent, I5).
+            match ocr_fallback(&full, mime, ged).await {
+                Ok(text) if !text.trim().is_empty() || text_content.is_some() => {
+                    finalize_indexed_text(
+                        state,
+                        ged,
+                        document_id,
+                        job_id,
+                        attempts,
+                        &text,
+                        type_id.as_deref(),
+                        text_content.as_deref(),
+                        ai_opt_out,
+                    )
+                    .await;
+                }
+                Ok(_) => {
+                    if let Err(db_err) =
+                        sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                            .bind(document_id)
+                            .execute(&state.pool)
+                            .await
+                    {
+                        error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+                    }
+                    let _ = complete_job(&state.pool, job_id).await;
+                    let sync_job_id = uuid::Uuid::new_v4().to_string();
+                    if let Err(err) = sqlx::query(
+                        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                    )
                     .bind(&sync_job_id)
                     .bind(document_id)
                     .execute(&state.pool)
                     .await
-            {
-                error!("❌ Enqueue job sync ({document_id}) : {err}");
+                    {
+                        error!("❌ Enqueue job sync ({document_id}) : {err}");
+                    }
+                    if text_content.is_none() {
+                        enqueue_notify_if_due(state, document_id).await;
+                    }
+                    warn!(
+                        "⚠️ Document {document_id} : OCR fallback sans texte exploitable — terminal failed"
+                    );
+                }
+                Err(ocr_err) => {
+                    if text_content.is_some() {
+                        // Réindex : le texte/l'index existants restent la
+                        // source de vérité — on complète sans dégrader (I5).
+                        let _ = complete_job(&state.pool, job_id).await;
+                        let sync_job_id = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = sqlx::query(
+                            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                        )
+                        .bind(&sync_job_id)
+                        .bind(document_id)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            error!("❌ Enqueue job sync ({document_id}) : {err}");
+                        }
+                        warn!(
+                            "⚠️ Document {document_id} : OCR fallback en échec sur réindex ({ocr_err}) — état existant conservé"
+                        );
+                    } else {
+                        if let Err(db_err) =
+                            sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                                .bind(document_id)
+                                .execute(&state.pool)
+                                .await
+                        {
+                            error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+                        }
+                        let _ = complete_job(&state.pool, job_id).await;
+                        let sync_job_id = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = sqlx::query(
+                            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                        )
+                        .bind(&sync_job_id)
+                        .bind(document_id)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            error!("❌ Enqueue job sync ({document_id}) : {err}");
+                        }
+                        enqueue_notify_if_due(state, document_id).await;
+                        warn!(
+                            "⚠️ Document {document_id} : OCR fallback sans texte exploitable — terminal failed"
+                        );
+                    }
+                }
             }
-            info!(
-                "📄 Document {document_id} indexé ({} octets de texte extrait)",
-                text.len()
-            );
         }
         Ok(ExtractOutcome::Skipped) => {
             // Mime non extractible : PAS une erreur — `skipped` est un état
@@ -897,6 +1044,202 @@ async fn process_extract(
             {
                 error!("❌ Enqueue job sync ({document_id}) : {err}");
             }
+        }
+    }
+}
+
+/// Phase 3 (lecture unique) : écrit le texte doc-ia — garde
+/// `text_content IS NULL` (le premier résultat qui écrit gagne :
+/// classification puis méta) + `search_status='indexed'`, puis enfile
+/// `identity` (scan local sur le texte doc-ia) + `sync` (indexer le
+/// texte). `false` si texte trop court (< [`SCAN_TEXT_THRESHOLD`]) ou déjà
+/// écrit. Jamais d'échec propagé (best-effort, miroir phases 1-2).
+pub async fn capture_docia_text(state: &AppState, document_id: &str, text: &str) -> bool {
+    if text.trim().chars().count() < SCAN_TEXT_THRESHOLD {
+        return false;
+    }
+    let updated = sqlx::query(
+        "UPDATE documents SET text_content = $2, search_status='indexed' \
+         WHERE id = $1 AND text_content IS NULL",
+    )
+    .bind(document_id)
+    .bind(text)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(res) if res.rows_affected() == 1 => {
+            let identity_pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'identity' \
+                 AND state IN ('pending','running')",
+            )
+            .bind(document_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
+            if identity_pending == 0 {
+                let identity_job_id = uuid::Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+                )
+                .bind(&identity_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+                {
+                    error!("❌ Enqueue job identity ({document_id}) : {err}");
+                }
+            }
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            true
+        }
+        Ok(_) => false, // texte déjà écrit (classify puis méta : le premier gagne)
+        Err(err) => {
+            error!("❌ Écriture text_content doc-ia ({document_id}) : {err}");
+            false
+        }
+    }
+}
+
+/// Phase 3 (lecture unique) : le texte est-il déjà renseigné ? — distingue
+/// capture-false « déjà écrit par un chemin concurrent » (pas de fallback)
+/// de capture-false « texte doc-ia absent/court » (fallback OCR une fois).
+pub async fn text_content_present(pool: &sqlx::PgPool, document_id: &str) -> bool {
+    let (text,): (Option<String>,) =
+        sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or((None,));
+    text.is_some()
+}
+
+/// Phase 3 (lecture unique) : fallback OCR — UNE tentative, puis la même
+/// finalisation que [`capture_docia_text`] (texte accepté tel quel, miroir
+/// historique T1). `false` = OCR en échec → l'appelant pose
+/// `search_status='failed'` + sync (terminal, `pending` jamais terminal).
+async fn write_text_indexed(pool: &sqlx::PgPool, document_id: &str, text: &str) -> bool {
+    let updated = sqlx::query(
+        "UPDATE documents SET text_content = $2, search_status='indexed' \
+         WHERE id = $1 AND text_content IS NULL",
+    )
+    .bind(document_id)
+    .bind(text)
+    .execute(pool)
+    .await;
+    match updated {
+        Ok(res) if res.rows_affected() == 1 => {
+            // Garde sur TOUS les états : l'identité n'est jamais revue à
+            // l'aveugle (règle métier phase 1).
+            let identity_any: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE document_id = $1 \
+                 AND job_type = 'identity'",
+            )
+            .bind(document_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(0);
+            if identity_any == 0 {
+                let identity_job_id = uuid::Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+                )
+                .bind(&identity_job_id)
+                .bind(document_id)
+                .execute(pool)
+                .await
+                {
+                    error!("❌ Enqueue job identity ({document_id}) : {err}");
+                }
+            }
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            info!(
+                "📄 Document {document_id} : fallback OCR écrit ({} car.)",
+                text.trim().chars().count()
+            );
+            true
+        }
+        Ok(_) => true, // écrit par un chemin concurrent — ok
+        Err(err) => {
+            error!("❌ Écriture text_content fallback OCR ({document_id}) : {err}");
+            false
+        }
+    }
+}
+
+async fn mark_failed_with_sync(pool: &sqlx::PgPool, document_id: &str, reason: &str) {
+    if let Err(db_err) = sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+        .bind(document_id)
+        .execute(pool)
+        .await
+    {
+        error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+    }
+    let sync_job_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) =
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+            .bind(&sync_job_id)
+            .bind(document_id)
+            .execute(pool)
+            .await
+    {
+        error!("❌ Enqueue job sync ({document_id}) : {err}");
+    }
+    warn!("⚠️ Document {document_id} : {reason} — terminal failed");
+}
+
+pub async fn fallback_ocr_if_needed(
+    state: &AppState,
+    ged: &GedSettings,
+    document_id: &str,
+    full: &StdPath,
+    mime: &str,
+) {
+    // Gate (revue I3) : un document déjà indexé (PDF numérique extrait,
+    // capture doc-ia concurrente) ne déclenche JAMAIS d'OCR ni de
+    // dégradation — le fallback ne sert que les textes manquants.
+    if text_content_present(&state.pool, document_id).await {
+        return;
+    }
+    match crate::extraction::ocr_fallback(full, mime, ged).await {
+        // Miroir T1 : le texte OCR est accepté tel quel (même court).
+        Ok(text) if !text.trim().is_empty() => {
+            write_text_indexed(&state.pool, document_id, &text).await;
+        }
+        // OCR vide : terminal `failed` (Review Focus 4 — `pending` jamais
+        // terminal, et pas d'« indexed » sans texte).
+        Ok(_) => {
+            mark_failed_with_sync(
+                &state.pool,
+                document_id,
+                "OCR fallback sans texte exploitable",
+            )
+            .await;
+        }
+        Err(ocr_err) => {
+            mark_failed_with_sync(
+                &state.pool,
+                document_id,
+                &format!("OCR fallback en échec ({ocr_err})"),
+            )
+            .await;
         }
     }
 }

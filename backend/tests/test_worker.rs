@@ -1149,6 +1149,9 @@ async fn extraction_reads_pdf_text() {
         ExtractOutcome::Skipped => {
             panic!("un PDF textuel (> 20 caractères) ne doit pas être Skipped")
         }
+        ExtractOutcome::Scan => {
+            panic!("un PDF textuel (> 20 caractères) ne doit pas être Scan")
+        }
     }
     ctx.teardown().await;
 }

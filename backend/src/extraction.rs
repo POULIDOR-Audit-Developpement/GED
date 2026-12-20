@@ -29,27 +29,36 @@ use crate::settings::GedSettings;
 /// Timeout d'UN subprocess d'extraction (30 s, spec v2 §6).
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Seuil « PDF natif vs scan » : texte trim en-deçà → tentative d'OCR.
-const SCAN_TEXT_THRESHOLD: usize = 20;
+pub const SCAN_TEXT_THRESHOLD: usize = 20;
 
-/// Résultat d'extraction : texte (PDF natif ou scan OCR) ou mime non
-/// extractible.
+/// Résultat d'extraction « lecture unique » (design 2026-12-20-lecture-
+/// unique) : `Text` = texte local obtenu (PDF numérique) ; `Scan` = document
+/// scan-like (pdftotext < seuil, ou `image/*`) → le texte attend viendra de
+/// doc-ia (vision) si l'IA est sollicitable, sinon fallback OCR côté
+/// worker/jobs IA ; `Skipped` = mime non extractible.
 #[derive(Debug)]
 pub enum ExtractOutcome {
     Text(String),
+    Scan,
     Skipped,
 }
 
-/// Extrait le texte d'un document stocké — jamais d'erreur de panic : tout
-/// incident (binaire absent, fichier illisible, timeout, code non nul)
-/// remonte en `Err(String)` et le worker en fait un retry.
+/// Extrait le texte d'un document stocké — lecture unique : JAMAIS de
+/// tesseract ici. PDF → `pdftotext` seul (≥ [`SCAN_TEXT_THRESHOLD`] car. =
+/// `Text`, en-deçà = `Scan`) ; `image/*` → `Scan` (scan-like par nature) ;
+/// autres mimes → `Skipped`. Tout incident (binaire absent, fichier
+/// illisible, timeout, code non nul) remonte en `Err(String)`.
 pub async fn extract_text(
     path: &Path,
     mime: &str,
     settings: &GedSettings,
 ) -> Result<ExtractOutcome, String> {
-    let text = match mime {
+    match mime {
         "application/pdf" => {
             // PDF natif : pdftotext écrit le texte sur stdout (`-`).
+            // PLUS AUCUN OCR ici (lecture unique) : en-deçà du seuil =
+            // scan → le texte viendra de doc-ia, ou fallback
+            // [`ocr_fallback`] côté worker/jobs IA.
             let direct = run_capture({
                 let mut command = tokio::process::Command::new("pdftotext");
                 command.arg("-enc").arg("UTF-8").arg(path).arg("-");
@@ -57,14 +66,37 @@ pub async fn extract_text(
             })
             .await?;
             if direct.trim().chars().count() < SCAN_TEXT_THRESHOLD {
-                // Heuristique scan : (presque) pas de couche texte → OCR.
-                ocr_pdf(path, settings).await?
+                Ok(ExtractOutcome::Scan)
             } else {
-                direct
+                Ok(ExtractOutcome::Text(
+                    truncate_text(&direct, settings.ged_text_max_bytes).to_string(),
+                ))
             }
         }
         image if image.starts_with("image/") => {
-            // Image : tesseract direct sur le fichier.
+            // Image : scan-like par nature — texte doc-ia (vision) ou
+            // fallback OCR [`ocr_fallback`]. Jamais de tesseract direct ici.
+            let _ = settings;
+            Ok(ExtractOutcome::Scan)
+        }
+        // Office, archives, vidéos… : pas d'extraction v2.
+        _ => Ok(ExtractOutcome::Skipped),
+    }
+}
+
+/// Fallback OCR (lecture unique — design 2026-12-20) : l'OCR historique
+/// (pdftoppm rasterise à `ged_ocr_dpi` puis tesseract page par page avec la
+/// langue `ged_ocr_lang`, sorties concaténées ; tesseract direct pour les
+/// `image/*`), appelé UNIQUEMENT par le worker / les jobs IA quand doc-ia
+/// ne fournit pas de texte (IA off, opt-out, service muet, texte vide).
+pub async fn ocr_fallback(
+    path: &Path,
+    mime: &str,
+    settings: &GedSettings,
+) -> Result<String, String> {
+    let text = match mime {
+        "application/pdf" => ocr_pdf(path, settings).await?,
+        image if image.starts_with("image/") => {
             run_capture({
                 let mut command = tokio::process::Command::new("tesseract");
                 command
@@ -76,12 +108,9 @@ pub async fn extract_text(
             })
             .await?
         }
-        // Office, archives, vidéos… : pas d'extraction v2.
-        _ => return Ok(ExtractOutcome::Skipped),
+        _ => return Err(format!("mime {mime} : pas d'OCR applicable")),
     };
-    Ok(ExtractOutcome::Text(
-        truncate_text(&text, settings.ged_text_max_bytes).to_string(),
-    ))
+    Ok(truncate_text(&text, settings.ged_text_max_bytes).to_string())
 }
 
 /// OCR d'un PDF « scan » : rasterisation `pdftoppm -r {dpi} -png` dans un
