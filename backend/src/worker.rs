@@ -542,6 +542,7 @@ async fn process_job(
         "extract" => process_extract(state, ged, job_id, document_id, attempts).await,
         "sync" => process_sync(state, ged, job_id, document_id, attempts).await,
         "classify" => process_classify(state, ged, job_id, document_id).await,
+        "notify" => process_notify(state, ged, job_id, document_id).await,
         "identity" => {
             // Job `identity` (Task 2, design 2026-12-02-ged-identites-locales)
             // : best-effort — le résultat est ignoré, la détection ne fait
@@ -951,6 +952,181 @@ async fn process_classify(
         info!("🤖 Classification manuelle réussie pour {document_id} — méta + sync planifiés");
     }
     let _ = complete_job(&state.pool, job_id).await;
+}
+
+/// Job `notify` (Phase 2, design 2026-12-20-ged-phase2) — callback des
+/// résultats IA vers l'app déposante : résout `source_app` par découverte
+/// Hub puis ENFILE l'envoi dans l'OUTBOX GARANTIE (`POST
+/// /api/m2m/ged-results`, auth M2M régénérée à la livraison, 10 retries
+/// backoff 30·2ⁿ — la garantie de livraison vit dans l'outbox, le job est
+/// terminé dès l'enfilement). `ai_notified` trace le point de bascule.
+/// Gardes : sans `source_app` ou auto-dépôt → job terminé sans rien.
+/// App absente de la découverte → retry (fail_job retryable, comme
+/// extract). Best-effort total : jamais d'échec d'ingestion/worker.
+async fn process_notify(
+    state: &Arc<AppState>,
+    ged: &Arc<GedSettings>,
+    job_id: &str,
+    document_id: &str,
+) {
+    let attempts = 0; // le job notify n'est jamais retryé côté ged-am : les retries vivent dans l'outbox
+    let row = match sqlx::query_as::<_, DocumentRow>(&format!(
+        "{SELECT_DOCUMENT} WHERE d.id = $1 AND d.deleted_at IS NULL"
+    ))
+    .bind(document_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            warn!("⚠️ Job {job_id} : document {document_id} introuvable — job terminé");
+            let _ = complete_job(&state.pool, job_id).await;
+            return;
+        }
+        Err(err) => {
+            fail_job(
+                &state.pool,
+                job_id,
+                document_id,
+                attempts,
+                &format!("lecture document : {err}"),
+                false,
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(slug) = row.source_app else {
+        // Dépôt humain / app sans header : rien à notifier (le job ne
+        // devrait pas exister — garde ceinture + bretelles).
+        let _ = complete_job(&state.pool, job_id).await;
+        return;
+    };
+    if slug == state.cfg.app_slug {
+        let _ = complete_job(&state.pool, job_id).await;
+        return;
+    }
+
+    // Statut : opt-out / IA désactivée → skipped (aucun traitement IA
+    // demandé, même si le document est typé manuellement) ; type présent →
+    // done ; dernier event IA en échec → failed ; mime sans extraction →
+    // no_ai ; sinon failed.
+    let dernier_event: Option<String> = sqlx::query_scalar(
+        "SELECT event FROM ( \
+           SELECT DISTINCT ON (document_id) document_id, event \
+           FROM ai_events WHERE document_id = $1 \
+           ORDER BY document_id, created_at DESC, id DESC \
+         ) latest",
+    )
+    .bind(document_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten();
+    let status = if row.ai_opt_out || !ged.ged_ai_enabled {
+        "skipped"
+    } else if row.type_id.is_some() {
+        "done"
+    } else if matches!(
+        dernier_event.as_deref(),
+        Some("meta_failed") | Some("classify_failed")
+    ) {
+        "failed"
+    } else if row.search_status == "skipped" {
+        "no_ai"
+    } else {
+        "failed"
+    };
+
+    // Résolution de l'app déposante (découverte Hub, cache 60 s + force).
+    let service = match state.m2m.get_service_by_slug(&slug).await {
+        Some(service) => Some(service),
+        None => state
+            .m2m
+            .discover_force()
+            .await
+            .into_iter()
+            .find(|service| service.slug == slug),
+    };
+    let Some(service) = service else {
+        fail_job(
+            &state.pool,
+            job_id,
+            document_id,
+            attempts,
+            &format!("app déposante '{slug}' introuvable dans la découverte Hub"),
+            false,
+        )
+        .await;
+        return;
+    };
+
+    // Callback résolu → outbox garantie (l'URL est résolue MAINTENANT ; le
+    // token M2M est régénéré à la LIVRAISON par l'AuthProvider).
+    use hub_client::m2m::GuaranteeSink;
+    let url = format!(
+        "{}/api/m2m/ged-results",
+        service.api_url.trim_end_matches('/')
+    );
+    let payload = json!({
+        "ged_document_id": document_id,
+        "titre": row.titre,
+        "filename": row.filename,
+        "source_app": slug,
+        "status": status,
+        "type": row.type_id.as_ref().map(|id| json!({
+            "id": id,
+            "code": row.type_code,
+            "libelle": row.type_libelle,
+            "ai_suggested": row.ai_suggested,
+        })),
+        "metadata": row.metadata,
+        "ai_meta_keys": row.ai_meta_keys,
+        "ai_meta_suggested": row.ai_meta_suggested,
+        "identity": row.ext_id.as_ref().map(|id| json!({
+            "kind": row.ext_kind,
+            "id": id,
+            "nom": row.ext_nom,
+            "prenom": row.ext_prenom,
+        })),
+        "search_status": row.search_status,
+        "created_at": row.created_at.to_rfc3339(),
+        "processed_at": chrono::Utc::now().to_rfc3339(),
+    });
+    let enqueued = state
+        .outbox
+        .enqueue(
+            url,
+            "POST".to_string(),
+            Some(json!({})),
+            Some(payload),
+            Some(slug.clone()),
+            Some(json!({"type": "m2m", "slug": slug})),
+            10,
+        )
+        .await;
+    if enqueued == 0 {
+        fail_job(
+            &state.pool,
+            job_id,
+            document_id,
+            attempts,
+            "échec d'écriture outbox (callback non enfilé)",
+            false,
+        )
+        .await;
+        return;
+    }
+    let type_code = row.type_code.clone();
+    ai::record_event(
+        &state.pool,
+        document_id,
+        "ai_notified",
+        type_code.as_deref(),
+    )
+    .await;
+    let _ = complete_job(&state.pool, job_id).await;
+    info!("📤 Callback résultats IA enfilé vers '{slug}' ({document_id}, {status})");
 }
 
 /// Job `sync` (Task 7) : push du document vers Meilisearch — UNE ligne SQL

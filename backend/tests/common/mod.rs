@@ -350,18 +350,36 @@ pub async fn mount_hub_m2m(server: &MockServer, ft_uri: Option<&str>, pm: Option
 /// (v0.4 bascule doc-ia : `mount_hub_m2m_service(&hub, "doc-ia", "Doc IA",
 /// &uri)`). Auto-suffisant : registre + token + discovery du seul service.
 pub async fn mount_hub_m2m_service(server: &MockServer, slug: &str, name: &str, service_uri: &str) {
+    mount_hub_discovery(server, vec![service_entry(slug, name, service_uri)]).await;
+}
+
+/// Entrée de découverte (slug/name/api_url/is_shared/is_healthy).
+fn service_entry(slug: &str, name: &str, service_uri: &str) -> Value {
+    json!({
+        "slug": slug,
+        "name": name,
+        "api_url": service_uri,
+        "is_shared": true,
+        "is_healthy": true,
+    })
+}
+
+/// Discovery avec PLUSIEURS services partagés en UNE réponse (phase 2 :
+/// doc-ia + app déposante `inv-si` dans le même Hub simulé — deux appels
+/// de `mount_hub_m2m_service` créeraient deux mocks discovery concurrents,
+/// le premier monté gagnant).
+pub async fn mount_hub_discovery(server: &MockServer, services: Vec<Value>) {
     mount_hub_core(server).await;
-    mount_discovery(
-        server,
-        vec![json!({
-            "slug": slug,
-            "name": name,
-            "api_url": service_uri,
-            "is_shared": true,
-            "is_healthy": true,
-        })],
-    )
-    .await;
+    mount_discovery(server, services).await;
+}
+
+/// Variante directe multi-services (tuples slug/name/api_url).
+pub async fn mount_hub_m2m_services(server: &MockServer, services: &[(&str, &str, &str)]) {
+    let list: Vec<Value> = services
+        .iter()
+        .map(|(slug, name, uri)| service_entry(slug, name, uri))
+        .collect();
+    mount_hub_discovery(server, list).await;
 }
 
 /// Core du stub Hub : register (credentials factices) + token M2M.
