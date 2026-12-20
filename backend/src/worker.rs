@@ -63,6 +63,7 @@ use hub_client::state::AppState;
 use sqlx::Connection;
 
 use crate::ai;
+use crate::docia;
 use crate::extraction::{
     extract_text, ocr_fallback, truncate_text, ExtractOutcome, SCAN_TEXT_THRESHOLD,
 };
@@ -792,27 +793,11 @@ async fn process_extract(
 
     let full = StdPath::new(&state.cfg.uploads_dir).join(&stored_path);
     let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
-    // Lecture unique (T1, design 2026-12-20-lecture-unique) : `Scan` =
-    // OCR immédiat ICI (comportement historique conservé — T2 basculera
-    // vers la sonde doc-ia / chemin pending).
-    let outcome = match extract_text(&full, mime, ged).await {
-        Ok(ExtractOutcome::Scan) => {
-            // Miroir historique (design lecture unique) : le texte OCR est
-            // accepté TEL QUEL (la garde ≥ seuil ne s'applique qu'à la
-            // détection pdftotext et au texte doc-ia) ; une erreur OCR
-            // réelle → pivot doc-ia (comme main).
-            match ocr_fallback(&full, mime, ged).await {
-                Ok(text) => Ok(ExtractOutcome::Text(text)),
-                Err(err) => Err(format!("OCR fallback : {err}")),
-            }
-        }
-        Err(err) => {
-            eprintln!("DEBUG extract: Err pdftotext → pivot : {err}");
-            Err(err)
-        }
-        other => other,
-    };
-    match outcome {
+    // Lecture unique (design 2026-12-20-lecture-unique) : pdftotext SEUL
+    // ici ; `Scan` (scan détecté ou image) → arm dédiée ci-dessous (sonde
+    // doc-ia / OCR fallback), `Err` → pivot, `Text`/`Skipped` → chemins
+    // historiques.
+    match extract_text(&full, mime, ged).await {
         Ok(ExtractOutcome::Text(text)) => {
             finalize_indexed_text(
                 state,
@@ -828,48 +813,122 @@ async fn process_extract(
             .await;
         }
         Ok(ExtractOutcome::Scan) => {
-            // Lecture unique T1 : OCR immédiat ICI (comportement historique
-            // conservé — T2 basculera vers la sonde doc-ia / chemin
-            // pending). Texte exploitable → même chaîne que `Text` ; OCR
-            // vide ou en erreur → fail_job retryable (miroir historique).
-            match ocr_fallback(&full, mime, ged).await {
-                Ok(text) if text.trim().chars().count() >= SCAN_TEXT_THRESHOLD => {
-                    finalize_indexed_text(
-                        state,
-                        ged,
-                        document_id,
-                        job_id,
-                        attempts,
-                        &text,
-                        type_id.as_deref(),
-                        text_content.as_deref(),
-                        ai_opt_out,
-                    )
-                    .await;
+            // Lecture unique T2 : SONDE RAPIDE doc-ia (2 s, PAS la patience
+            // GED_AI_TIMEOUT_MS — builder check Q1 : un scan ne doit pas
+            // attendre la patience avant l'OCR). Sonde KO / IA non
+            // sollicitable → OCR immédiat (miroir historique) ; sonde OK →
+            // chemin IA pending : PAS d'OCR ici, PAS d'identity/sync — le
+            // texte viendra des jobs classify/meta (qui l'écriront et
+            // enfilereont identity/sync), search_status reste `pending`.
+            let sollicitable = ged.ged_ai_enabled && !ai_opt_out;
+            let probe_ok = sollicitable
+                && docia::get_models_with_timeout(state, Duration::from_secs(2))
+                    .await
+                    .is_some();
+            if !probe_ok {
+                // OCR immédiat (IA off, opt-out, doc-ia muet) — texte
+                // exploitable OU réindex (had_text) → MIROIR HISTORIQUE
+                // (finalize tel quel) ; OCR vide/échec sur PREMIÈRE
+                // extraction → TERMINAL `failed` + sync + notify app
+                // déposante (`pending` jamais terminal).
+                match ocr_fallback(&full, mime, ged).await {
+                    Ok(text)
+                        if text.trim().chars().count() >= SCAN_TEXT_THRESHOLD
+                            || text_content.is_some() =>
+                    {
+                        finalize_indexed_text(
+                            state,
+                            ged,
+                            document_id,
+                            job_id,
+                            attempts,
+                            &text,
+                            type_id.as_deref(),
+                            text_content.as_deref(),
+                            ai_opt_out,
+                        )
+                        .await;
+                    }
+                    Ok(_) => {
+                        if let Err(db_err) =
+                            sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                                .bind(document_id)
+                                .execute(&state.pool)
+                                .await
+                        {
+                            error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+                        }
+                        let _ = complete_job(&state.pool, job_id).await;
+                        let sync_job_id = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = sqlx::query(
+                            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                        )
+                        .bind(&sync_job_id)
+                        .bind(document_id)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            error!("❌ Enqueue job sync ({document_id}) : {err}");
+                        }
+                        if text_content.is_none() {
+                            enqueue_notify_if_due(state, document_id).await;
+                        }
+                        warn!(
+                            "⚠️ Document {document_id} : OCR fallback sans texte exploitable — terminal failed"
+                        );
+                    }
+                    Err(ocr_err) => {
+                        if let Err(db_err) =
+                            sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                                .bind(document_id)
+                                .execute(&state.pool)
+                                .await
+                        {
+                            error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+                        }
+                        let _ = complete_job(&state.pool, job_id).await;
+                        let sync_job_id = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = sqlx::query(
+                            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                        )
+                        .bind(&sync_job_id)
+                        .bind(document_id)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            error!("❌ Enqueue job sync ({document_id}) : {err}");
+                        }
+                        if text_content.is_none() {
+                            enqueue_notify_if_due(state, document_id).await;
+                        }
+                        warn!(
+                            "⚠️ Document {document_id} : OCR fallback en échec ({ocr_err}) — terminal failed"
+                        );
+                    }
                 }
-                Ok(_) => {
-                    fail_job(
-                        &state.pool,
-                        job_id,
-                        document_id,
-                        attempts,
-                        "OCR fallback : aucun texte exploitable",
-                        true,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    fail_job(
-                        &state.pool,
-                        job_id,
-                        document_id,
-                        attempts,
-                        &format!("OCR fallback : {err}"),
-                        true,
-                    )
-                    .await;
-                }
+                return;
             }
+            // Chemin IA pending : classify/meta comme aujourd'hui (élégibilité
+            // inchangée — text_content NULL = première extraction) ; le
+            // texte doc-ia sera écrit par les jobs IA (T3), qui enfilereont
+            // identity/sync à ce moment. `notify` partira de `meta` à sa
+            // complétion (phase 2).
+            let meta_enqueued = run_classify_and_meta(
+                state,
+                ged,
+                document_id,
+                type_id.is_some(),
+                text_content.is_some(),
+                ai_opt_out,
+            )
+            .await;
+            if !meta_enqueued {
+                enqueue_notify_if_due(state, document_id).await;
+            }
+            let _ = complete_job(&state.pool, job_id).await;
+            warn!(
+                "📄 Document {document_id} : scan détecté — texte en attente doc-ia (chemin IA pending)"
+            );
         }
         Ok(ExtractOutcome::Skipped) => {
             // Mime non extractible : PAS une erreur — `skipped` est un état

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use common::{
     app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains, has_bin,
     minimal_pdf, mount_hub_m2m_service, mount_hub_m2m_services, mount_meili, multipart_request,
-    request, serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
+    request, scan_pdf, serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -1740,5 +1740,122 @@ async fn notify_without_source_app_is_noop() {
         .await
         .expect("outbox lue");
     assert_eq!(outbox, 0, "aucune livraison : {outbox}");
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3, Task 2 — arm `Scan` : sonde RAPIDE doc-ia (2 s) → OCR immédiat
+// si muet, sinon chemin IA pending (le texte viendra de doc-ia).
+// ---------------------------------------------------------------------------
+
+/// Fixture scan : PDF valide sans couche texte (pdftotext < 20 car.).
+async fn scan_setup(ctx: &Ctx, source_app: Option<&str>) -> String {
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), scan_pdf())
+        .expect("écriture scan");
+    sqlx::query("UPDATE documents SET source_app = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(source_app)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app scan");
+    insert_job(&ctx.state.pool, &id, "extract").await;
+    id
+}
+
+/// A. Scan + doc-ia MUET à la sonde (GET /models non mocké → KO) → OCR
+/// immédiat → texte vide (scan simulé) → TERMINAL `failed` + sync + notify
+/// (app déposante) — `pending` jamais terminal (Review Focus 4).
+#[tokio::test]
+async fn scan_probe_ko_ocr_terminal_failed() {
+    let Some(ctx) = mount_with_timeout(true, "10000", &[]).await else {
+        return;
+    };
+    let id = scan_setup(&ctx, Some("inv-si")).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    // Drain : sync/notify éventuels.
+    for _ in 0..4 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+
+    let (search_status,): (String,) =
+        sqlx::query_as("SELECT search_status FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert_eq!(search_status, "failed", "OCR sans texte : terminal failed");
+
+    let syncs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs sync");
+    assert_eq!(syncs, 1, "sync par titre même en échec OCR");
+    let notifys: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'notify'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs notify");
+    assert_eq!(notifys, 1, "app déposante notifiée (échec OCR)");
+    ctx.teardown().await;
+}
+
+/// B. Scan + doc-ia SAIN à la sonde → chemin IA pending : job extract
+/// terminé, `search_status` reste `pending` (le texte viendra de doc-ia),
+/// `classify` enfilé (doc sans type), PAS d'identity/sync/notify à ce
+/// stade, et PAS d'OCR (job rapide — pas de tesseract dans le chemin
+/// nominal, Review Focus 1).
+#[tokio::test]
+async fn scan_probe_ok_ai_pending_no_ocr() {
+    let Some(ctx) = mount_with_timeout(true, "10000", &[]).await else {
+        return;
+    };
+    // Sonde OK : GET /models mocké (le POST /analyses n'est PAS mocké —
+    // aucune analyse ne doit partir à ce stade).
+    mount_docia_models(&ctx.ai_server).await;
+    let id = scan_setup(&ctx, Some("inv-si")).await;
+
+    let started = std::time::Instant::now();
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    let elapsed = started.elapsed();
+
+    let (search_status,): (String,) =
+        sqlx::query_as("SELECT search_status FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert_eq!(search_status, "pending", "texte en attente doc-ia");
+
+    // La classification doc-ia tourne INLINE dans le job extract (pas de
+    // job `classify` séparé sur l'ingestion) ; sans texte écrit, PAS
+    // d'identity/sync — et le notify part de `extract` (pas de méta
+    // enfilée, mock analyse absent → classification en échec).
+    let mut types = sqlx::query_scalar::<_, String>(
+        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs lus");
+    types.sort();
+    assert_eq!(
+        types,
+        vec!["extract".to_string(), "notify".to_string()],
+        "pas d'identity/sync/notify-prématuré : {types:?}"
+    );
+
+    // Chemin nominal = pas d'OCR (le fallback tesseract prendrait 10-60 s) ;
+    // on borne large pour la CI mais bien sous un temps OCR.
+    assert!(
+        elapsed < std::time::Duration::from_secs(8),
+        "aucun OCR dans le chemin nominal : {elapsed:?}"
+    );
     ctx.teardown().await;
 }
