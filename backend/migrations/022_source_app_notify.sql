@@ -26,3 +26,9 @@ ALTER TABLE ai_events ADD CONSTRAINT ai_events_event_check CHECK (
     event IN ('suggested', 'accepted', 'corrected', 'cleared',
               'identity_auto', 'meta_failed', 'meta_done', 'manual_edit',
               'classify_failed', 'ai_notified'));
+
+-- jobs : accueillir le job 'notify' (callback résultats IA vers l'app
+-- déposante — design 2026-12-20-ged-phase2, pattern migrations 009/013/017).
+ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_job_type_check;
+ALTER TABLE jobs ADD CONSTRAINT jobs_job_type_check
+  CHECK (job_type IN ('extract','sync','meta','classify','identity','notify'));

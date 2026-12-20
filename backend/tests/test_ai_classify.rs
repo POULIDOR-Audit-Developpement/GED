@@ -1426,3 +1426,163 @@ async fn classify_post_503_single_send_and_event() {
     );
     ctx.teardown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2, Task 3 — enfilage du job `notify` (design 2026-12-20-ged-phase2)
+// : callback des résultats IA vers l'app déposante (header X-App-Slug).
+// Règles : première extraction uniquement ; un SEUL notify par ingestion ;
+// jamais pour l'auto-dépôt (source_app == app_slug) ni pour un dépôt humain
+// (sans source_app) ; enfilé par `meta` à sa complétion, ou par `extract`
+// dans les branches sans méta.
+// ---------------------------------------------------------------------------
+
+/// Compteur de jobs `notify` d'un document.
+async fn notify_count(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'notify'")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("count notify")
+}
+
+/// A. Doc TYPÉ à l'upload + source_app → extract enfile `meta` ; c'est la
+/// complétion de `meta` qui enfile `notify` (1 seul, pas extract).
+#[tokio::test]
+async fn notify_enqueued_by_meta_completion() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n1").await;
+    mount_docia_result(&ctx.ai_server, "n1", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    // Drain : extract → (identity/sync) → meta → notify (ordre non
+    // déterministe entre jobs de même created_at → plusieurs tours).
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    let jobs: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT job_type, state, attempts FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs dump");
+    eprintln!("DEBUG JOBS: {jobs:?}");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        1,
+        "UN SEUL job notify enfilé (par méta, pas par extract)"
+    );
+    ctx.teardown().await;
+}
+
+/// B. Classification en échec (doc-ia muet) sur doc sans type → PAS de méta
+/// → c'est `extract` qui enfile le notify (l'app doit savoir : échec).
+#[tokio::test]
+async fn notify_enqueued_by_extract_when_classification_fails() {
+    let Some(ctx) = mount_with_timeout(true, "800").await else {
+        return;
+    };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        1,
+        "notify enfilé par extract (échec classification, pas de méta)"
+    );
+    ctx.teardown().await;
+}
+
+/// C. Réindex manager (texte déjà extrait) → JAMAIS de notify (garde
+/// « première extraction », miroir du refus de re-classification).
+#[tokio::test]
+async fn notify_never_on_reindex() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(
+        &ctx.state.pool,
+        Some(SEED_FACTURE),
+        None,
+        Some("texte déjà extrait"),
+    )
+    .await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "réindex : aucun callback (pas de méta + garde première extraction)"
+    );
+    ctx.teardown().await;
+}
+
+/// D. Auto-dépôt (source_app == app_slug du test) → JAMAIS de notify
+/// (ged-am n'a pas de récepteur chez elle).
+#[tokio::test]
+async fn notify_never_for_self_deposit() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'mon-app' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app auto-dépôt");
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n2").await;
+    mount_docia_result(&ctx.ai_server, "n2", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "auto-dépôt : aucun callback"
+    );
+    ctx.teardown().await;
+}
+
+/// E. Dépôt humain (sans source_app) → JAMAIS de notify.
+#[tokio::test]
+async fn notify_never_without_source_app() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n3").await;
+    mount_docia_result(&ctx.ai_server, "n3", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "dépôt humain : aucun callback"
+    );
+    ctx.teardown().await;
+}

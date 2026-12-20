@@ -569,6 +569,11 @@ async fn process_job(
             )
             .await;
             let _ = complete_job(&state.pool, job_id).await;
+            // Phase 2 (design 2026-12-20) : le méta est le DERNIER maillon
+            // IA (succès OU échec) — c'est lui qui enfile le callback de
+            // l'app déposante (gardes internes : provenance, auto-dépôt,
+            // un seul notify).
+            enqueue_notify_if_due(state, document_id).await;
         }
         other => {
             warn!("⚠️ Job {job_id} : type inconnu « {other} » — abandonné");
@@ -597,7 +602,7 @@ async fn run_classify_and_meta(
     had_type: bool,
     had_text: bool,
     ai_opt_out: bool,
-) {
+) -> bool {
     let mut classified = false;
     if ged.ged_ai_enabled && !ai_opt_out && !had_text && !had_type {
         // v0.4 bascule doc-ia : le FICHIER est envoyé au service partagé
@@ -607,17 +612,61 @@ async fn run_classify_and_meta(
             ai::classify_document(&state.pool, ged, state, &state.cfg.uploads_dir, document_id)
                 .await;
     }
+    let mut meta_enqueued = false;
     if ged.ged_ai_enabled && !ai_opt_out && !had_text && (classified || had_type) {
         let meta_job_id = uuid::Uuid::new_v4().to_string();
-        if let Err(err) =
-            sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')")
-                .bind(&meta_job_id)
-                .bind(document_id)
-                .execute(&state.pool)
-                .await
+        match sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'meta')")
+            .bind(&meta_job_id)
+            .bind(document_id)
+            .execute(&state.pool)
+            .await
         {
-            error!("❌ Enqueue job meta ({document_id}) : {err}");
+            Ok(_) => meta_enqueued = true,
+            Err(err) => error!("❌ Enqueue job meta ({document_id}) : {err}"),
         }
+    }
+    meta_enqueued
+}
+
+/// Enfile le job `notify` — callback des résultats IA vers l'app déposante
+/// (design 2026-12-20-ged-phase2). Gardes : provenance connue (header
+/// `X-App-Slug`, `source_app` NON NULL), pas d'auto-dépôt (slug ==
+/// `app_slug` — ged-am n'a pas de récepteur chez elle), un SEUL `notify`
+/// par ingestion (l'enfilage vient de `meta` à sa complétion, ou
+/// d'`extract` dans les branches sans méta — jamais les deux). Best-effort
+/// total : tout incident est loggé, jamais bloquant.
+async fn enqueue_notify_if_due(state: &Arc<AppState>, document_id: &str) {
+    let source_app: Option<String> =
+        sqlx::query_scalar("SELECT source_app FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(slug) = source_app else {
+        return; // document absent, ou dépôt humain / app sans header
+    };
+    if slug == state.cfg.app_slug {
+        return; // auto-dépôt : ged-am n'a pas de récepteur chez elle
+    }
+    let (existing,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'notify'")
+            .bind(document_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or((0,));
+    if existing > 0 {
+        return; // un seul notify par ingestion
+    }
+    let notify_job_id = uuid::Uuid::new_v4().to_string();
+    if let Err(err) =
+        sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'notify')")
+            .bind(&notify_job_id)
+            .bind(document_id)
+            .execute(&state.pool)
+            .await
+    {
+        error!("❌ Enqueue job notify ({document_id}) : {err}");
     }
 }
 
@@ -693,7 +742,7 @@ async fn process_extract(
             // ignoré — l'IA ne fait jamais échouer l'ingestion, et le job
             // `sync` enqueue plus bas indexera le type appliqué (une seule
             // passe Meili).
-            run_classify_and_meta(
+            let meta_enqueued = run_classify_and_meta(
                 state,
                 ged,
                 document_id,
@@ -702,6 +751,12 @@ async fn process_extract(
                 ai_opt_out,
             )
             .await;
+            // Phase 2 (design 2026-12-20) : branche SANS méta → c'est
+            // `extract` qui enfile le callback de l'app déposante (garde
+            // première extraction : un réindex n'attend aucun callback).
+            if text_content.is_none() && !meta_enqueued {
+                enqueue_notify_if_due(state, document_id).await;
+            }
             // Job `identity` (Task 2, design 2026-12-02) : rattachement IA
             // aux identités locales — indépendant de GED_AI_ENABLED (la
             // détection locale ne dépend pas de doc-ia ; le job se
@@ -768,6 +823,14 @@ async fn process_extract(
             {
                 error!("❌ Enqueue job sync ({document_id}) : {err}");
             }
+            // Phase 2 (design 2026-12-20) : mime non extractible sur une
+            // PREMIÈRE extraction → l'app déposante reçoit `no_ai` (garde
+            // première extraction : un réindex d'un doc skipped ne notifie
+            // pas — son texte reste NULL mais le callback d'ingestion
+            // initial suffit).
+            if text_content.is_none() {
+                enqueue_notify_if_due(state, document_id).await;
+            }
             info!("📄 Document {document_id} ignoré (mime non extractible) — sync planifié");
         }
         Err(err) => {
@@ -807,7 +870,7 @@ async fn process_extract(
             // Bascule IA : mêmes gardes que le chemin succès (IA ON, pas
             // d'opt-out) ; pas d'identity ici — sans texte local, le scan
             // ne peut pas tourner.
-            run_classify_and_meta(
+            let meta_enqueued = run_classify_and_meta(
                 state,
                 ged,
                 document_id,
@@ -816,6 +879,11 @@ async fn process_extract(
                 ai_opt_out,
             )
             .await;
+            // Phase 2 (design 2026-12-20) : pivot = première extraction —
+            // branche sans méta → callback de l'app déposante par extract.
+            if !meta_enqueued {
+                enqueue_notify_if_due(state, document_id).await;
+            }
             // Fin de chaîne : le sync reste enfilé même en échec
             // d'extraction — le document reste retrouvable par titre.
             let sync_job_id = uuid::Uuid::new_v4().to_string();
