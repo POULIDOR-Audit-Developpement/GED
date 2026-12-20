@@ -236,6 +236,24 @@ pub fn multipart_request(uri: &str, token: Option<&str>, parts: &[MpPart]) -> Re
     builder.body(Body::from(body)).expect("requête multipart")
 }
 
+/// Variante avec headers additionnels (design 2026-12-20-ged-phase2 :
+/// `X-App-Slug` de l'app déposante) — mêmes règles que [`multipart_request`].
+pub fn multipart_request_with_headers(
+    uri: &str,
+    token: Option<&str>,
+    parts: &[MpPart],
+    extra: &[(&str, &str)],
+) -> Request<Body> {
+    let mut req = multipart_request(uri, token, parts);
+    for (name, value) in extra {
+        req.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).expect("header name valide"),
+            axum::http::HeaderValue::from_str(value).expect("header value valide"),
+        );
+    }
+    req
+}
+
 /// Variante de [`serve`] pour les réponses binaires (download Task 7) :
 /// statut + headers + octets bruts (pas de parse JSON).
 pub async fn serve_raw(

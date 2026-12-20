@@ -596,6 +596,18 @@ avant tout traitement, même sans type (ne voit rien → ne dépose rien).
 | `parent_document_id` | string | ❌ | Parent de version (avenant) |
 | `ai_detect` | string | ❌ | `true` (défaut) \| `false` — opt-out de détection IA pour **le lot entier** (design 2026-12-17) : `false` → ni classification doc-ia, ni métadonnées IA, ni rattachement identité automatiques pour ces documents ; OCR/recherche inchangés ; la relance manuelle « Détecter par l'IA » reste possible. Toute autre valeur → 422 « Champ ai_detect invalide » |
 
+**Header `X-App-Slug` (dépôt par une app, design 2026-12-20-ged-phase2)** : une
+app du parc déposant via M2M (token service account) s'identifie par le header
+`X-App-Slug: <slug>` (charset `[a-z0-9-]`, ≤ 100 car., sinon 422 « Header
+X-App-Slug invalide »). La valeur est stockée en `documents.source_app` et
+exposée en `sourceApp`. **Engagement contractuel** : en envoyant ce header,
+l'app déclare implémenter le récepteur de résultats IA
+(`POST /api/m2m/ged-results`, voir la section M2M) — sans lui, le header ne
+doit PAS être envoyé (les appels produiraient des livraisons en échec).
+Trace incontestable du déposant : `uploaded_by` (= client_id du service
+account, non modifiable par le header). Dépôt humain (sans header) :
+`sourceApp` null, jamais de callback.
+
 > **Résolution de l'identité (serveur, fail-closed)** : quand `ext_kind`+`ext_id`
 > sont fournis, le serveur les résout **lui-même** par une lecture LOCALE de
 > la table `persons` (design 2026-12-02, sortie de proxy-metier) : fiche

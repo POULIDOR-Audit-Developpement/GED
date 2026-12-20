@@ -12,8 +12,9 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, fresh_pool, grant_domains, request, serve, setup_test_db,
-    state_with_jwks, teardown_db, test_config,
+    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, multipart_request,
+    multipart_request_with_headers, request, serve, setup_test_db, state_with_jwks, teardown_db,
+    test_config, text_part,
 };
 use serde_json::json;
 use wiremock::MockServer;
@@ -23,6 +24,7 @@ use wiremock::MockServer;
 struct Ctx {
     router: axum::Router,
     pool: sqlx::PgPool,
+    manager: String,
     user: String,
     db_name: String,
 }
@@ -34,11 +36,14 @@ async fn mount() -> Option<Ctx> {
     let pool = fresh_pool(&db.url).await;
     apply_app_migrations(&pool).await;
     let state = state_with_jwks(&server, pool, &key, test_config(&server)).await;
+    grant_domains(&state.pool, "chef", &["rh", "medicosocial"]).await;
     grant_domains(&state.pool, "alice", &["rh", "medicosocial"]).await;
+    let manager = common::token_for(&key, "chef", "manager");
     let user = common::token_for(&key, "alice", "user");
     Some(Ctx {
         router: app_router(state.clone()),
         pool: state.pool.clone(),
+        manager,
         user,
         db_name: db.name,
     })
@@ -155,5 +160,71 @@ async fn migration_backfills_inv_si_history() {
         Some("inv-si"),
         "backfill historique inv-si"
     );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Task 2 — header `X-App-Slug` sur POST /api/documents (design
+// 2026-12-20-ged-phase2 : convention parc ft_shares §7, trace incontestable
+// = uploaded_by/client_id SA)
+// ---------------------------------------------------------------------------
+
+/// Upload avec `X-App-Slug: inv-si` → 201 + `items[0].sourceApp == "inv-si"`.
+#[tokio::test]
+async fn upload_with_x_app_slug_sets_source_app() {
+    let Some(ctx) = mount().await else { return };
+    let parts = [file_part(
+        "files",
+        "depose.pdf",
+        "application/pdf",
+        b"m2m".to_vec(),
+    )];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request_with_headers(
+            "/api/documents",
+            Some(&ctx.manager),
+            &parts,
+            &[("X-App-Slug", "inv-si")],
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(
+        body["items"][0]["sourceApp"],
+        json!("inv-si"),
+        "provenance posée : {body}"
+    );
+    ctx.teardown().await;
+}
+
+/// Header hostile (majuscules + underscore, > charset slug) → 422 AVANT
+/// toute écriture (aucun document, aucun fichier orphelin — temporaires
+/// supprimés par drop, pattern existant).
+#[tokio::test]
+async fn upload_hostile_x_app_slug_422_nothing_written() {
+    let Some(ctx) = mount().await else { return };
+    let parts = [file_part(
+        "files",
+        "x.pdf",
+        "application/pdf",
+        b"zz".to_vec(),
+    )];
+    let (status, body) = serve(
+        ctx.router.clone(),
+        multipart_request_with_headers(
+            "/api/documents",
+            Some(&ctx.manager),
+            &parts,
+            &[("X-App-Slug", "Inv_SI!!")],
+        ),
+    )
+    .await;
+    assert_eq!(status, 422, "422 attendu : {body}");
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents")
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count");
+    assert_eq!(count, 0, "aucun document écrit : {body}");
     ctx.teardown().await;
 }

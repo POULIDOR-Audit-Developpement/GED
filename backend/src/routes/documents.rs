@@ -738,10 +738,37 @@ async fn upload_documents(
     State(state): State<Arc<AppState>>,
     Extension(ged): Extension<Arc<GedSettings>>,
     guard: RoleGuard,
+    headers: HeaderMap,
     mut multipart: Multipart,
 ) -> Response {
     let max_files = ged.ged_max_files_per_upload;
     let max_size = ged.ged_max_file_size_bytes;
+
+    // ---- 0bis. Provenance app déposante (design 2026-12-20-ged-phase2,
+    //          header convention parc ft_shares §7) : `X-App-Slug` — charset
+    //          slug strict, 422 AVANT tout streaming (temporaires jamais
+    //          créés). Absent → NULL (dépôt humain ou app sans header).
+    //          Trust : convention parc (pas une preuve crypto) — la trace
+    //          incontestable reste `uploaded_by` (= client_id du SA).
+    let source_app = match headers.get("x-app-slug").and_then(|v| v.to_str().ok()) {
+        None | Some("") => None,
+        Some(slug)
+            if slug.len() <= 100
+                && !slug.is_empty()
+                && slug
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') =>
+        {
+            Some(slug.to_string())
+        }
+        Some(_) => {
+            return detail_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Header X-App-Slug invalide (attendu : slug minuscules, chiffres, tirets)"
+                    .to_string(),
+            );
+        }
+    };
 
     // ---- 0. Gates AVANT TOUT (design 2026-12-02-fiche-personne, Task 1) :
     //         a) seuil runtime `documents_upload` (défaut user) — 403
@@ -1274,9 +1301,9 @@ async fn upload_documents(
             "INSERT INTO documents (id, ext_source, ext_kind, ext_id, ext_nom, ext_prenom, \
              type_id, titre, filename, stored_path, \
              mime_type, size_bytes, sha256, date_debut, date_fin, notes, uploaded_by, \
-             metadata, parent_document_id, ai_opt_out) \
+             metadata, parent_document_id, ai_opt_out, source_app) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-             $17, $18, $19, $20)",
+             $17, $18, $19, $20, $21)",
         )
         .bind(&doc_id)
         .bind(ext_source)
@@ -1307,6 +1334,8 @@ async fn upload_documents(
         // Opt-out IA du lot (design 2026-12-17) : le worker sautera
         // classify/meta/identity ; extraction + sync inconditionnels.
         .bind(ai_opt_out)
+        // Provenance app déposante (design 2026-12-20) : header X-App-Slug.
+        .bind(&source_app)
         .execute(&state.pool)
         .await;
         if let Err(err) = inserted {
