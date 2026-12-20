@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use common::{
     app_router_with_ged, apply_app_migrations, fresh_pool, generate_key, grant_domains,
-    mount_hub_m2m_service, mount_meili, request, serve, setup_test_db, state_with_jwks,
+    mount_hub_m2m_service, mount_meili, request, scan_pdf, serve, setup_test_db, state_with_jwks,
     teardown_db, test_config,
 };
 use ged_am::settings::GedSettings;
@@ -265,10 +265,12 @@ async fn analyze_sans_type_planifie_classify() {
     let mut types = job_types(&ctx.state.pool, &doc_id).await;
     types.retain(|t| t != "classify");
     types.sort();
+    types.dedup();
     assert_eq!(
         types,
         vec!["identity", "meta", "sync"],
-        "cascade méta + sync enfilée"
+        "cascade méta + sync enfilée (lecture unique : identity/sync peuvent \
+         aussi venir de la capture du texte doc-ia — dédupliqués ici)"
     );
 
     ctx.teardown().await;
@@ -531,5 +533,79 @@ async fn classify_job_docia_down_noop() {
         .expect("SELECT job");
     assert_eq!(state, "done");
 
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3, Task 4 (design 2026-12-20-lecture-unique) — relance manuelle sur
+// un SCAN : classify_document capture le texte doc-ia dans text_content
+// (lecture unique) + cascades méta/sync inchangées.
+// ---------------------------------------------------------------------------
+
+/// Relance « Détecter par l'IA » sur un scan → texte doc-ia capturé
+/// (`text_content` + `indexed`) + type posé + méta en cascade.
+#[tokio::test]
+async fn analyze_scan_captures_docia_text() {
+    let Some(ctx) = mount(true, true).await else {
+        return;
+    };
+    let doc_id = insert_doc(&ctx.state.pool, None).await;
+    // Fixture scan : PDF valide SANS couche texte (pdftotext < 20 car.).
+    std::fs::write(ctx.uploads.path().join(format!("{doc_id}.pdf")), scan_pdf())
+        .expect("écriture scan");
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "s1").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/s1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "s1", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "TEXTE DOC-IA RELANCE POUR LA RECHERCHE 5555555555",
+                "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {}, "warnings": []
+            },
+            "error": null, "created_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    let (status, body) = serve(
+        ctx.router.clone(),
+        request(
+            "POST",
+            &format!("/api/documents/{doc_id}/analyze"),
+            Some(&ctx.manager),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, 200, "analyze : {body}");
+
+    // Drain : classify → méta → sync → notify…
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+
+    let (text, search_status, type_id, ai_suggested): (
+        Option<String>,
+        String,
+        Option<String>,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT text_content, search_status, type_id, ai_suggested FROM documents WHERE id = $1",
+    )
+    .bind(&doc_id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("doc relu");
+    assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "type posé par l'IA");
+    assert!(ai_suggested, "badge ai_suggested");
+    assert_eq!(search_status, "indexed", "texte doc-ia indexé");
+    let text = text.expect("text_content capturé");
+    assert!(
+        text.contains("TEXTE DOC-IA"),
+        "texte vient de doc-ia (lecture unique) : {text:?}"
+    );
     ctx.teardown().await;
 }
