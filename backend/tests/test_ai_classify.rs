@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use common::{
     app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains, has_bin,
-    minimal_pdf, mount_hub_m2m_service, mount_meili, multipart_request, request, serve,
-    setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
+    minimal_pdf, mount_hub_m2m_service, mount_hub_m2m_services, mount_meili, multipart_request,
+    request, serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
 use ged_am::worker::run_once;
@@ -60,12 +60,19 @@ struct Ctx {
 }
 
 async fn mount(enabled: bool) -> Option<Ctx> {
-    mount_with_timeout(enabled, "10000").await
+    mount_with_timeout(enabled, "10000", &[]).await
 }
 
 /// Variante Task 5 : patience doc-ia ajustable (tests d'échec — l'attente
 /// de disponibilité doit renoncer vite, cf. `wait_for_docia`).
-async fn mount_with_timeout(enabled: bool, timeout_ms: &str) -> Option<Ctx> {
+/// Variante Phase 2 : `extra_services` = services partagés supplémentaires
+/// (ex. l'app déposante `inv-si`) — montés dans LA MÊME réponse de
+/// découverte que doc-ia (le premier mock discovery monté gagne).
+async fn mount_with_timeout(
+    enabled: bool,
+    timeout_ms: &str,
+    extra_services: &[(&str, &str, &str)],
+) -> Option<Ctx> {
     let db = setup_test_db().await?;
     let server = MockServer::start().await;
     mount_meili(&server).await;
@@ -86,9 +93,13 @@ async fn mount_with_timeout(enabled: bool, timeout_ms: &str) -> Option<Ctx> {
     if enabled {
         cfg.insert("GED_AI_ENABLED".to_string(), "1".to_string());
     }
-    // Discovery : le service doc-ia pointe sur le serveur IA DÉDIÉ du test
-    // (le hub-client M2M y appelle POST/GET /api/v1/analyses).
-    mount_hub_m2m_service(&server, "doc-ia", "Doc IA", &ai_server.uri()).await;
+    // Discovery : doc-ia + services supplémentaires en UNE réponse (le
+    // hub-client M2M appelle POST/GET /api/v1/analyses chez doc-ia ; la
+    // résolution des apps déposantes passe par le même catalogue).
+    let ai_uri = ai_server.uri();
+    let mut services = vec![("doc-ia", "Doc IA", ai_uri.as_str())];
+    services.extend_from_slice(extra_services);
+    mount_hub_m2m_services(&server, &services).await;
     // Settings AVANT le move de cfg (miroir test_worker).
     let ged = Arc::new(GedSettings::from_map(&cfg));
     let state = state_with_jwks(&server, pool, &key, cfg).await;
@@ -1348,7 +1359,7 @@ async fn extract_failure_pivots_to_docia_and_completes_chain() {
 /// `classify_failed` (avant : silence total, aucun event).
 #[tokio::test]
 async fn classify_unreachable_records_classify_failed() {
-    let Some(ctx) = mount_with_timeout(true, "800").await else {
+    let Some(ctx) = mount_with_timeout(true, "800", &[]).await else {
         return;
     };
     let id = insert_doc(&ctx.state.pool, None, None, None).await;
@@ -1385,7 +1396,7 @@ async fn classify_unreachable_records_classify_failed() {
 /// et échoue → event `classify_failed`, AUCUN retry (envoi unique).
 #[tokio::test]
 async fn classify_post_503_single_send_and_event() {
-    let Some(ctx) = mount_with_timeout(true, "800").await else {
+    let Some(ctx) = mount_with_timeout(true, "800", &[]).await else {
         return;
     };
     let id = insert_doc(&ctx.state.pool, None, None, None).await;
@@ -1424,5 +1435,310 @@ async fn classify_post_503_single_send_and_event() {
         calls, 1,
         "ENVOI UNIQUE (aucun retry) : {calls} analyses lancées"
     );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2, Task 3 — enfilage du job `notify` (design 2026-12-20-ged-phase2)
+// : callback des résultats IA vers l'app déposante (header X-App-Slug).
+// Règles : première extraction uniquement ; un SEUL notify par ingestion ;
+// jamais pour l'auto-dépôt (source_app == app_slug) ni pour un dépôt humain
+// (sans source_app) ; enfilé par `meta` à sa complétion, ou par `extract`
+// dans les branches sans méta.
+// ---------------------------------------------------------------------------
+
+/// Compteur de jobs `notify` d'un document.
+async fn notify_count(pool: &PgPool, id: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'notify'")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("count notify")
+}
+
+/// A. Doc TYPÉ à l'upload + source_app → extract enfile `meta` ; c'est la
+/// complétion de `meta` qui enfile `notify` (1 seul, pas extract).
+#[tokio::test]
+async fn notify_enqueued_by_meta_completion() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n1").await;
+    mount_docia_result(&ctx.ai_server, "n1", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    // Drain : extract → (identity/sync) → meta → notify (ordre non
+    // déterministe entre jobs de même created_at → plusieurs tours).
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    let jobs: Vec<(String, String, i32)> = sqlx::query_as(
+        "SELECT job_type, state, attempts FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs dump");
+    eprintln!("DEBUG JOBS: {jobs:?}");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        1,
+        "UN SEUL job notify enfilé (par méta, pas par extract)"
+    );
+    ctx.teardown().await;
+}
+
+/// B. Classification en échec (doc-ia muet) sur doc sans type → PAS de méta
+/// → c'est `extract` qui enfile le notify (l'app doit savoir : échec).
+#[tokio::test]
+async fn notify_enqueued_by_extract_when_classification_fails() {
+    let Some(ctx) = mount_with_timeout(true, "800", &[]).await else {
+        return;
+    };
+    let id = insert_doc(&ctx.state.pool, None, None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        1,
+        "notify enfilé par extract (échec classification, pas de méta)"
+    );
+    ctx.teardown().await;
+}
+
+/// C. Réindex manager (texte déjà extrait) → JAMAIS de notify (garde
+/// « première extraction », miroir du refus de re-classification).
+#[tokio::test]
+async fn notify_never_on_reindex() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(
+        &ctx.state.pool,
+        Some(SEED_FACTURE),
+        None,
+        Some("texte déjà extrait"),
+    )
+    .await;
+    sqlx::query("UPDATE documents SET source_app = 'inv-si' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app");
+    write_upload(&ctx, &id);
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "réindex : aucun callback (pas de méta + garde première extraction)"
+    );
+    ctx.teardown().await;
+}
+
+/// D. Auto-dépôt (source_app == app_slug du test) → JAMAIS de notify
+/// (ged-am n'a pas de récepteur chez elle).
+#[tokio::test]
+async fn notify_never_for_self_deposit() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET source_app = 'mon-app' WHERE id = $1")
+        .bind(&id)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app auto-dépôt");
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n2").await;
+    mount_docia_result(&ctx.ai_server, "n2", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "auto-dépôt : aucun callback"
+    );
+    ctx.teardown().await;
+}
+
+/// E. Dépôt humain (sans source_app) → JAMAIS de notify.
+#[tokio::test]
+async fn notify_never_without_source_app() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    write_upload(&ctx, &id);
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "n3").await;
+    mount_docia_result(&ctx.ai_server, "n3", "done", None).await;
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        0,
+        "dépôt humain : aucun callback"
+    );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2, Task 4 — process_notify : le job `notify` résout l'app déposante
+// par découverte Hub et ENFILE l'envoi dans l'outbox garantie (POST
+// /api/m2m/ged-results, auth M2M régénérée à la livraison, 10 retries).
+// ---------------------------------------------------------------------------
+
+/// Prépare un doc TYPÉ avec provenance + insère le job `notify` direct
+/// (l'enfilage est épinglé par les tests Task 3 — ici on teste le
+/// TRAITEMENT).
+async fn notify_setup(ctx: &Ctx, source_app: Option<&str>, ai_opt_out: bool) -> String {
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query("UPDATE documents SET source_app = $2, ai_opt_out = $3 WHERE id = $1")
+        .bind(&id)
+        .bind(source_app)
+        .bind(ai_opt_out)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("source_app/opt-out");
+    insert_job(&ctx.state.pool, &id, "notify").await;
+    id
+}
+
+/// A. App déposante découverte (`inv-si`) → outbox : 1 ligne
+/// `POST {base}/api/m2m/ged-results` (target_slug + auth_context m2m),
+/// payload complet (ged_document_id, status=done, type, metadata…),
+/// job done, event `ai_notified`. La LIVRAISON (worker outbox) n'est pas
+/// démarrée en test — la ligne prouve l'enfilement garanti.
+#[tokio::test]
+async fn notify_enqueues_guaranteed_callback() {
+    let Some(ctx) =
+        mount_with_timeout(true, "10000", &[("inv-si", "INV SI", "http://inv-si.test")]).await
+    else {
+        return;
+    };
+    // URL factice : l'outbox n'est pas livrée en test (worker outbox arrêté)
+    // — la ligne prouve l'ENFILEMENT garanti.
+    let id = notify_setup(&ctx, Some("inv-si"), false).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "notify traité");
+
+    let outbox: Vec<(String, Option<String>, Value)> =
+        sqlx::query_as("SELECT target_url, target_slug, payload FROM outbox ORDER BY id")
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("outbox lue");
+    assert_eq!(outbox.len(), 1, "une livraison enfilée : {outbox:?}");
+    let (url, slug, payload) = &outbox[0];
+    assert!(
+        url.ends_with("/api/m2m/ged-results"),
+        "URL callback : {url}"
+    );
+    assert_eq!(slug.as_deref(), Some("inv-si"), "slug cible");
+    assert_eq!(payload["ged_document_id"], json!(id), "payload : {payload}");
+    assert_eq!(payload["status"], json!("done"), "type présent → done");
+    assert_eq!(
+        payload["type"]["code"],
+        json!("facture"),
+        "type : {payload}"
+    );
+    assert_eq!(payload["source_app"], json!("inv-si"));
+
+    let (state,): (String,) =
+        sqlx::query_as("SELECT state FROM jobs WHERE document_id = $1 AND job_type = 'notify'")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("job notify lu");
+    assert_eq!(state, "done", "notify terminé (l'outbox porte les retries)");
+
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM ai_events WHERE document_id = $1")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("events lus");
+    assert!(
+        events.contains(&"ai_notified".to_string()),
+        "event ai_notified : {events:?}"
+    );
+    ctx.teardown().await;
+}
+
+/// B. App déposante ABSENTE de la découverte → job re-queu (retry avec
+/// backoff, comme extract) — pas de sortie silencieuse.
+#[tokio::test]
+async fn notify_unreachable_app_requeues() {
+    let Some(ctx) = mount(true).await else { return };
+    // Aucun mount inv-si : la découverte ne connaît que doc-ia.
+    let id = notify_setup(&ctx, Some("inv-si"), false).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "notify traité");
+
+    let (state, attempts): (String, i32) = sqlx::query_as(
+        "SELECT state, attempts FROM jobs WHERE document_id = $1 AND job_type = 'notify'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("job notify lu");
+    assert_eq!(state, "pending", "re-queue (retry découverte)");
+    assert_eq!(attempts, 1, "tentative consommée");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("outbox lue");
+    assert_eq!(outbox, 0, "rien enfilé sans cible résolue");
+    ctx.teardown().await;
+}
+
+/// C. Opt-out IA → callback `status: "skipped"` (l'app sait : aucun
+/// traitement IA demandé).
+#[tokio::test]
+async fn notify_opt_out_payload_skipped() {
+    let Some(ctx) =
+        mount_with_timeout(true, "10000", &[("inv-si", "INV SI", "http://inv-si.test")]).await
+    else {
+        return;
+    };
+    let id = notify_setup(&ctx, Some("inv-si"), true).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "notify traité");
+    let (payload,): (Value,) = sqlx::query_as("SELECT payload FROM outbox ORDER BY id LIMIT 1")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("outbox lue");
+    assert_eq!(payload["status"], json!("skipped"), "opt-out : {payload}");
+    ctx.teardown().await;
+}
+
+/// D. Sans provenance (`source_app` NULL — dépôt humain) → job terminé
+/// SANS rien (garde ; l'enfilage ne devrait jamais l'avoir créé).
+#[tokio::test]
+async fn notify_without_source_app_is_noop() {
+    let Some(ctx) = mount(true).await else { return };
+    let id = notify_setup(&ctx, None, false).await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "notify traité");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+        .fetch_one(&ctx.state.pool)
+        .await
+        .expect("outbox lue");
+    assert_eq!(outbox, 0, "aucune livraison : {outbox}");
     ctx.teardown().await;
 }

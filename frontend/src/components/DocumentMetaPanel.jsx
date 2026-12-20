@@ -283,6 +283,14 @@ export default function DocumentMetaPanel({ docId, types = [], aiFailedIds = und
   ) : null
   // Design 2026-12-17 : le dépôt a été fait AVEC opt-out (case « Détection
   // IA » décochée) — explique l'absence de suggestion ✦ sans alerter à tort.
+  // Design 2026-12-20-ged-phase2 : dépôt par une app du parc (header
+  // `X-App-Slug`) — la provenance devient lisible par les gestionnaires
+  // (l'intent initial : `uploaded_by` est un client_id machine illisible).
+  const sourceNotice = detail.data?.sourceApp ? (
+    <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
+      Déposé par {detail.data.sourceApp} (M2M)
+    </p>
+  ) : null
   const optOutNotice = detail.data?.aiOptOut ? (
     <p style={{ margin: 0, color: 'var(--hub-color-muted)', fontSize: 'var(--hub-font-size-sm)' }}>
       Détection IA désactivée au dépôt — relance possible via « Détecter par l'IA ».
@@ -301,6 +309,7 @@ export default function DocumentMetaPanel({ docId, types = [], aiFailedIds = und
           )}
         </div>
         {aiFailedBanner}
+        {sourceNotice}
         {optOutNotice}
         {/* Task 6 : carte suggestion d'identité — indépendante du détail,
             rendue dès que ai_suggestions porte une suggestion identity. */}
@@ -372,6 +381,7 @@ export default function DocumentMetaPanel({ docId, types = [], aiFailedIds = und
         )}
       </div>
       {aiFailedBanner}
+      {sourceNotice}
       {optOutNotice}
 
       {/* Task 6 : carte suggestion d'identité — au-dessus des sections
