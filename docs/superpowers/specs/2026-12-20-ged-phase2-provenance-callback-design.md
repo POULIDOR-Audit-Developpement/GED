@@ -75,13 +75,21 @@ retour de toute façon — un champ de plus sans valeur).
    cryptographique) — `uploaded_by` (client_id du SA réel) reste la trace
    incontestable ; documenté dans API.md.
 3. **Enfilage du job `notify`** (miroir du `sync`, zéro nouvelle table) :
+   - **GARDE « première extraction »** : le notify ne part que si
+     `text_content` était NULL avant extraction — un réindex manager sur un
+     document déjà extrait **ne re-notifie pas** (l'app déposante a déjà reçu
+     le callback d'ingestion ; principe « jamais d'enrichissement
+     rétroactif », phase 1). La branche pivot-échec est bien une première
+     extraction (texte jamais extrait) → notifie.
    - **par le job `meta` à sa complétion** (succès OU échec — `ai.rs`, après
      `complete_job`/records) ;
    - **par `process_extract` dans les branches SANS meta** (échec de
      classification sans type, opt-out, IA désactivée, mime skipped, échec
      d'extraction pivot sans classification réussie) ;
-   - **jamais** si `source_app` IS NULL (garde à l'enfilage, INSERT loggé
-     best-effort comme le sync).
+   - **jamais** si `source_app` IS NULL, ni si `source_app == app_slug`
+     (auto-dépôt ged-am : aucun endpoint récepteur chez soi — garde
+     builder check Q2) ;
+   - INSERT loggé best-effort comme le sync.
    *Pourquoi pas un notify enfilé par extract en parallèle de meta* : le
    polling doc-ia dure jusqu'à la patience (60-180 s) — le callback partirait
    avec des résultats partiels. Le job `identity` (scan local < 1 s, enfilé en
@@ -159,4 +167,27 @@ retour de toute façon — un champ de plus sans valeur).
 - Wording exacts, mapping des statuts (builder tranchera les cas limite
   « typé manuellement à l'upload » → `done` avec `ai_suggested=false`).
 - ged-am : tests (sourceApp shape, 422 header, notify après meta, outbox
-  appelée, discovery ratée → retry, opt-out → skipped, sans source_app → rien).
+  appelée, discovery ratée → retry, opt-out → skipped, sans source_app → rien,
+  réindex → pas de notify, auto-dépôt → pas de notify).
+
+## Calls du concepteur (builder check 2026-12-20)
+
+- **Q1 (réindex)** : callback sur PREMIÈRE extraction uniquement — garde
+  `text_content IS NULL` avant extraction (intégrée au design §3).
+- **Q2 (déposant sans récepteur)** : garde auto-slug (`source_app ==
+  app_slug` → skip) + contrat documenté : « `X-App-Slug` n'est envoyé que par
+  les apps qui implémentent `/api/m2m/ged-results` » (API.md). Une app qui
+  adopte le header sans récepteur produit des dead-letters outbox (bornées :
+  10 retries) — assumé, visible.
+- **Q3 (posture endpoint inv-si)** : tout SA du parc est accepté
+  (`require_service_account()`) — même niveau de confiance que le header
+  D1 (parc interne, SA administrés par le même opérateur). Resserrement
+  possible plus tard (allowlist client_id) sans rupture de contrat.
+- **Q4 (backfill)** : la migration 022 **backfilles la provenance** des
+  dépôts historiques fiables : `UPDATE documents SET source_app='inv-si'
+  WHERE source_app IS NULL AND metadata->>'source' = 'inv-si'` (le
+  `source: "smoke"` de gestion-mobile n'est pas un slug → ignoré).
+  **PAS de callbacks rétroactifs** (principe phase 1 : jamais
+  d'enrichissement rétroactif ; les jobs notify n'existent que sur
+  ingestion).
+- **Q5 (`sourceApp` dans l'UI)** : à l'utilisateur (tâche front ou pas).
