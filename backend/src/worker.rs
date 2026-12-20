@@ -832,10 +832,7 @@ async fn process_extract(
                 // extraction → TERMINAL `failed` + sync + notify app
                 // déposante (`pending` jamais terminal).
                 match ocr_fallback(&full, mime, ged).await {
-                    Ok(text)
-                        if text.trim().chars().count() >= SCAN_TEXT_THRESHOLD
-                            || text_content.is_some() =>
-                    {
+                    Ok(text) if !text.trim().is_empty() || text_content.is_some() => {
                         finalize_indexed_text(
                             state,
                             ged,
@@ -1028,6 +1025,196 @@ async fn process_extract(
             {
                 error!("❌ Enqueue job sync ({document_id}) : {err}");
             }
+        }
+    }
+}
+
+/// Phase 3 (lecture unique) : écrit le texte doc-ia — garde
+/// `text_content IS NULL` (le premier résultat qui écrit gagne :
+/// classification puis méta) + `search_status='indexed'`, puis enfile
+/// `identity` (scan local sur le texte doc-ia) + `sync` (indexer le
+/// texte). `false` si texte trop court (< [`SCAN_TEXT_THRESHOLD`]) ou déjà
+/// écrit. Jamais d'échec propagé (best-effort, miroir phases 1-2).
+pub async fn capture_docia_text(state: &AppState, document_id: &str, text: &str) -> bool {
+    if text.trim().chars().count() < SCAN_TEXT_THRESHOLD {
+        return false;
+    }
+    let updated = sqlx::query(
+        "UPDATE documents SET text_content = $2, search_status='indexed' \
+         WHERE id = $1 AND text_content IS NULL",
+    )
+    .bind(document_id)
+    .bind(text)
+    .execute(&state.pool)
+    .await;
+    match updated {
+        Ok(res) if res.rows_affected() == 1 => {
+            let identity_pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'identity' \
+                 AND state IN ('pending','running')",
+            )
+            .bind(document_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
+            if identity_pending == 0 {
+                let identity_job_id = uuid::Uuid::new_v4().to_string();
+                if let Err(err) = sqlx::query(
+                    "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+                )
+                .bind(&identity_job_id)
+                .bind(document_id)
+                .execute(&state.pool)
+                .await
+                {
+                    error!("❌ Enqueue job identity ({document_id}) : {err}");
+                }
+            }
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            true
+        }
+        Ok(_) => false, // texte déjà écrit (classify puis méta : le premier gagne)
+        Err(err) => {
+            error!("❌ Écriture text_content doc-ia ({document_id}) : {err}");
+            false
+        }
+    }
+}
+
+/// Phase 3 (lecture unique) : le texte est-il déjà renseigné ? — distingue
+/// capture-false « déjà écrit par un chemin concurrent » (pas de fallback)
+/// de capture-false « texte doc-ia absent/court » (fallback OCR une fois).
+pub async fn text_content_present(pool: &sqlx::PgPool, document_id: &str) -> bool {
+    let (text,): (Option<String>,) =
+        sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
+            .bind(document_id)
+            .fetch_one(pool)
+            .await
+            .unwrap_or((None,));
+    text.is_some()
+}
+
+/// Phase 3 (lecture unique) : fallback OCR — UNE tentative, puis la même
+/// finalisation que [`capture_docia_text`] (texte accepté tel quel, miroir
+/// historique T1). `false` = OCR en échec → l'appelant pose
+/// `search_status='failed'` + sync (terminal, `pending` jamais terminal).
+pub async fn ocr_fallback_finalize(
+    state: &AppState,
+    ged: &GedSettings,
+    document_id: &str,
+    full: &StdPath,
+    mime: &str,
+) -> bool {
+    match crate::extraction::ocr_fallback(full, mime, ged).await {
+        Ok(text) if text.trim().chars().count() >= SCAN_TEXT_THRESHOLD => {
+            let updated = sqlx::query(
+                "UPDATE documents SET text_content = $2, search_status='indexed' \
+                 WHERE id = $1 AND text_content IS NULL",
+            )
+            .bind(document_id)
+            .bind(&text)
+            .execute(&state.pool)
+            .await;
+            match updated {
+                Ok(res) if res.rows_affected() == 1 => {
+                    let identity_pending: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 \
+                         AND job_type = 'identity' AND state IN ('pending','running')",
+                    )
+                    .bind(document_id)
+                    .fetch_one(&state.pool)
+                    .await
+                    .unwrap_or(0);
+                    if identity_pending == 0 {
+                        let identity_job_id = uuid::Uuid::new_v4().to_string();
+                        if let Err(err) = sqlx::query(
+                            "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'identity')",
+                        )
+                        .bind(&identity_job_id)
+                        .bind(document_id)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            error!("❌ Enqueue job identity ({document_id}) : {err}");
+                        }
+                    }
+                    let sync_job_id = uuid::Uuid::new_v4().to_string();
+                    if let Err(err) = sqlx::query(
+                        "INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')",
+                    )
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+                    {
+                        error!("❌ Enqueue job sync ({document_id}) : {err}");
+                    }
+                    info!(
+                        "📄 Document {document_id} : fallback OCR écrit ({} car.)",
+                        text.trim().chars().count()
+                    );
+                }
+                // Texte déjà écrit par un chemin concurrent (classify) — ok.
+                _ => {}
+            }
+            true
+        }
+        Ok(_) => {
+            // OCR sans texte exploitable : terminal `failed` (jamais
+            // `pending`), sync par titre.
+            if let Err(db_err) =
+                sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+            }
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            warn!(
+                "⚠️ Document {document_id} : OCR fallback sans texte exploitable — terminal failed"
+            );
+            false
+        }
+        Err(err) => {
+            if let Err(db_err) =
+                sqlx::query("UPDATE documents SET search_status='failed' WHERE id = $1")
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Document {document_id} : search_status='failed' impossible : {db_err}");
+            }
+            let sync_job_id = uuid::Uuid::new_v4().to_string();
+            if let Err(err) =
+                sqlx::query("INSERT INTO jobs (id, document_id, job_type) VALUES ($1, $2, 'sync')")
+                    .bind(&sync_job_id)
+                    .bind(document_id)
+                    .execute(&state.pool)
+                    .await
+            {
+                error!("❌ Enqueue job sync ({document_id}) : {err}");
+            }
+            warn!("⚠️ Document {document_id} : OCR fallback en échec ({err}) — terminal failed");
+            false
         }
     }
 }

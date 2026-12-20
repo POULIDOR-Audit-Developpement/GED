@@ -1281,15 +1281,22 @@ async fn extract_failure_pivots_to_docia_and_completes_chain() {
     assert_eq!(attempts, 1, "une seule tentative consommée");
     assert!(last_error.is_some(), "last_error tracé");
 
-    let (search_status, type_id, ai_suggested): (String, Option<String>, bool) =
-        sqlx::query_as("SELECT search_status, type_id, ai_suggested FROM documents WHERE id = $1")
-            .bind(&id)
-            .fetch_one(&ctx.state.pool)
-            .await
-            .expect("doc relu");
+    let (search_status, type_id, ai_suggested, text_dbg): (
+        String,
+        Option<String>,
+        bool,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT search_status, type_id, ai_suggested, text_content FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("doc relu");
+    eprintln!("DEBUG pivot: search={search_status} type={type_id:?} text={text_dbg:?}");
     assert_eq!(
-        search_status, "failed",
-        "extraction locale en échec : {search_status}"
+        search_status, "indexed",
+        "texte doc-ia capturé même sur PDF corrompu (lecture unique) : {search_status}"
     );
     assert_eq!(type_id.as_deref(), Some(SEED_FACTURE), "type posé PAR L'IA");
     assert!(ai_suggested, "badge ai_suggested");
@@ -1323,8 +1330,8 @@ async fn extract_failure_pivots_to_docia_and_completes_chain() {
         "sync enfilé : {autres:?}"
     );
     assert!(
-        !autres.contains(&"identity".to_string()),
-        "identity ABSENT (pas de texte local) : {autres:?}"
+        autres.contains(&"identity".to_string()),
+        "identity enfilé (texte doc-ia écrit — lecture unique) : {autres:?}"
     );
 
     assert_eq!(
@@ -1806,13 +1813,12 @@ async fn scan_probe_ko_ocr_terminal_failed() {
     ctx.teardown().await;
 }
 
-/// B. Scan + doc-ia SAIN à la sonde → chemin IA pending : job extract
-/// terminé, `search_status` reste `pending` (le texte viendra de doc-ia),
-/// `classify` enfilé (doc sans type), PAS d'identity/sync/notify à ce
-/// stade, et PAS d'OCR (job rapide — pas de tesseract dans le chemin
-/// nominal, Review Focus 1).
+/// B'. Scan + sonde doc-ia OK mais ANALYSES MUETTES (aucun POST mocké) →
+/// classification en échec → fallback OCR (une fois, vide sur scan simulé)
+/// → TERMINAL `failed` + sync + notify (Review Focus 4). Variante de
+/// scan_post_fails (503) : ici l'analyse n'aboutit jamais (404).
 #[tokio::test]
-async fn scan_probe_ok_ai_pending_no_ocr() {
+async fn scan_analyses_mute_falls_back_to_ocr() {
     let Some(ctx) = mount_with_timeout(true, "10000", &[]).await else {
         return;
     };
@@ -1831,24 +1837,16 @@ async fn scan_probe_ok_ai_pending_no_ocr() {
             .fetch_one(&ctx.state.pool)
             .await
             .expect("doc relu");
-    assert_eq!(search_status, "pending", "texte en attente doc-ia");
-
-    // La classification doc-ia tourne INLINE dans le job extract (pas de
-    // job `classify` séparé sur l'ingestion) ; sans texte écrit, PAS
-    // d'identity/sync — et le notify part de `extract` (pas de méta
-    // enfilée, mock analyse absent → classification en échec).
-    let mut types = sqlx::query_scalar::<_, String>(
-        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
-    )
-    .bind(&id)
-    .fetch_all(&ctx.state.pool)
-    .await
-    .expect("jobs lus");
-    types.sort();
-    assert_eq!(
-        types,
-        vec!["extract".to_string(), "notify".to_string()],
-        "pas d'identity/sync/notify-prématuré : {types:?}"
+    assert_eq!(search_status, "failed", "OCR vide : terminal failed");
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT event FROM ai_events WHERE document_id = $1")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("events lus");
+    assert!(
+        events.contains(&"classify_failed".to_string()),
+        "classify_failed tracé : {events:?}"
     );
 
     // Chemin nominal = pas d'OCR (le fallback tesseract prendrait 10-60 s) ;
@@ -1857,5 +1855,216 @@ async fn scan_probe_ok_ai_pending_no_ocr() {
         elapsed < std::time::Duration::from_secs(8),
         "aucun OCR dans le chemin nominal : {elapsed:?}"
     );
+    ctx.teardown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3, Task 3 — capture du texte doc-ia : `result.text` alimente
+// `text_content` (+ indexed) INDÉPENDAMMENT du succès type/méta, puis
+// identity + sync enfilés. Fallback OCR (une fois) si doc-ia muet ou sans
+// texte — terminal `failed` si l'OCR n'apporte rien.
+// ---------------------------------------------------------------------------
+
+/// Scan + IA ON + doc-ia complet (texte LONG dans result.text) → après
+/// extract : `text_content` = le TEXTE DOC-IA (pas d'OCR), `indexed`,
+/// identity + sync enfilés APRÈS l'écriture, notify (par méta).
+#[tokio::test]
+async fn scan_text_captured_from_docia_result() {
+    let Some(ctx) =
+        mount_with_timeout(true, "10000", &[("inv-si", "INV SI", "http://inv-si.test")]).await
+    else {
+        return;
+    };
+    let id = scan_setup(&ctx, Some("inv-si")).await;
+    // Sonde + analyse classify : POST 202 + GET done avec TEXTE LONG doc-ia.
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "t1").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "t1", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "TEXTE DOC-IA LONG POUR LA RECHERCHE 1234567890",
+                "classification": [{"code": "facture", "confidence": 0.9, "alternates": []}],
+                "fields": {}, "warnings": []
+            },
+            "error": null, "created_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    assert!(
+        run_once(&ctx.state, &ctx.ged).await,
+        "extract traité (classify inline)"
+    );
+    // Drain : méta → notify → identity/sync éventuels.
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+
+    let (text, search_status): (Option<String>, String) =
+        sqlx::query_as("SELECT text_content, search_status FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    let jobs_dbg: Vec<(String, String)> =
+        sqlx::query_as("SELECT job_type, state FROM jobs WHERE document_id = $1 ORDER BY job_type")
+            .bind(&id)
+            .fetch_all(&ctx.state.pool)
+            .await
+            .expect("jobs dbg");
+    eprintln!("DEBUG scan: search={search_status} text={text:?} jobs={jobs_dbg:?}");
+    assert_eq!(
+        search_status, "indexed",
+        "texte doc-ia écrit : {search_status}"
+    );
+    let text = text.expect("text_content renseigné");
+    assert!(
+        text.contains("TEXTE DOC-IA"),
+        "le texte vient de doc-ia (vision), pas de l'OCR : {text:?}"
+    );
+
+    let mut types = sqlx::query_scalar::<_, String>(
+        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs lus");
+    types.sort();
+    assert!(
+        types.contains(&"identity".to_string()),
+        "identity enfilé APRÈS le texte : {types:?}"
+    );
+    assert!(
+        types.contains(&"sync".to_string()),
+        "sync enfilé APRÈS le texte : {types:?}"
+    );
+    assert_eq!(
+        notify_count(&ctx.state.pool, &id).await,
+        1,
+        "notify par méta (phase 2 inchangée)"
+    );
+    ctx.teardown().await;
+}
+
+/// Scan + IA ON + POST doc-ia en 503 → fallback OCR UNE FOIS (tesseract
+/// sur scan simulé → texte vide) → TERMINAL `failed` + sync + notify
+/// (Review Focus 4 : OCR vide n'est jamais `indexed`) ; PAS de second
+/// fallback ni de retry (envoi/OCR unique).
+#[tokio::test]
+async fn scan_post_fails_falls_back_to_ocr_once() {
+    let Some(ctx) =
+        mount_with_timeout(true, "800", &[("inv-si", "INV SI", "http://inv-si.test")]).await
+    else {
+        return;
+    };
+    let id = scan_setup(&ctx, Some("inv-si")).await;
+    mount_docia_models(&ctx.ai_server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/analyses"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&ctx.ai_server)
+        .await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+
+    let (search_status,): (String,) =
+        sqlx::query_as("SELECT search_status FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert_eq!(search_status, "failed", "OCR vide : terminal failed");
+    let syncs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE document_id = $1 AND job_type = 'sync'",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("jobs sync");
+    assert_eq!(syncs, 1, "sync par titre même en échec OCR");
+    // Envoi unique : le POST 503 a été tenté UNE fois.
+    let calls = docia_posts_count(&ctx.ai_server).await;
+    assert_eq!(calls, 1, "envoi unique (aucun retry ged-am)");
+    ctx.teardown().await;
+}
+
+/// Compteur d'analyses doc-ia (POST /api/v1/analyses) — miroir test_worker.
+async fn docia_posts_count(server: &MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|req| req.url.path() == "/api/v1/analyses" && req.method.as_str() == "POST")
+        .count()
+}
+
+/// Phase 3, Task 3 — doc TYPÉ à l'upload (pas de classification) + scan :
+/// `extract_meta` est le SEUL lecteur doc-ia → son `result.text` alimente
+/// `text_content` (+ indexed + identity/sync). Regression critique : sans
+/// capture méta, les scans typés perdaient tout texte (avant : OCR local).
+#[tokio::test]
+async fn meta_captures_docia_text_for_typed_scan() {
+    let Some(ctx) =
+        mount_with_timeout(true, "10000", &[("inv-si", "INV SI", "http://inv-si.test")]).await
+    else {
+        return;
+    };
+    let id = scan_setup(&ctx, Some("inv-si")).await;
+    // Doc TYPÉ à l'upload → pas de classification ; méta = seul lecteur.
+    // titre = filename (garde d'écriture du titre IA : ne s'applique que si
+    // le titre est encore le défaut d'upload).
+    sqlx::query("UPDATE documents SET type_id = $2, titre = 'doc.pdf' WHERE id = $1")
+        .bind(&id)
+        .bind(SEED_FACTURE)
+        .execute(&ctx.state.pool)
+        .await
+        .expect("typage upload");
+    mount_docia_models(&ctx.ai_server).await;
+    mount_docia_post(&ctx.ai_server, "m2").await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/analyses/m2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "m2", "status": "done", "processor": "text-v1",
+            "result": {
+                "text": "TEXTE DOC-IA MÉTA POUR LA RECHERCHE 9876543210",
+                "classification": [],
+                "fields": {"titre": {"value": "Facture scannée", "confidence": 0.9}},
+                "warnings": []
+            },
+            "error": null, "created_at": "2026-01-01T00:00:00Z",
+            "finished_at": "2026-01-01T00:00:01Z"
+        })))
+        .mount(&ctx.ai_server)
+        .await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    // Drain : méta → notify → identity/sync.
+    for _ in 0..6 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+
+    let (text, search_status, ai_meta): (Option<String>, String, Option<Value>) = sqlx::query_as(
+        "SELECT text_content, search_status, ai_meta_keys FROM documents WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&ctx.state.pool)
+    .await
+    .expect("doc relu");
+    assert_eq!(search_status, "indexed", "texte doc-ia écrit par méta");
+    let text = text.expect("text_content");
+    assert!(
+        text.contains("TEXTE DOC-IA"),
+        "texte vient de doc-ia (vision) : {text:?}"
+    );
+    let meta_non_vide = ai_meta
+        .as_ref()
+        .map(|v| !v.as_array().unwrap_or(&vec![]).is_empty())
+        .unwrap_or(false);
+    assert!(meta_non_vide, "métadonnées suggérées (titre)");
     ctx.teardown().await;
 }

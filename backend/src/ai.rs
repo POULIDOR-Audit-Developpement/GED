@@ -26,6 +26,7 @@ use hub_client::state::AppState;
 use crate::docia;
 use crate::routes::documents::recompute_for_document;
 use crate::settings::GedSettings;
+use crate::worker::{capture_docia_text, ocr_fallback_finalize, text_content_present};
 
 /// Suggestion du job `meta` (Task 5) — tous les champs facultatifs : une
 /// réponse partielle reste exploitable (seuls les champs présents et utiles
@@ -162,6 +163,9 @@ pub async fn classify_document(
     else {
         warn!("🤖 IA {document_id} : doc-ia indisponible (POST) — aucun enrichissement");
         record_event(pool, document_id, "classify_failed", None).await;
+        // Phase 3 (lecture unique) : doc-ia muet → fallback OCR UNE fois
+        // (l'appelant ne re-essaie pas ; `pending` jamais terminal).
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
         return false;
     };
 
@@ -172,15 +176,32 @@ pub async fn classify_document(
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 IA {document_id} : patience doc-ia épuisée — aucun enrichissement");
         record_event(pool, document_id, "classify_failed", None).await;
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
     if status != "done" {
         warn!("🤖 IA {document_id} : doc-ia status={status} — aucun enrichissement");
         record_event(pool, document_id, "classify_failed", None).await;
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
         return false;
     }
     let result = corps.get("result").cloned().unwrap_or(Value::Null);
+
+    // Phase 3 (lecture unique) : le texte doc-ia alimente la recherche —
+    // écriture INDÉPENDANTE du succès du typage (garde `text_content IS
+    // NULL` : le premier résultat qui écrit gagne). Texte trop court ou
+    // absent → fallback OCR (une tentative) via le worker.
+    if !capture_docia_text(
+        state,
+        document_id,
+        result.get("text").and_then(Value::as_str).unwrap_or(""),
+    )
+    .await
+        && !text_content_present(&state.pool, document_id).await
+    {
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+    }
 
     // 6. Revalidation : le code doit être une clé du catalogue filtré
     //    (défense en profondeur — doc-ia rejette déjà les codes hors
@@ -367,11 +388,14 @@ pub async fn extract_meta(
         // (l'utilisateur le voit dans le panneau métadonnées au lieu du
         // silence) — best-effort, jamais bloquant.
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
+        // Phase 3 (lecture unique) : doc-ia muet → fallback OCR UNE fois.
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 meta {document_id} : patience doc-ia épuisée — aucun enrichissement");
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
@@ -381,6 +405,20 @@ pub async fn extract_meta(
         return false;
     }
     let result = corps.get("result").cloned().unwrap_or(Value::Null);
+
+    // Phase 3 (lecture unique) : capture du texte doc-ia — INDÉPENDANTE du
+    // succès méta (le premier résultat qui écrit gagne ; classify écrit
+    // déjà quand il a tourné). Texte absent/court → fallback OCR une fois.
+    if !capture_docia_text(
+        state,
+        document_id,
+        result.get("text").and_then(Value::as_str).unwrap_or(""),
+    )
+    .await
+        && !text_content_present(&state.pool, document_id).await
+    {
+        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+    }
 
     // 4. Mapping de la réponse doc-ia → MetaSuggestion (structure des
     //    gardes d'écriture INCHANGÉE) : fields{key:{value,confidence}}.
