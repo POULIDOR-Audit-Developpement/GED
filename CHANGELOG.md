@@ -1,3 +1,25 @@
+## [0.32.0] - 20 décembre 2026
+
+### ⚡ Lecture unique — le texte doc-ia alimente la recherche, OCR en fallback
+
+- **Une seule lecture par document** (design 2026-12-20-lecture-unique) :
+  `extract` ne lance plus tesseract — pdftotext seul → PDF numérique = chemin
+  historique (~15-30 s) ; scan/image détecté (< 20 car.) → **sonde doc-ia
+  rapide (2 s)** → chemin IA pending (le texte viendra de la vision doc-ia,
+  écrit dans `text_content` par classify/méta avec garde anti-course) ou OCR
+  immédiat si doc-ia muet (miroir historique). Scannés ~2-3 min → ~30 s-1 min.
+- **Fallback OCR encadré** : `ocr_fallback` (tesseract) n'exécute plus que
+  dans les fallbacks désignés (IA off, opt-out, doc-ia muet à la sonde, texte
+  doc-ia absent) ; OCR vide/échec sur première extraction → terminal
+  `failed` + sync par titre — `pending` jamais terminal.
+- **Bonus pivot** : les PDF corrompus (pivot doc-ia, phase 1) deviennent
+  cherchables — leur texte doc-ia alimente `text_content` + identity/sync.
+- **Relance manuelle** : « Détecter par l'IA » capture aussi le texte
+  doc-ia (lecture unique sur toute voie doc-ia).
+- **Tests** : extraction pure (6), scans sonde KO/OK, capture classify/
+  méta-typed (régression critique : les scans typés gardaient tout texte),
+  fallback 503 (envoi unique), pivot mis à jour au nouveau contrat ; dette
+  fmt soldée.
 ## [0.31.0] - 20 décembre 2026
 
 ### ⚡ Phase 2 — provenance de dépôt + callback des résultats IA vers l'app déposante
