@@ -17,6 +17,15 @@ Deux objectifs :
 2. **Callback** : notifier l'app déposante des résultats IA en fin de chaîne,
    avec **livraison garantie** (outbox du hub-client, 10 retries backoff 30·2ⁿ).
 
+## Principe architecte (décision utilisateur 2026-12-20)
+
+**La GED reste GÉNÉRIQUE.** Un seul contrat de callback
+(`POST /api/m2m/ged-results`, payload standard, slug cible = `source_app`) —
+**aucune spécialisation par app côté ged-am**, jamais. Chaque app déposante
+gère SA PROPRE réception et SA PROPRE personnalisation des résultats (endpoint
+récepteur, rapprochement métier, affichage). Sinon : dette logicielle énorme
+côté GED. Ce principe prime sur toute évolution future de ce contrat.
+
 ## Décisions déjà prises (conversation 2026-12-17)
 
 - **D1 — provenance = header `X-App-Slug`** (précédent parc : ged-am →
