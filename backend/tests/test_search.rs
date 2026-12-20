@@ -1101,6 +1101,7 @@ fn doc_row(metadata: Option<Value>) -> DocumentRow {
         ai_meta_keys: serde_json::json!([]),
         ai_meta_suggested: false,
         ai_opt_out: false,
+        source_app: None,
     }
 }
 
