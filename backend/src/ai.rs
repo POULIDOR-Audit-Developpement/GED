@@ -26,7 +26,7 @@ use hub_client::state::AppState;
 use crate::docia;
 use crate::routes::documents::recompute_for_document;
 use crate::settings::GedSettings;
-use crate::worker::{capture_docia_text, ocr_fallback_finalize, text_content_present};
+use crate::worker::{capture_docia_text, fallback_ocr_if_needed, text_content_present};
 
 /// Suggestion du job `meta` (Task 5) — tous les champs facultatifs : une
 /// réponse partielle reste exploitable (seuls les champs présents et utiles
@@ -165,7 +165,7 @@ pub async fn classify_document(
         record_event(pool, document_id, "classify_failed", None).await;
         // Phase 3 (lecture unique) : doc-ia muet → fallback OCR UNE fois
         // (l'appelant ne re-essaie pas ; `pending` jamais terminal).
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
         return false;
     };
 
@@ -176,14 +176,14 @@ pub async fn classify_document(
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 IA {document_id} : patience doc-ia épuisée — aucun enrichissement");
         record_event(pool, document_id, "classify_failed", None).await;
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
     if status != "done" {
         warn!("🤖 IA {document_id} : doc-ia status={status} — aucun enrichissement");
         record_event(pool, document_id, "classify_failed", None).await;
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
         return false;
     }
     let result = corps.get("result").cloned().unwrap_or(Value::Null);
@@ -200,7 +200,7 @@ pub async fn classify_document(
     .await
         && !text_content_present(&state.pool, document_id).await
     {
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
     }
 
     // 6. Revalidation : le code doit être une clé du catalogue filtré
@@ -389,13 +389,13 @@ pub async fn extract_meta(
         // silence) — best-effort, jamais bloquant.
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
         // Phase 3 (lecture unique) : doc-ia muet → fallback OCR UNE fois.
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let Some(corps) = docia::poll_analysis(state, &analysis_id, ged.ged_ai_timeout_ms).await else {
         warn!("🤖 meta {document_id} : patience doc-ia épuisée — aucun enrichissement");
         record_event(pool, document_id, "meta_failed", type_code.as_deref()).await;
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
         return false;
     };
     let status = corps.get("status").and_then(Value::as_str).unwrap_or("");
@@ -417,7 +417,7 @@ pub async fn extract_meta(
     .await
         && !text_content_present(&state.pool, document_id).await
     {
-        let _ = ocr_fallback_finalize(state, ged, document_id, &chemin, mime).await;
+        fallback_ocr_if_needed(state, ged, document_id, &chemin, mime).await;
     }
 
     // 4. Mapping de la réponse doc-ia → MetaSuggestion (structure des

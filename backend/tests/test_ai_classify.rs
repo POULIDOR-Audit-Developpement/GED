@@ -2068,3 +2068,61 @@ async fn meta_captures_docia_text_for_typed_scan() {
     assert!(meta_non_vide, "métadonnées suggérées (titre)");
     ctx.teardown().await;
 }
+
+/// Phase 3, Task 2/revue C1 — RÉINDEX d'un scan (IA ON + sonde OK) : le
+/// chemin IA-pending est réservé à la première extraction. Sur réindex
+/// (text_content déjà présent) : OCR immédiat + miroir historique
+/// (finalize tel quel + sync), PAS de pending résiduel, PAS de notify,
+/// PAS d'appel doc-ia.
+#[tokio::test]
+async fn scan_reindex_keeps_indexed_and_syncs() {
+    let Some(ctx) = mount_with_timeout(true, "10000", &[]).await else {
+        return;
+    };
+    // Sonde OK : GET /models mocké (le POST /analyses ne doit JAMAIS partir).
+    mount_docia_models(&ctx.ai_server).await;
+    let id = insert_doc(&ctx.state.pool, Some(SEED_FACTURE), None, None).await;
+    sqlx::query(
+        "UPDATE documents SET source_app = 'inv-si', text_content = 'déjà extrait' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&ctx.state.pool)
+    .await
+    .expect("source_app + text existant (réindex)");
+    std::fs::write(ctx.uploads.path().join(format!("{id}.pdf")), scan_pdf())
+        .expect("écriture scan");
+    insert_job(&ctx.state.pool, &id, "extract").await;
+
+    assert!(run_once(&ctx.state, &ctx.ged).await, "extract traité");
+    for _ in 0..3 {
+        run_once(&ctx.state, &ctx.ged).await;
+    }
+
+    let (search_status, text): (String, Option<String>) =
+        sqlx::query_as("SELECT search_status, text_content FROM documents WHERE id = $1")
+            .bind(&id)
+            .fetch_one(&ctx.state.pool)
+            .await
+            .expect("doc relu");
+    assert_eq!(search_status, "indexed", "réindex OCR : re-indexé");
+    assert!(text.is_some(), "texte OCR écrit (miroir historique)");
+
+    let mut types = sqlx::query_scalar::<_, String>(
+        "SELECT job_type FROM jobs WHERE document_id = $1 ORDER BY job_type",
+    )
+    .bind(&id)
+    .fetch_all(&ctx.state.pool)
+    .await
+    .expect("jobs lus");
+    types.sort();
+    types.dedup();
+    assert_eq!(
+        types,
+        vec!["extract", "sync"],
+        "sync enfilé (re-pusher l'état), PAS de méta/identity/notify : {types:?}"
+    );
+
+    let calls = docia_posts_count(&ctx.ai_server).await;
+    assert_eq!(calls, 0, "réindex : zéro appel doc-ia");
+    ctx.teardown().await;
+}

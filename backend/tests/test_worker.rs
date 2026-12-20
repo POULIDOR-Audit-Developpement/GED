@@ -1707,22 +1707,6 @@ async fn meta_job_never_enqueued_on_reindex() {
     while run_once(&ctx.state, &ctx.ged).await {}
 
     let calls = docia_posts(&ai).await;
-    eprintln!("DEBUG docia_posts={calls}");
-    let jobs_dump: Vec<(String, String)> =
-        sqlx::query_as("SELECT job_type, state FROM jobs WHERE document_id = $1 ORDER BY job_type")
-            .bind(&id)
-            .fetch_all(&ctx.state.pool)
-            .await
-            .expect("jobs dump");
-    eprintln!("DEBUG jobs={jobs_dump:?} text={:?}", {
-        let (t,): (Option<String>,) =
-            sqlx::query_as("SELECT text_content FROM documents WHERE id = $1")
-                .bind(&id)
-                .fetch_one(&ctx.state.pool)
-                .await
-                .expect("doc");
-        t
-    });
     assert_eq!(calls, 0, "réindex : zéro appel IA");
     let metas: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM jobs WHERE document_id = $1 AND job_type = 'meta'",
