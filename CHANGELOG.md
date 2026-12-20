@@ -1,3 +1,29 @@
+## [0.31.0] - 20 décembre 2026
+
+### ⚡ Phase 2 — provenance de dépôt + callback des résultats IA vers l'app déposante
+
+- **Provenance** (migration 022) : header `X-App-Slug` sur `POST /api/documents`
+  (charset slug strict, 422 sinon) → `documents.source_app`, exposé en
+  `sourceApp` ; backfill des dépôts historiques inv-si
+  (`metadata->>'source'='inv-si'`) ; `uploaded_by` (client_id SA) reste la
+  trace incontestable. Front : mention « Déposé par {app} (M2M) » dans le
+  panneau.
+- **Callback résultats IA** : job `notify` enfilé en fin de chaîne (par
+  `meta` à sa complétion, ou par `extract` dans les branches sans méta) —
+  première extraction uniquement, jamais auto-dépôt ni dépôt humain.
+  `process_notify` résout l'app déposante par découverte Hub et enfile un
+  `POST {app}/api/m2m/ged-results` dans l'OUTBOX GARANTIE (auth M2M
+  régénérée à la livraison, 10 retries backoff 30·2ⁿ) ; event `ai_notified`.
+  Payload générique : ged_document_id, type (code/libellé/ai_suggested),
+  metadata, ai_meta_keys, identity, status (done/failed/skipped/no_ai).
+  Principe architecte : la GED reste générique, zéro spécialisation par app —
+  chaque app déposante gère son récepteur et sa personnalisation.
+- **Contrat inter-apps documenté** dans docs/API.md (section Dépôt M2M).
+- **Tests** : provenance (shape/backfill), header hostile 422 sans écriture,
+  enfilage notify (5 cas : méta/échec/réindex/auto-dépôt/humain), outbox
+  (enfilement + retry découverte + payload opt-out) — 31 binaires verts,
+  boot Docker vérifié (migration 022 + health).
+
 ## [0.30.1] - 18 décembre 2026
 
 ### 🔗 sync hub-mcp 0.17.0 durci
