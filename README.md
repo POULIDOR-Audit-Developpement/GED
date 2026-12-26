@@ -107,11 +107,12 @@ lu depuis le client) :
 
 Les fichiers sont stockés sur un **volume hôte en bind mount** — `docker-compose.yml`
 monte `${GED_STORAGE_DIR}:/app/uploads`. Le répertoire doit exister et appartenir à
-**uid/gid 999** (appuser de l'image Rust — le template Python utilise 1000) :
+**uid/gid 1000** (appuser de l'image, épinglé à 1000 — même convention que le template
+Python et doc-ia) :
 
 ```bash
 sudo mkdir -p /mnt/data2/ged/uploads
-sudo chown -R 999:999 /mnt/data2/ged
+sudo chown -R 1000:1000 /mnt/data2/ged
 # .env :
 GED_STORAGE_DIR=/mnt/data2/ged/uploads
 ```
