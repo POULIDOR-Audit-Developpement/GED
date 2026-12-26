@@ -1,3 +1,17 @@
+## [0.32.1] - 26 décembre 2026
+
+### ⚡ UID/GID appuser épinglés à 1000 — fichiers du volume de nouveau lisibles
+
+- **Correctif d'exploitation** : `useradd --system` allouait un UID non
+  déterministe (999) différent du propriétaire des bind mounts hôte (1000)
+  → `Permission denied` sur tous les fichiers du volume `uploads` (mode
+  600) après le rebuild du 26/12, et écritures impossibles dans les
+  sous-dossiers 755. `Dockerfile.backend` épingle désormais
+  `groupadd --gid 1000` + `useradd --uid 1000 --gid 1000` (couvre api et
+  worker) — même convention que le template Python et doc-ia.
+- **Docs** : `docker-compose.yml`, `.env.example`, `README.md` — uid/gid
+  requis 1000 (au lieu de 999).
+
 ## [0.32.0] - 20 décembre 2026
 
 ### ⚡ Lecture unique — le texte doc-ia alimente la recherche, OCR en fallback
