@@ -70,9 +70,16 @@ COPY --from=builder /build/target/release/ged-am /usr/local/bin/ged-am
 
 # Dossiers d'exécution (credentials registry, uploads) — propriété de
 # l'utilisateur applicatif (piège « PermissionError /app/storage »).
-RUN useradd --system --no-create-home --shell /usr/sbin/nologin appuser \
+#
+# UID/GID ÉPINGLÉS à 1000 (convention du parc : le template Python utilise
+# 1000, doc-ia tourne en 1000:1000). Ne PAS utiliser `useradd --system` :
+# il alloue un UID non déterministe dans la plage système (999 ici), différent
+# du propriétaire des bind mounts hôte → « Permission denied » sur tous les
+# fichiers du volume après un rebuild (incident 26/12/2026).
+RUN groupadd --gid 1000 appuser \
+    && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin appuser \
     && mkdir -p /app/storage /app/uploads \
-    && chown -R appuser /app/storage /app/uploads
+    && chown -R appuser:appuser /app/storage /app/uploads
 USER appuser
 
 # Port non privilégié → aucune cap nécessaire (le compose ajoute
