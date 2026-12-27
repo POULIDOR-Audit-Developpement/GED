@@ -2,12 +2,13 @@
 # Les deps reqwest/sqlx/axum/etc. arrivent avec les tâches suivantes du plan.
 [package]
 name = "hub-client"
-version = "0.2.0"
+version = "0.5.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "Contrat Hub en Rust — parité stricte avec le socle Python HUBsocle"
 
 [dependencies]
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
@@ -28,13 +29,12 @@ serde_yaml = "0.9"
 # GuaranteeSink (trait outbox async) — parité outbox_service.enqueue.
 async-trait = "0.1"
 # Auth JWT RS256 (validation exp-only, parité auth.py:499-504) + extracteurs axum.
-jsonwebtoken = "9"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 sqlx = { version = "0.8", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
     "chrono",
-    "macros",
     # NUMERIC (markers decimal backup), UUID (colonnes id métier),
     # JSON/JSONB (bind dynamique restore), NUMERIC précision arbitraire
     # (fallback fidèle rust_decimal → bigdecimal, fix I2).
@@ -49,7 +49,7 @@ axum = { version = "0.8", features = ["multipart"] }
 tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 # Backup/restore format coffre 3.0 (parité routes/backup.py) :
 # ZIP deflate, checksum SHA-256, markers bytes base64, décimaux NUMERIC.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
@@ -62,13 +62,14 @@ uuid = { version = "1", features = ["v4"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+rand = { version = "0.10", features = ["chacha"] }
+crypto-bigint = "0.7"
 # Hub HTTP de test in-process (jamais de Hub réel dans les tests unitaires).
 wiremock = "0.6"
 tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 # Fixtures RSA en test (le Hub sert des JWKS ; on signe des tokens réels).
-rsa = { version = "0.9", features = ["pem"] }
-rand = "0.8"
+rsa = { version = "0.10" }
 # oneshot() sur les routeurs axum des tests d'extracteurs.
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

@@ -133,6 +133,7 @@ pub struct Config {
 
     // Storage / Uploads
     pub uploads_dir: String,
+    pub storage_probe_dirs: String,
 
     // Environnement
     pub debug: bool,
@@ -204,8 +205,9 @@ impl Config {
             m2m_client_id: get_opt(&lookup, "M2M_CLIENT_ID"),
             m2m_client_secret: get_opt(&lookup, "M2M_CLIENT_SECRET"),
             hub_transfert_enabled: get_bool(&lookup, "HUB_TRANSFERT_ENABLED", false),
-            hub_transfert_slug: get_or(&lookup, "HUB_TRANSFERT_SLUG", "file-transfert"),
+            hub_transfert_slug: get_or(&lookup, "HUB_TRANSFERT_SLUG", "exemple-app"),
             uploads_dir: get_or(&lookup, "UPLOADS_DIR", "/app/uploads"),
+            storage_probe_dirs: get_or(&lookup, "STORAGE_PROBE_DIRS", ""),
             debug: get_bool(&lookup, "DEBUG", false),
             hub_time_sync_interval: get_or_parse(&lookup, "HUB_TIME_SYNC_INTERVAL", 300),
             backup_include_files: get_bool(&lookup, "BACKUP_INCLUDE_FILES", true),

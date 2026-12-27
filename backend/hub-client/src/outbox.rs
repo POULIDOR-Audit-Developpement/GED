@@ -32,7 +32,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use sqlx::postgres::PgPool;
-use sqlx::FromRow;
+use sqlx::Row;
 use tracing::{debug, error, info, warn};
 
 use crate::m2m::{AuthProvider, GuaranteeSink};
@@ -75,7 +75,7 @@ pub fn backoff_seconds(retry_count: i32) -> i64 {
 // Ligne outbox
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, FromRow)]
+#[derive(Debug)]
 struct OutboxRow {
     id: i64,
     target_url: String,
@@ -86,6 +86,24 @@ struct OutboxRow {
     auth_context: Option<Value>,
     retry_count: i32,
     max_retries: i32,
+}
+
+/// FromRow écrit à la main (voir core.rs::MigrationRow) : évite sqlx-macros
+/// qui compile les drivers MySQL/SQLite (rsa 0.9 vulnérable via sqlx-mysql).
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for OutboxRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            target_url: row.try_get("target_url")?,
+            target_slug: row.try_get("target_slug")?,
+            method: row.try_get("method")?,
+            headers: row.try_get("headers")?,
+            payload: row.try_get("payload")?,
+            auth_context: row.try_get("auth_context")?,
+            retry_count: row.try_get("retry_count")?,
+            max_retries: row.try_get("max_retries")?,
+        })
+    }
 }
 
 /// Claim des messages dus — port verbatim de `_fetch_pending_stmt` :

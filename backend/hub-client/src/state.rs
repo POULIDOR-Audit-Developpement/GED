@@ -28,6 +28,7 @@ use crate::auth::HubAuth;
 use crate::clock::HubClock;
 use crate::config::Config;
 use crate::database;
+use crate::events::EventsHub;
 use crate::m2m::M2M;
 use crate::outbox::OutboxService;
 use crate::registry::Registry;
@@ -43,6 +44,10 @@ pub struct AppState {
     pub registry: Arc<Registry>,
     pub pool: PgPool,
     pub outbox: Arc<OutboxService>,
+    /// Temps réel interne (parité `app.state.events_hub`) — canal broadcast
+    /// des événements métier diffusés par le flux SSE
+    /// `/api/events/stream` ([`crate::events::events_router`]).
+    pub events: Arc<EventsHub>,
     /// Instant monotonic du démarrage (`uptime_seconds` des routes health).
     pub started_at: Instant,
     /// Enregistré auprès du Hub (posé par [`crate::app::run_lifespan`]) —
@@ -51,6 +56,9 @@ pub struct AppState {
     /// Fallback du compteur de services découverts (posé au boot si
     /// IS_SHARED) — parité `app.state.discovered_services_count`.
     pub discovered_services_count: std::sync::atomic::AtomicU32,
+    /// Sonde stockage (existence/écriture/lecture bornée, cache 10 s) —
+    /// section `storage` des routes health.
+    pub storage_probe: Arc<crate::storage_probe::StorageProbe>,
 }
 
 impl AppState {
@@ -136,6 +144,7 @@ impl AppState {
         }
         let registry = Arc::new(registry_builder);
         let m2m = Arc::new(M2M::new(cfg.clone(), registry.clone()));
+        let storage_probe = Arc::new(crate::storage_probe::StorageProbe::new());
         // Le outbox régénère son auth M2M à la livraison (parité
         // _outbox_auth_provider) ; réciproquement M2M garantit ses écritures
         // via le outbox (set_sink — cycle assumé, singletons process).
@@ -150,9 +159,11 @@ impl AppState {
             registry,
             pool,
             outbox,
+            events: Arc::new(EventsHub::new()),
             started_at: Instant::now(),
             is_registered: AtomicBool::new(false),
             discovered_services_count: std::sync::atomic::AtomicU32::new(0),
+            storage_probe,
         })
     }
 }

@@ -13,8 +13,15 @@
 //!   : 409 / 200-sans-secret → re-register TRUSTED (même payload, mint SA) ;
 //!   trusted 200-sans-secret → fallback legacy `POST /api/apps/me/regenerate-secret`
 //!   (headers `X-Slug` + `X-Client-ID`) ; trusted 404 → purge + register frais ;
-//!   resync 401 → même chaîne avec cooldown 30 s (cf. [`Registry::auto_resync`],
-//!   consommé par `m2m`) ;
+//!   resync 401 → même chaîne avec cooldown 30 s (`Registry::auto_resync_detailed`,
+//!   réservée à la caisse et consommée par `m2m`, seul appelant : la garde du
+//!   coupe-circuit de l'impasse 401 vit en amont, côté `m2m` ; l'horodatage
+//!   de tentative est posé aussi sur un échec, et l'issue détaillée
+//!   (`ResyncOutcome`) alimente le journal d'impasse côté `m2m`) ; aucune
+//!   voie de resync du registry n'est publique ;
+//! - relecture locale du fichier partagé : adoption sans appel réseau quand
+//!   la mémoire est vide ou que le secret du fichier diffère — jamais
+//!   throttlée, consommée par `m2m` à chaque tick de re-sonde ;
 //! - mint d'un token SA avant le register quand des credentials locales
 //!   existent (mode enforced du Hub, parité `_mint_access_token`) ;
 //! - `push_depends` : depends.yaml → `POST /api/apps/dependencies` ;
@@ -54,6 +61,30 @@ pub const REGISTER_LOCK_FILE_NAME: &str = ".hub_register.lock";
 /// Cooldown entre resyncs automatiques (401) — parité `_auto_resync`.
 pub const RESYNC_COOLDOWN_SECONDS: i64 = 30;
 
+/// Issue d'un resync automatique ([`Registry::auto_resync_detailed`]) —
+/// parité `_ResyncOutcome` du socle Python. Le journal d'impasse de `m2m` en
+/// tire la cause de l'échec — resync *ignoré* (aucun appel réseau), *refusé*
+/// par le Hub, *impossible* (Hub injoignable) ou *en échec* (autre statut) —
+/// jamais un « rattrapage-tout » : la cause annoncée est celle de l'échec
+/// réel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResyncOutcome {
+    /// Credentials récupérées (rotation côté Hub, adoption du fichier
+    /// partagé, fallback legacy).
+    Recovered,
+    /// Resync ignoré, sans appel réseau : cooldown M2M actif (garde de
+    /// `m2m`) ou moins de 30 s depuis la dernière tentative.
+    Throttled,
+    /// Ré-inscription tentée et refusée par le Hub (401 « Token M2M requis
+    /// pour réinscrire cette application ») : signature de l'impasse — jeton
+    /// 401, puis ré-inscription 401.
+    Refused,
+    /// Ré-inscription tentée, Hub injoignable (erreur réseau).
+    Unreachable,
+    /// Ré-inscription tentée, autre statut — ou réponse incohérente.
+    Failed,
+}
+
 /// Marqueur idempotent envoyé sur CHAQUE POST register (valeur `"1"`) : un Hub
 /// récent répond alors `secret_rotated:false` sans ré-émettre le secret quand
 /// la preuve M2M du token SA est valide (anti-course multi-instances). Un Hub
@@ -65,6 +96,11 @@ pub const REGISTER_IDEMPOTENT_HEADER: &str = "X-Hub-Register-Idempotent";
 pub const TOKEN_EXPIRY_FALLBACK_MINUTES: i64 = 28;
 /// Marge de renouvellement du token en cache — parité 2 min.
 pub const TOKEN_CACHE_MARGIN_MINUTES: i64 = 2;
+
+/// Gigue des paliers du coupe-circuit 401 : ± 20 % — parité
+/// `_M2M_JITTER_RATIO`. Appliquée via [`Clock::jitter_factor`] : réelle sur
+/// [`SystemClock`], neutre (1,0) sur [`MockClock`] pour des tests exacts.
+pub const M2M_JITTER_RATIO: f64 = 0.2;
 
 // ---------------------------------------------------------------------------
 // Horloge injectable (deadlines cooldown/cache testables sans sleep réel)
@@ -79,6 +115,21 @@ pub trait Clock: Send + Sync + 'static {
     /// Attend `duration`. Les horloges de test avancent virtuellement et
     /// retournent immédiatement (aucun sleep réel dans les tests).
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Facteur de gigue des paliers du coupe-circuit 401 (parité
+    /// `_apply_jitter`, ± [`M2M_JITTER_RATIO`]). Défaut neutre : les horloges
+    /// de test gardent des durées exactes ; [`SystemClock`] porte la gigue
+    /// réelle.
+    fn jitter_factor(&self) -> f64 {
+        1.0
+    }
+}
+
+/// Gigue « ± 20 % » dérivée des sous-secondes de l'horloge — équivalent
+/// déterministe du `random.uniform(-0.2, 0.2)` de `_apply_jitter` (aucun
+/// générateur aléatoire à semer) : `0.8 + (nanos % 401) / 1000` parcourt
+/// exactement [0.8 ; 1.2].
+pub(crate) fn jitter_factor_from_nanos(subsec_nanos: u32) -> f64 {
+    (1.0 - M2M_JITTER_RATIO) + f64::from(subsec_nanos % 401) / 1000.0
 }
 
 /// Horloge réelle (production) : UTC système + `tokio::time::sleep`.
@@ -93,11 +144,19 @@ impl Clock for SystemClock {
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(tokio::time::sleep(duration))
     }
+
+    /// Gigue réelle des paliers du coupe-circuit 401, prélevée sur les
+    /// sous-secondes de l'horloge système.
+    fn jitter_factor(&self) -> f64 {
+        jitter_factor_from_nanos(Utc::now().timestamp_subsec_nanos())
+    }
 }
 
 /// Horloge virtuelle (tests) : `now` fixe au départ, avancée par
 /// [`MockClock::advance`] et par chaque [`Clock::sleep`] (le sleep enregistre
-/// la durée demandée — assert des backoffs — puis avance l'horloge).
+/// la durée demandée — assert des backoffs — puis avance l'horloge). Gigue
+/// neutre ([`Clock::jitter_factor`] = 1,0) : les durées de cooldown sont
+/// exactes.
 pub struct MockClock {
     state: Mutex<MockState>,
 }
@@ -121,7 +180,7 @@ impl MockClock {
     /// Avance l'horloge virtuelle (simule l'écoulement sans attendre).
     pub fn advance(&self, duration: Duration) {
         let mut state = self.lock();
-        state.now = state.now + chrono::Duration::milliseconds(duration.as_millis() as i64);
+        state.now += chrono::Duration::milliseconds(duration.as_millis() as i64);
     }
 
     /// Durées demandées à [`Clock::sleep`] depuis la création (assert tests).
@@ -150,7 +209,7 @@ impl Clock for MockClock {
         {
             let mut state = self.lock();
             state.sleeps.push(duration);
-            state.now = state.now + chrono::Duration::milliseconds(duration.as_millis() as i64);
+            state.now += chrono::Duration::milliseconds(duration.as_millis() as i64);
         }
         Box::pin(async {})
     }
@@ -227,6 +286,10 @@ pub struct Registry {
     resync_lock: tokio::sync::Mutex<()>,
     last_resync_attempt: Mutex<Option<DateTime<Utc>>>,
     resync_count: AtomicU64,
+    /// Le 401 de ré-inscription a déjà été journalisé en `ERROR` (chemin «
+    /// sans identifiants ») — parité `_register_401_logged` ; les répétitions
+    /// passent en `DEBUG`. Réarmé quand `register()` réussit.
+    register_401_logged: AtomicBool,
 }
 
 impl Registry {
@@ -242,6 +305,7 @@ impl Registry {
             resync_lock: tokio::sync::Mutex::new(()),
             last_resync_attempt: Mutex::new(None),
             resync_count: AtomicU64::new(0),
+            register_401_logged: AtomicBool::new(false),
         }
     }
 
@@ -271,6 +335,12 @@ impl Registry {
 
     fn lock_state(&self) -> MutexGuard<'_, Option<StoredCredentials>> {
         self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_last_resync_attempt(&self) -> MutexGuard<'_, Option<DateTime<Utc>>> {
+        self.last_resync_attempt
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -351,6 +421,38 @@ impl Registry {
             self.credentials_path().display()
         );
         self.set_stored(stored);
+        true
+    }
+
+    /// Credentials du fichier partagé quand elles diffèrent de la mémoire —
+    /// mémoire vide ou `client_secret` différent. `None` si le fichier est
+    /// absent, illisible ou identique à la mémoire.
+    fn changed_shared_credentials(&self) -> Option<StoredCredentials> {
+        let shared = self.read_credentials_file()?;
+        let differs = self
+            .stored_clone()
+            .map(|current| shared.client_secret != current.client_secret)
+            .unwrap_or(true);
+        differs.then_some(shared)
+    }
+
+    /// Adoption locale, sans appel réseau — parité
+    /// `adopt_shared_credentials_if_changed` : relit le fichier partagé et
+    /// l'adopte quand la mémoire est vide ou que son secret diffère. Rend
+    /// `false` sans rien toucher sinon (fichier absent, illisible, inchangé).
+    /// Ne pose aucun horodatage de tentative de resync : aucune tentative
+    /// réseau n'a lieu.
+    pub(crate) fn adopt_shared_credentials_if_changed(&self) -> bool {
+        let Some(shared) = self.changed_shared_credentials() else {
+            return false;
+        };
+        self.set_stored(shared);
+        let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+        info!(
+            "🔁 Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count}) — \
+             sans appel réseau",
+            self.config.app_slug
+        );
         true
     }
 
@@ -443,7 +545,20 @@ impl Registry {
     /// 3. override env `M2M_CLIENT_ID`/`M2M_CLIENT_SECRET` ;
     /// 4. lock fichier flock (attente d'un autre worker éventuel) puis
     ///    enregistrement réel [`Registry::do_register`].
+    ///
+    /// Un register réussi réarme le journal du 401 de ré-inscription
+    /// (`register_401_logged`) : le prochain 401 se journalise de
+    /// nouveau en `ERROR` (nouvel incident, nouveau diagnostic lisible).
     pub async fn register(&self) -> Result<Credentials> {
+        let result = self.register_inner().await;
+        if result.is_ok() {
+            self.register_401_logged.store(false, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// Corps de [`Registry::register`] (voir son ordre de résolution).
+    async fn register_inner(&self) -> Result<Credentials> {
         // Appel ré-entrant : pas de lock (chaînes 401/409/404 — la cascade 403
         // → réenregistrement n'existe plus).
         if self.register_in_progress.load(Ordering::SeqCst) {
@@ -503,6 +618,9 @@ impl Registry {
     async fn acquire_register_lock(&self) -> RegisterLockGuard {
         let file = match std::fs::OpenOptions::new()
             .create(true)
+            // Fichier de lock : jamais vidé, un éventuel contenu est préservé
+            // (le comportement par défaut, rendu explicite).
+            .truncate(false)
             .write(true)
             .read(true)
             .open(self.lock_path())
@@ -575,10 +693,20 @@ impl Registry {
         let status = response.status().as_u16();
         if status != 200 && status != 409 {
             let body = response.text().await.unwrap_or_default();
-            error!(
+            let message = format!(
                 "❌ Échec enregistrement Hub: {status} - {}",
                 truncate_chars(&body, 200)
             );
+            // Ré-inscription refusée (401 « Token M2M requis pour réinscrire
+            // cette application ») : une seule ligne ERROR, les répétitions en
+            // DEBUG — parité `_register_401_logged` (chemin « sans
+            // identifiants », la boucle de reconnexion backoffe). Les autres
+            // statuts restent en ERROR.
+            if status == 401 && self.register_401_logged.swap(true, Ordering::SeqCst) {
+                debug!("{message}");
+            } else {
+                error!("{message}");
+            }
             return Err(RegistryError::RegisterFailed { status });
         }
 
@@ -767,33 +895,51 @@ impl Registry {
         Ok(stored.credentials())
     }
 
-    /// Resynchronisation automatique sur secret invalide (401) : cooldown 30 s
-    /// anti-boucle, invalidation du token, puis re-register trusted (parité
-    /// `_auto_resync` → `_recover_credentials`). Consommé par `m2m`.
-    pub async fn auto_resync(&self) -> bool {
-        if let Some(last) = *self
-            .last_resync_attempt
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-        {
+    /// Resync automatique avec son issue détaillée ([`ResyncOutcome`]) : seul
+    /// point d'entrée de la récupération offert à `m2m`, qui garde le
+    /// coupe-circuit avant de l'appeler. Parité `_auto_resync` (throttle de
+    /// 30 s, invalidation du token, puis [`Registry::recover_credentials`]) ;
+    /// le booléen historique n'a pas d'équivalent Rust : `m2m` consomme
+    /// directement l'issue détaillée.
+    pub(crate) async fn auto_resync_detailed(&self) -> ResyncOutcome {
+        if let Some(last) = *self.lock_last_resync_attempt() {
             let elapsed_ms = (self.clock.now_utc() - last).num_milliseconds();
             if elapsed_ms < RESYNC_COOLDOWN_SECONDS * 1000 {
                 warn!(
                     "⚠️ Resync ignoré (dernier il y a {}s, cooldown 30s)",
                     elapsed_ms / 1000
                 );
-                return false;
+                return ResyncOutcome::Throttled;
             }
         }
         warn!("🔄 Secret invalide détecté, resynchronisation automatique…");
         self.invalidate_cached_token();
-        self.recover_credentials().await.is_ok()
+        match self.recover_credentials().await {
+            Ok(_) => ResyncOutcome::Recovered,
+            Err(err) => {
+                // Resync tenté et en échec : poser l'horodatage de tentative,
+                // le cooldown de 30 s s'applique enfin (il n'était posé que
+                // sur un succès — le chemin en échec repartait à chaque appel).
+                *self.lock_last_resync_attempt() = Some(self.clock.now_utc());
+                match err {
+                    RegistryError::HubUnreachable(_) => ResyncOutcome::Unreachable,
+                    RegistryError::RegisterFailed { status: 401 } => ResyncOutcome::Refused,
+                    _ => ResyncOutcome::Failed,
+                }
+            }
+        }
     }
 
     /// Self-heal trusted : ré-enregistrement complet (`POST /api/apps/register`)
     /// — le Hub fait tourner le secret si le SA existe. 200 sans secret →
     /// fallback legacy regenerate-secret ; 404 → purge + register frais.
     /// Parité `_recover_credentials`.
+    ///
+    /// Réservée à la caisse : elle refait la ré-inscription sans la garde du
+    /// coupe-circuit de l'impasse 401 ni le throttle de 30 s, qui vivent en
+    /// amont ([`Registry::auto_resync_detailed`], sous la garde de `M2M`) —
+    /// publique, elle contournerait le coupe-circuit. Ne pas repasser cette
+    /// méthode `pub`.
     ///
     /// Anti-course multi-instances : sous `resync_lock` ET après acquisition du
     /// flock fichier, RELIRE le fichier credentials partagé ; si le
@@ -802,7 +948,7 @@ impl Registry {
     /// AUCUN appel réseau (le re-register ré-émettrait un secret et
     /// invaliderait l'autre instance). Sinon (fichier = mémoire = secret
     /// périmé) → chaîne actuelle de rotation.
-    pub async fn recover_credentials(&self) -> Result<Credentials> {
+    pub(crate) async fn recover_credentials(&self) -> Result<Credentials> {
         // Lock anti-régénérations concurrentes (parité _resync_lock).
         let _guard = self.resync_lock.lock().await;
         debug!("🔐 Lock acquis pour régénération des credentials");
@@ -818,30 +964,22 @@ impl Registry {
         };
 
         // Adoption sans réseau : le fichier partagé contient des credentials
-        // plus fraîches que la mémoire (autre instance a resync avant nous).
-        if let Some(shared) = self.read_credentials_file() {
-            let differs = self
-                .stored_clone()
-                .map(|current| shared.client_secret != current.client_secret)
-                .unwrap_or(true);
-            if differs {
-                info!(
-                    "🔁 Credentials plus récentes détectées dans le fichier partagé \
-                     — adoption sans appel réseau (slug: {})",
-                    self.config.app_slug
-                );
-                self.set_stored(shared);
-                *self
-                    .last_resync_attempt
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.clock.now_utc());
-                let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
-                info!(
-                    "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
-                    self.config.app_slug
-                );
-                return Ok(self.stored_clone().expect("état adopté").credentials());
-            }
+        // plus fraîches que la mémoire (autre instance a resync avant nous,
+        // ou mémoire vide + fichier présent).
+        if let Some(shared) = self.changed_shared_credentials() {
+            info!(
+                "🔁 Credentials plus récentes détectées dans le fichier partagé \
+                 — adoption sans appel réseau (slug: {})",
+                self.config.app_slug
+            );
+            self.set_stored(shared);
+            *self.lock_last_resync_attempt() = Some(self.clock.now_utc());
+            let count = self.resync_count.fetch_add(1, Ordering::SeqCst) + 1;
+            info!(
+                "✅ Credentials adoptées depuis le fichier partagé pour '{}' (resync #{count})",
+                self.config.app_slug
+            );
+            return Ok(self.stored_clone().expect("état adopté").credentials());
         }
 
         let payload = self.register_payload();
@@ -886,10 +1024,23 @@ impl Registry {
         }
         if status != 200 {
             let body = response.text().await.unwrap_or_default();
-            error!(
-                "❌ Impossible de récupérer les credentials: {status} - {}",
-                truncate_chars(&body, 200)
-            );
+            // 401 « Token M2M requis pour réinscrire cette application » :
+            // signature de l'impasse (jeton 401 puis ré-inscription refusée),
+            // qui se répète à chaque tentative du coupe-circuit. Le `ERROR` de
+            // la signature est porté par `m2m` (un seul par épisode, cf.
+            // `M2M::log_dead_end`) — ici en `DEBUG`, comme le chemin « sans
+            // identifiants ». Les autres statuts restent en `ERROR`.
+            if status == 401 {
+                debug!(
+                    "❌ Impossible de récupérer les credentials: {status} - {}",
+                    truncate_chars(&body, 200)
+                );
+            } else {
+                error!(
+                    "❌ Impossible de récupérer les credentials: {status} - {}",
+                    truncate_chars(&body, 200)
+                );
+            }
             return Err(RegistryError::RegisterFailed { status });
         }
 
@@ -1151,13 +1302,10 @@ pub fn resolve_storage_base() -> PathBuf {
 pub fn select_storage_dir(primary: PathBuf) -> PathBuf {
     if std::fs::create_dir_all(&primary).is_ok() {
         let probe = primary.join(format!(".storage_probe_{}", std::process::id()));
-        match std::fs::File::create(&probe) {
-            Ok(file) => {
-                drop(file);
-                let _ = std::fs::remove_file(&probe);
-                return primary;
-            }
-            Err(_) => {}
+        if let Ok(file) = std::fs::File::create(&probe) {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            return primary;
         }
     }
     warn!(
@@ -1244,6 +1392,39 @@ mod tests {
     }
 
     #[test]
+    fn test_jitter_factor_stays_within_20_percent() {
+        // Parité _apply_jitter : palier × (1 ± _M2M_JITTER_RATIO), soit 12 s
+        // et 18 s pour un palier de 15 s. La gigue dérivée des sous-secondes
+        // de l'horloge couvre exactement [0.8 ; 1.2], modulo 401.
+        assert!((jitter_factor_from_nanos(0) - 0.8).abs() < 1e-9);
+        assert!((jitter_factor_from_nanos(400) - 1.2).abs() < 1e-9);
+        assert!(
+            (jitter_factor_from_nanos(401) - 0.8).abs() < 1e-9,
+            "modulo 401"
+        );
+        for nanos in [0u32, 1, 200, 400, 999_999_999] {
+            let factor = jitter_factor_from_nanos(nanos);
+            assert!(
+                (0.8..=1.2 + 1e-9).contains(&factor),
+                "facteur hors ± 20 % : {factor}"
+            );
+        }
+        // Horloge réelle : la gigue vit sur SystemClock.
+        let factor = SystemClock.jitter_factor();
+        assert!(
+            (0.8..=1.2 + 1e-9).contains(&factor),
+            "SystemClock : {factor}"
+        );
+    }
+
+    #[test]
+    fn test_mock_clock_jitter_is_neutral() {
+        // Les assertions chiffrées (paliers exacts) exigent une gigue neutre
+        // sur l'horloge de test : la gigue réelle est portée par SystemClock.
+        assert_eq!(MockClock::new(fixed_epoch()).jitter_factor(), 1.0);
+    }
+
+    #[test]
     fn test_parse_expires_at_fallback_28min() {
         let parsed = parse_expires_at(
             &serde_json::json!({"expires_at": "2026-01-01T01:00:00Z"}),
@@ -1296,5 +1477,192 @@ mod tests {
         assert_eq!(truncate_chars("abcdef", 3), "abc");
         assert_eq!(truncate_chars("héllo", 3), "hél");
         assert_eq!(truncate_chars("ab", 10), "ab");
+    }
+
+    // -- resync sous flock : adoption du fichier partagé sans réseau --------
+    // Déplacés de tests/test_registry.rs : `recover_credentials` est
+    // `pub(crate)`, un test d'intégration (hors caisse) ne peut plus l'appeler.
+
+    use std::fs;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Config pointant vers le serveur wiremock (hub_api_internal_url = mock).
+    fn wiremock_config(server_uri: &str) -> Config {
+        let rest = server_uri.strip_prefix("http://").expect("uri http://");
+        let (host, port) = rest.rsplit_once(':').expect("host:port");
+        let pairs = [
+            ("APP_SLUG", "mon-app"),
+            ("HUB_INTERNAL_HOST", host),
+            ("HUB_API_PORT", port),
+        ];
+        Config::from_map(
+            &pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+    }
+
+    fn register_ok(client_id: &str, client_secret: &str, is_new: bool) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "is_new": is_new,
+            "credentials": {"client_id": client_id, "client_secret": client_secret},
+        }))
+    }
+
+    /// Écrit le fichier partagé `cid\nsecret\n<version courante>`.
+    fn write_shared_credentials(
+        dir: &Path,
+        client_id: &str,
+        client_secret: &str,
+        cfg: &Config,
+    ) -> PathBuf {
+        let file = dir.join(".hub_credentials");
+        fs::write(
+            &file,
+            format!("{client_id}\n{client_secret}\n{}", cfg.app_version()),
+        )
+        .expect("écrire le fichier partagé");
+        file
+    }
+
+    /// Requêtes reçues par le Hub maquetté sur `route`.
+    async fn received_at(server: &MockServer, route: &str) -> Vec<wiremock::Request> {
+        server
+            .received_requests()
+            .await
+            .expect("requêtes enregistrées")
+            .into_iter()
+            .filter(|r| r.url.path() == route)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_recover_adopts_fresher_shared_credentials() {
+        // Storage partagé : nos credentials A sont chargées, puis une autre
+        // instance (worker) a resync avant nous → le fichier contient B.
+        // recover_credentials() doit ADOPTER B sans AUCUN appel réseau (le
+        // re-register ré-émettrait un secret et invaliderait l'autre instance).
+        let server = MockServer::start().await;
+        // Aucune route montée : tout POST qui passerait le filet échouerait le test.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = wiremock_config(&server.uri());
+        write_shared_credentials(dir.path(), "cid-a", "sec-a", &cfg);
+        let registry =
+            Registry::new(Arc::new(cfg.clone())).with_storage_dir(dir.path().to_path_buf());
+        registry.register().await.expect("cache-hit register (A)");
+
+        // L'autre instance a réécrit le fichier partagé (credentials B).
+        let shared = write_shared_credentials(dir.path(), "cid-b", "sec-b", &cfg);
+
+        let creds = registry
+            .recover_credentials()
+            .await
+            .expect("adoption du fichier partagé");
+        assert_eq!(creds.client_id, "cid-b", "credentials B adoptées");
+        assert_eq!(creds.client_secret, "sec-b");
+        let cached = registry.credentials().expect("état mémoire");
+        assert_eq!(cached.client_id, "cid-b", "mémoire mise à jour vers B");
+        assert_eq!(cached.client_secret, "sec-b");
+
+        assert!(
+            server
+                .received_requests()
+                .await
+                .expect("requêtes enregistrées")
+                .is_empty(),
+            "AUCUN appel réseau lors d'une adoption"
+        );
+        // Fichier intact (adoption sans réécriture).
+        assert_eq!(
+            fs::read_to_string(&shared).expect("lire fichier partagé"),
+            format!("cid-b\nsec-b\n{}", cfg.app_version())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recover_rotates_when_file_unchanged() {
+        // Fichier = mémoire = A (secret périmé partout) → chaîne actuelle :
+        // re-register → credentials mises à jour depuis la réponse (non-régression).
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"access_token": "tok-recover"})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/apps/register"))
+            .respond_with(register_ok("cid-new", "sec-new", false))
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = wiremock_config(&server.uri());
+        write_shared_credentials(dir.path(), "cid-a", "sec-a", &cfg);
+        let registry =
+            Registry::new(Arc::new(cfg.clone())).with_storage_dir(dir.path().to_path_buf());
+        registry.register().await.expect("cache-hit register (A)");
+
+        let creds = registry
+            .recover_credentials()
+            .await
+            .expect("rotation sur fichier inchangé");
+        assert_eq!(creds.client_id, "cid-new");
+        assert_eq!(creds.client_secret, "sec-new");
+
+        let registers = received_at(&server, "/api/apps/register").await;
+        assert_eq!(
+            registers.len(),
+            1,
+            "exactement 1 POST register (chaîne actuelle)"
+        );
+        // Parité enforced : le re-register porte le token SA minté au passage.
+        let auth = registers[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(auth, Some("Bearer tok-recover"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".hub_credentials")).expect("lire"),
+            format!("cid-new\nsec-new\n{}", cfg.app_version()),
+            "credentials mises à jour dans le fichier"
+        );
+    }
+
+    #[test]
+    fn test_recover_credentials_is_not_public() {
+        // Verrou d'API : aucune voie de resync du registry n'est publique.
+        // `recover_credentials` refait la ré-inscription sans la garde du
+        // coupe-circuit ni le throttle de 30 s, qui vivent dans `M2M` —
+        // publique, elle contournerait le coupe-circuit de l'impasse 401.
+        // Toute définition d'une fonction de resync ou de récupération doit
+        // donc être `pub(crate)` au plus large. Seules les définitions
+        // comptent : les lignes de commentaire sont ignorées.
+        let resync_definitions: Vec<&str> = include_str!("registry.rs")
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| !line.starts_with("//"))
+            .filter(|line| line.starts_with("pub"))
+            .filter(|line| {
+                let name = line.split("fn ").nth(1).unwrap_or_default();
+                name.starts_with("recover_") || name.starts_with("auto_resync")
+            })
+            .collect();
+        assert!(
+            resync_definitions
+                .iter()
+                .any(|line| line.contains("fn recover_credentials(")),
+            "le verrou doit voir la définition de `recover_credentials` : {resync_definitions:?}"
+        );
+        for definition in resync_definitions {
+            assert!(
+                definition.starts_with("pub(crate)"),
+                "voie de resync publique, attendue `pub(crate)` au plus large : {definition}"
+            );
+        }
     }
 }
