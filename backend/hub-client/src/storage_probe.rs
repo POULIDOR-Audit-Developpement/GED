@@ -86,36 +86,42 @@ fn read_sample(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn probe_dir(path: &Path) -> DirProbe {
-    let display = path.display().to_string();
-    if !path.is_dir() {
-        return DirProbe {
-            path: display,
-            writable: None,
-            readable: None,
-            error: Some("absent".into()),
-        };
-    }
-    // Écriture : fichier temporaire créé puis supprimé (jamais de create_dir_all).
-    let write = tempfile::Builder::new()
-        .prefix(".storage_probe_")
-        .tempfile_in(path);
-    let (writable, write_error) = match write {
-        Ok(f) => {
-            drop(f);
-            (Some(true), None)
-        }
-        Err(e) => (Some(false), Some(e.to_string())),
+/// Options du montage couvrant `path` (point de montage le plus long de
+/// /proc/mounts préfixant le chemin) — vide si introuvable.
+fn mount_options(path: &Path) -> String {
+    let mounts = match std::fs::read_to_string("/proc/mounts") {
+        Ok(s) => s,
+        Err(_) => return String::new(),
     };
-    if writable != Some(true) {
-        return DirProbe {
-            path: display,
-            writable,
-            readable: None,
-            error: write_error,
+    let mut best_len = 0usize;
+    let mut best_opts = String::new();
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next();
+        let mp = match parts.next() {
+            Some(p) => p,
+            None => continue,
         };
+        let _fstype = parts.next();
+        let opts = match parts.next() {
+            Some(o) => o,
+            None => continue,
+        };
+        if path.starts_with(mp) && mp.len() > best_len {
+            best_len = mp.len();
+            best_opts = opts.to_string();
+        }
     }
-    // Lecture bornée : ≤ MAX_SAMPLE_FILES fichiers réguliers, ≤ MAX_WALK_DEPTH niveaux.
+    best_opts
+}
+
+fn mount_is_ro(path: &Path) -> bool {
+    mount_options(path).split(',').any(|o| o == "ro")
+}
+
+/// Lecture bornée : ≤ MAX_SAMPLE_FILES fichiers réguliers, ≤ MAX_WALK_DEPTH
+/// niveaux — `None` si aucun fichier à échantillonner.
+fn sample_readable(path: &Path) -> (Option<bool>, Option<String>) {
     let mut readable: Option<bool> = None;
     let mut error: Option<String> = None;
     let mut sampled = 0usize;
@@ -123,11 +129,7 @@ pub fn probe_dir(path: &Path) -> DirProbe {
     'outer: while let Some((dir, depth)) = stack.pop() {
         let rd = match std::fs::read_dir(&dir) {
             Ok(r) => r,
-            Err(e) => {
-                readable = Some(false);
-                error = Some(e.to_string());
-                break;
-            }
+            Err(e) => return (Some(false), Some(e.to_string())),
         };
         for entry in rd.flatten() {
             let ft = match entry.file_type() {
@@ -158,20 +160,58 @@ pub fn probe_dir(path: &Path) -> DirProbe {
             }
         }
     }
-    if readable == Some(false) {
-        DirProbe {
+    (readable, error)
+}
+
+pub fn probe_dir(path: &Path) -> DirProbe {
+    let display = path.display().to_string();
+    if !path.is_dir() {
+        return DirProbe {
             path: display,
-            writable: Some(true),
-            readable: Some(false),
-            error,
+            writable: None,
+            readable: None,
+            error: Some("absent".into()),
+        };
+    }
+    let ro_declared = mount_is_ro(path);
+    // Écriture : fichier temporaire créé puis supprimé (jamais de
+    // create_dir_all) — sautée sur un montage DÉCLARÉ read-only (compose
+    // rw=False : contrainte déclarée, pas une dérive ; ex. /app/DATA).
+    let mut writable: Option<bool> = None;
+    let mut write_error: Option<String> = None;
+    if !ro_declared {
+        match tempfile::Builder::new()
+            .prefix(".storage_probe_")
+            .tempfile_in(path)
+        {
+            Ok(f) => {
+                drop(f);
+                writable = Some(true);
+            }
+            Err(e) => {
+                writable = Some(false);
+                write_error = Some(e.to_string());
+            }
         }
-    } else {
-        DirProbe {
+    }
+    if writable == Some(false) {
+        return DirProbe {
             path: display,
-            writable: Some(true),
-            readable,
-            error: None,
-        }
+            writable,
+            readable: None,
+            error: write_error,
+        };
+    }
+    let (readable, error) = sample_readable(path);
+    DirProbe {
+        path: display,
+        writable,
+        readable,
+        error: if write_error.is_some() {
+            write_error
+        } else {
+            error
+        },
     }
 }
 

@@ -1,3 +1,12 @@
+## [0.33.2] - 27 décembre 2026
+
+### 🐛 hub-client vendé 0.5.2 — parité sonde (EROFS)
+
+- Copie vendue de la crate `hub-client` alignée sur 0.5.2 (socle 2.54.4) :
+  un montage déclaré read-only n'est plus signalé dégradé par la sonde
+  (EROFS = contrainte déclarée) ; `sample_readable` factorisé.
+- Code applicatif inchangé (aucun montage ro sur les volumes de l app).
+
 ## [0.33.1] - 27 décembre 2026
 
 ### 🐛 hub-client vendé 0.5.1 — boot probe + dédup candidats
