@@ -212,9 +212,15 @@ pub fn summarize(dirs: Vec<DirProbe>) -> StorageStatus {
 
 pub fn probe_storage(cfg: &Config) -> StorageStatus {
     let mut dirs: Vec<DirProbe> = declared_dirs(cfg).iter().map(|d| probe_dir(d)).collect();
+    // Candidats dédupliqués contre les déclarés (UPLOADS_DIR = /app/uploads
+    // est déjà couvert).
+    let declared: Vec<String> = dirs.iter().map(|d| d.path.clone()).collect();
     for cand in candidate_dirs() {
         if cand.is_dir() {
-            dirs.push(probe_dir(&cand));
+            let display = cand.display().to_string();
+            if !declared.contains(&display) {
+                dirs.push(probe_dir(&cand));
+            }
         }
     }
     summarize(dirs)
@@ -324,6 +330,23 @@ mod tests {
         let st = summarize(dirs);
         assert_eq!(st.status, "unreadable");
         assert!(st.detail.as_deref().unwrap().contains("Permission denied"));
+    }
+
+    #[test]
+    fn probe_storage_dedup_candidates_vs_declared() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let cfg = Config::from_map(
+            &[("UPLOADS_DIR".to_string(), tmp.path().display().to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let st = probe_storage(&cfg);
+        let count = st
+            .dirs
+            .iter()
+            .filter(|d| d.path == tmp.path().display().to_string())
+            .count();
+        assert_eq!(count, 1);
     }
 
     #[test]

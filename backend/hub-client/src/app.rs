@@ -258,6 +258,9 @@ async fn register_task(state: Arc<AppState>, mut shutdown: tokio::sync::watch::R
             // pas l'interruption en cours de requête).
         }
     }
+    // Sonde stockage évaluée au boot (journal « une fois » de la conception
+    // — ensuite cachée 10 s par /api/health).
+    let _ = state.storage_probe.get(&state.cfg);
     let registered = state.registry.credentials().is_some();
     if registered {
         state.is_registered.store(true, Ordering::Relaxed);
