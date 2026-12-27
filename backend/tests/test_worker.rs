@@ -753,7 +753,7 @@ async fn sync_failure_keeps_search_status_intact() {
         let (state, attempts, last_error) = job_row(&ctx, &job).await;
         if tour < 3 {
             assert_eq!(state, "pending", "tour {tour} : re-queue (attempts < 3)");
-            assert_eq!(attempts, tour as i32);
+            assert_eq!(attempts, tour);
         } else {
             assert_eq!(state, "error", "tour 3 : échec définitif du sync");
             assert_eq!(attempts, 3);
@@ -1659,7 +1659,7 @@ async fn meta_job_already_typed_first_extraction_no_classify() {
 
 #[tokio::test]
 async fn meta_job_not_enqueued_when_classification_fails() {
-    let Some((ctx, ai)) = mount_ai().await else {
+    let Some((ctx, _ai)) = mount_ai().await else {
         return;
     };
     // AUCUN mock → classification échoue (404) → PAS de job meta.

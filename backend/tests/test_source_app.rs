@@ -12,9 +12,9 @@
 mod common;
 
 use common::{
-    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains, multipart_request,
+    app_router, apply_app_migrations, file_part, fresh_pool, grant_domains,
     multipart_request_with_headers, request, serve, setup_test_db, state_with_jwks, teardown_db,
-    test_config, text_part,
+    test_config,
 };
 use serde_json::json;
 use wiremock::MockServer;

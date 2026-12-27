@@ -252,11 +252,11 @@ fn validate_preview_key(
 /// stockage » (PathEscape), détecté tard côté utilisateur. Charset = miroir
 /// exact de [`crate::storage`] `is_safe_component` (alnum ASCII + tiret)
 /// + 1ᵉʳ caractère alphanumérique + 64 max (composant de chemin lisible) —
-/// tout code validé ici passe donc toujours le garde-fou storage.
-/// BUG 2026-12-14 : `_` autorisé — les types seedés portent des codes à
-/// underscore (migrations 006 : `bulletin_salaire`, `piece_identite`) et le
-/// charset sans `_` rendait ces types inéditables (front : Enregistrer
-/// disabled ; serveur : 422).
+///   tout code validé ici passe donc toujours le garde-fou storage.
+///   BUG 2026-12-14 : `_` autorisé — les types seedés portent des codes à
+///   underscore (migrations 006 : `bulletin_salaire`, `piece_identite`) et le
+///   charset sans `_` rendait ces types inéditables (front : Enregistrer
+///   disabled ; serveur : 422).
 pub const TYPE_CODE_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$";
 
 /// Mise en œuvre manuelle de [`TYPE_CODE_PATTERN`] (sans crate regex :

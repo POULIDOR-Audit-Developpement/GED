@@ -25,8 +25,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// id du type seedé `contrat` (both) — migration 001.
 const SEED_CONTRAT: &str = "bfdc7f1f-bf36-4cbf-be5b-5b2bdafd8bdb";
-/// id du type seedé `attestation` (both) — migration 006.
-const SEED_ATTESTATION: &str = "3af2f89d-f65e-4390-9f85-d2158290e03d";
 
 struct Ctx {
     state: Arc<AppState>,

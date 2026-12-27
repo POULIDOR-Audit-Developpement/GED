@@ -34,10 +34,10 @@
 //!      → suggestion `{"candidate":{nom, prenom}}` confirmée 1 clic par
 //!      l'humain ; doc-ia KO/absent/vide → [`IdentityOutcome::Nothing`]
 //!      sans erreur, jamais bloquant.
-//! 2 bis. **Texte ABSENT** (document scanné, OCR raté — follow-ups reviews
-//!    v0.24) : pas de scan local (impossible sans texte, pas de NER) MAIS le
-//!    candidat doc-ia est TENTÉ — il lit le fichier lui-même, mêmes
-//!    garde-fous et même gate.
+//!      2 bis. **Texte ABSENT** (document scanné, OCR raté — follow-ups reviews
+//!      v0.24) : pas de scan local (impossible sans texte, pas de NER) MAIS le
+//!      candidat doc-ia est TENTÉ — il lit le fichier lui-même, mêmes
+//!      garde-fous et même gate.
 //! 3. La suggestion écrase la précédente du document (idempotence, même
 //!    contrat que classify/meta — DELETE+INSERT dans store_suggestion).
 //!

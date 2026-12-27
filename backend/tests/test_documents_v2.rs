@@ -176,7 +176,7 @@ async fn upload_duplicate_sha256_409() {
     ];
     let (status, body) = upload_parts(&ctx, &parts).await;
     assert_eq!(status, 201, "{body}");
-    let (_, list) = serve(
+    let (_, _list) = serve(
         ctx.router.clone(),
         request("GET", "/api/documents", Some(&ctx.user), None),
     )
@@ -691,7 +691,7 @@ async fn put_retention_prolongation() {
 /// posés en SQL (l'API n'écrit jamais ai_meta_keys — suivi réservé à
 /// l'IA et au backfill 010).
 async fn seed_ai_doc(ctx: &Ctx) -> String {
-    let (status, body) = upload_one(&ctx, "facture-ia.pdf", b"facture", None).await;
+    let (status, body) = upload_one(ctx, "facture-ia.pdf", b"facture", None).await;
     assert_eq!(status, 201, "{body}");
     let id = body["items"][0]["id"].as_str().expect("id").to_string();
     sqlx::query(

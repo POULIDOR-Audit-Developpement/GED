@@ -1,3 +1,24 @@
+## [0.33.3] - 27 décembre 2026
+
+### 🧹 Zéro avertissement clippy — dette lint vendue
+
+- `cargo clippy --all-targets -- -D warnings` : **0 erreur** (44 erreurs
+  historiques + 6 latentes révélées par la compilation des binaires de
+  tests une fois la lib propre). Sans changement de comportement :
+  - 20× `result_large_err` — `clippy.toml` :
+    `large-error-threshold = 256` documenté (les handlers axum
+    retournent `Result<T, Response>`, pattern idiomatique dont la
+    taille dépasse 128 o par construction) ;
+  - `resolve_docia` : `Result<DociaTarget, ()>` →
+    `Result<DociaTarget, DociaResolveError>` (enum miroir des trois
+    branches d'échec réelles — service absent, `api_url` manquante,
+    token M2M — Display + `Error`/`source()`, aucune nouvelle
+    dépendance, logs identiques) ;
+  - 21× indentation de listes dans les doc-comments + mécaniques
+    (borrows inutiles, `format!` inutile, `div_ceil`, `sort_by_key`) ;
+  - tests : const/imports inutilisés, alias de type, champs non lus.
+- Tests : **342 passed / 0 failed / 1 ignored** — baseline identique.
+
 ## [0.33.2] - 27 décembre 2026
 
 ### 🐛 hub-client vendé 0.5.2 — parité sonde (EROFS)

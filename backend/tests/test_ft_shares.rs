@@ -61,9 +61,13 @@ struct Ctx {
     admin: String,
     service: String,
     user: String,
-    uploads: tempfile::TempDir,
+    /// Gardé en vie pour la durée du test seulement (le chemin est câblé
+    /// dans UPLOADS_DIR au montage) — jamais lu après construction.
+    _uploads: tempfile::TempDir,
     db_name: String,
-    hub: MockServer,
+    /// Wiremock HUB gardé en vie (l'AppState pointe sur son URI) — jamais
+    /// lu après construction.
+    _hub: MockServer,
     ft: MockServer,
 }
 
@@ -128,9 +132,9 @@ async fn mount() -> Option<Ctx> {
         admin,
         service,
         user,
-        uploads,
+        _uploads: uploads,
         db_name: db.name,
-        hub,
+        _hub: hub,
         ft,
     })
 }

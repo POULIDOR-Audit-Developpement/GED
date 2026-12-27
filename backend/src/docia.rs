@@ -20,8 +20,8 @@
 //!   `{active, installed, ollama_ok}`).
 //!
 //! Best-effort absolu : aucune fonction ne panic ni ne bloquera jamais
-//! l'ingestion — tout incident → `None`/`Err(())`, l'appelant (jobs IA)
-//! journalise en `warn!` et le document reste sans suggestion.
+//! l'ingestion — tout incident → `None`/[`DociaResolveError`], l'appelant
+//! (jobs IA) journalise en `warn!` et le document reste sans suggestion.
 
 use std::time::Duration;
 
@@ -30,7 +30,7 @@ use tracing::{error, info, warn};
 
 use crate::settings::GedSettings;
 
-use hub_client::m2m::ResponseFormat;
+use hub_client::m2m::{M2mError, ResponseFormat};
 use hub_client::state::AppState;
 
 /// Slug EXACT du service cible (registre Hub, depends.yaml).
@@ -62,11 +62,47 @@ fn docia_client() -> &'static reqwest::Client {
     })
 }
 
+/// Échec d'une étape de [`resolve_docia`] — best-effort absolu : l'appelant
+/// journalise et continue sans IA (jamais de panic, jamais de blocage de
+/// l'ingestion). Variante(s) miroir des branches `warn!`/`error!` de la
+/// fonction.
+#[derive(Debug)]
+pub enum DociaResolveError {
+    /// Service absent de la découverte Hub (cache + re-découverte vides).
+    ServiceAbsent,
+    /// Service découvert mais entrée registre incomplète (pas d'`api_url`).
+    MissingApiUrl,
+    /// Mint du token M2M impossible (cause hub-client : cooldown, hub
+    /// injoignable, …).
+    Token(M2mError),
+}
+
+impl std::fmt::Display for DociaResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ServiceAbsent => {
+                write!(f, "service '{DOCIA_SLUG}' absent de la découverte Hub")
+            }
+            Self::MissingApiUrl => write!(f, "service '{DOCIA_SLUG}' découvert sans api_url"),
+            Self::Token(err) => write!(f, "token M2M indisponible pour '{DOCIA_SLUG}' : {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DociaResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Token(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
 /// Résout (api_url, token M2M) du service [`DOCIA_SLUG`] : découverte
 /// (cache, re-découverte forcée si absent — parité socle), api_url non
-/// vide, mint token. Toute étape en échec → `Err(())` (l'appelant
-/// journalise). Le token n'est jamais loggé.
-pub async fn resolve_docia(state: &AppState) -> Result<DociaTarget, ()> {
+/// vide, mint token. Toute étape en échec → [`DociaResolveError`]
+/// (l'appelant journalise). Le token n'est jamais loggé.
+pub async fn resolve_docia(state: &AppState) -> Result<DociaTarget, DociaResolveError> {
     let service = match state.m2m.get_service_by_slug(DOCIA_SLUG).await {
         Some(service) => Some(service),
         None => state
@@ -78,14 +114,15 @@ pub async fn resolve_docia(state: &AppState) -> Result<DociaTarget, ()> {
     };
     let Some(service) = service else {
         warn!("⚠️ Service '{DOCIA_SLUG}' absent de la découverte Hub");
-        return Err(());
+        return Err(DociaResolveError::ServiceAbsent);
     };
     if service.api_url.is_empty() {
         warn!("⚠️ Service '{DOCIA_SLUG}' découvert sans api_url");
-        return Err(());
+        return Err(DociaResolveError::MissingApiUrl);
     }
     let token = state.m2m.get_token().await.map_err(|err| {
         error!("❌ Token M2M indisponible pour '{DOCIA_SLUG}': {err}");
+        DociaResolveError::Token(err)
     })?;
     Ok(DociaTarget {
         base_url: service.api_url,

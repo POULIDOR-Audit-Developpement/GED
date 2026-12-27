@@ -480,7 +480,7 @@ pub async fn extract_meta(
 
     // Dates : seulement si encore vides (jamais une date humaine).
     let parse_date = |raw: Option<&String>| -> Option<chrono::NaiveDate> {
-        raw.as_deref()
+        raw
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
