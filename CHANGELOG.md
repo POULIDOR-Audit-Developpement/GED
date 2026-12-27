@@ -1,3 +1,12 @@
+## [0.33.1] - 27 décembre 2026
+
+### 🐛 hub-client vendé 0.5.1 — boot probe + dédup candidats
+
+- Sonde évaluée **au boot** (run_lifespan) — plus de première évaluation
+  différée au premier /api/health.
+- Candidats dédupliqués contre les déclarés (plus de doublon
+  `/app/uploads` dans la section `storage`).
+
 ## [0.33.0] - 27 décembre 2026
 
 ### ⚡ hub-client vendé 0.5.0 (socle 2.54.0) — sonde stockage dans /api/health
