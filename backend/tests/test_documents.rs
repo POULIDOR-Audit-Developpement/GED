@@ -50,10 +50,10 @@ const SEED_DIPLOME: &str = "f10f8d85-f5d7-4ff8-bb65-057ccd9e04cf";
 /// du lookup persons — + type_* du type + aiSuggested IA v1 migration 007
 /// + aiMetaSuggested IA v2 migration 009, design 2026-11-29 Task 3
 /// + aiMetaKeys suivi d'origine par champ, migration 010, design
-/// 2026-11-30 + aiOptOut opt-out IA au dépôt, migration 021, design
-/// 2026-12-17-ged-ia-depot-phase1 + sourceApp app déposante, migration 022,
-/// design 2026-12-20-ged-phase2) — `stored_path` JAMAIS exposé,
-/// `person_id`/`person_*` du JOIN persons disparus (shape unique).
+///   2026-11-30 + aiOptOut opt-out IA au dépôt, migration 021, design
+///   2026-12-17-ged-ia-depot-phase1 + sourceApp app déposante, migration 022,
+///   design 2026-12-20-ged-phase2) — `stored_path` JAMAIS exposé,
+///   `person_id`/`person_*` du JOIN persons disparus (shape unique).
 fn assert_document_item_shape(item: &Value) {
     let obj = item.as_object().expect("objet DocumentItem");
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
@@ -1207,7 +1207,7 @@ async fn item_exposes_person_name_from_ext() {
         ctx.router.clone(),
         request(
             "GET",
-            &format!("/api/documents?ext_id=201"),
+            "/api/documents?ext_id=201",
             Some(&ctx.user),
             None,
         ),
@@ -2272,13 +2272,16 @@ async fn put_detach_identity_with_both_type_200() {
     assert_eq!(body["type_id"], SEED_FACTURE, "{body}");
 
     // Les 5 colonnes ext_* NULL (CHECK tout-ou-rien 003).
-    let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom): (
+    // Alias de type : tuple 5 colonnes trop complexe pour clippy
+    // (type_complexity) — lecture SQL brute, aucun autre usage.
+    type ExtCols = (
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
-    ) = sqlx::query_as(
+    );
+    let (ext_source, ext_kind, ext_id, ext_nom, ext_prenom): ExtCols = sqlx::query_as(
         "SELECT ext_source, ext_kind, ext_id, ext_nom, ext_prenom FROM documents WHERE id = $1",
     )
     .bind(&doc_id)

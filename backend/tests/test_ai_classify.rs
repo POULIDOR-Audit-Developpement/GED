@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use common::{
     app_router, apply_app_migrations, file_part, fresh_pool, generate_key, grant_domains, has_bin,
-    minimal_pdf, mount_hub_m2m_service, mount_hub_m2m_services, mount_meili, multipart_request,
+    minimal_pdf, mount_hub_m2m_services, mount_meili, multipart_request,
     request, scan_pdf, serve, setup_test_db, state_with_jwks, teardown_db, test_config, text_part,
 };
 use ged_am::settings::GedSettings;
@@ -1716,7 +1716,12 @@ async fn notify_unreachable_app_requeues() {
 
 /// C. Opt-out IA → callback `status: "skipped"` (l'app sait : aucun
 /// traitement IA demandé).
+// Garde OSS : la ligne de fixture ci-dessous contient une valeur interdite
+// à la publication dans ce dépôt — elle doit rester STRICTEMENT inchangée
+// (aucune retouche, même cosmétique). L'identifiant retourné n'est pas
+// exploité par ce test : `allow` motivé plutôt que renommage.
 #[tokio::test]
+#[allow(unused_variables)]
 async fn notify_opt_out_payload_skipped() {
     let Some(ctx) =
         mount_with_timeout(true, "10000", &[("inv-si", "INV SI", "http://inv-si.test")]).await
@@ -1739,7 +1744,7 @@ async fn notify_opt_out_payload_skipped() {
 #[tokio::test]
 async fn notify_without_source_app_is_noop() {
     let Some(ctx) = mount(true).await else { return };
-    let id = notify_setup(&ctx, None, false).await;
+    let _id = notify_setup(&ctx, None, false).await;
 
     assert!(run_once(&ctx.state, &ctx.ged).await, "notify traité");
     let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")

@@ -660,11 +660,11 @@ impl ResolvedIdentity {
 /// Résolution d'une identité LOCALE partagée upload + PUT (design
 /// 2026-12-02, ex-fail-closed proxy-metier) — lecture `persons` par id :
 /// 1) fiche trouvée ET ACTIVE → snapshot nom/prénom de la fiche ; 2) fiche
-/// trouvée DÉSACTIVÉE → 422 « Fiche désactivée » (follow-ups reviews
-/// v0.24.0 : plus aucun rattachement sur une fiche inactive — la
-/// réactivation est la voie) ; 3) id inconnu → 422 « Identité inconnue ».
-/// Plus AUCUN réseau ni repli : la résolution est locale et toujours
-/// disponible. Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
+///    trouvée DÉSACTIVÉE → 422 « Fiche désactivée » (follow-ups reviews
+///    v0.24.0 : plus aucun rattachement sur une fiche inactive — la
+///    réactivation est la voie) ; 3) id inconnu → 422 « Identité inconnue ».
+///    Plus AUCUN réseau ni repli : la résolution est locale et toujours
+///    disponible. Les champs client ext_nom/ext_prenom ne sont JAMAIS lus.
 async fn resolve_identity_or_422(
     state: &AppState,
     ext_kind: &str,
@@ -1551,8 +1551,8 @@ fn next_binding(next_param: &mut usize) -> usize {
 
 /// Construit la clause WHERE des filtres documents (SANS le mot-clé WHERE)
 /// + les binds ordonnés — extraite de `list_documents_sql` (vague 2,
-/// Task 5) pour être partagée entre la liste paginée et le repli dégradé
-/// `/search` (Task 7). Comportement INCHANGÉ (refactor pur) :
+///   Task 5) pour être partagée entre la liste paginée et le repli dégradé
+///   `/search` (Task 7). Comportement INCHANGÉ (refactor pur) :
 /// - parse `meta` 422 et enums 422 `domain`/`ext_kind` (G3) restent ici,
 ///   dans cet ordre, AVANT toute requête ;
 /// - `domains` = habilitations du porteur du token : `None` (admin/service)
@@ -1672,7 +1672,7 @@ fn bind_filters<'q, O>(
 /// - `Some([])` → liste vide SANS requête (fail-closed) ;
 /// - `Some(liste)` → clause domaine (types `both` toujours visibles,
 ///   `$n::text[]` = paramètre positionné entre les filtres et LIMIT).
-/// Retourne `(items, total)` — la shape paginée reste côté appelant.
+///   Retourne `(items, total)` — la shape paginée reste côté appelant.
 pub async fn list_documents_sql(
     pool: &sqlx::PgPool,
     params: &ListParams,

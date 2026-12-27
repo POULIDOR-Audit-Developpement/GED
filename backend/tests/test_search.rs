@@ -742,7 +742,7 @@ async fn sync_pushes_meili_doc() {
     // Les TROIS jobs sont 'done' : extract (design 2026-12-02 : + job
     // `identity` enfilé par l'extract — aucune fiche semée → Nothing) +
     // sync.
-    let (states): Vec<(String,)> = sqlx::query_as("SELECT state FROM jobs ORDER BY created_at")
+    let states: Vec<(String,)> = sqlx::query_as("SELECT state FROM jobs ORDER BY created_at")
         .fetch_all(&ctx.state.pool)
         .await
         .expect("lecture jobs");

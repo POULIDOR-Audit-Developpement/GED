@@ -1,0 +1,4 @@
+# result_large_err : les handlers axum de ce parc retournent Result<T, Response>
+# (pattern d'erreur idiomatique axum). Response<Body> dépasse 128 octets par
+# construction — seuil porté à 256 pour cibler les vraies grosses erreurs.
+large-error-threshold = 256

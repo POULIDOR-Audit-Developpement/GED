@@ -445,7 +445,7 @@ pub async fn claim_jobs(
     .await
     .inspect_err(|err| error!("❌ Claim batch jobs : {err}"))
     .unwrap_or_default();
-    rows.sort_by(|a, b| a.4.cmp(&b.4));
+    rows.sort_by_key(|a| a.4);
     rows.into_iter()
         .map(|(id, document_id, job_type, attempts, _)| (id, document_id, job_type, attempts))
         .collect()
@@ -481,7 +481,7 @@ pub fn concurrency_for_backlog(pending: usize, batch_size: usize, min: usize, ma
     if pending <= batch_size.saturating_mul(min) {
         return min;
     }
-    ((pending + batch_size - 1) / batch_size).clamp(min, max)
+    pending.div_ceil(batch_size).clamp(min, max)
 }
 
 /// UN cycle de la boucle production : claim d'UN BATCH
@@ -567,7 +567,7 @@ async fn process_job(
             ai::extract_meta(
                 &state.pool,
                 ged,
-                &state,
+                state,
                 &state.cfg.uploads_dir,
                 document_id,
             )
@@ -1261,7 +1261,7 @@ async fn process_classify(
     let classified = ai::classify_document(
         &state.pool,
         ged,
-        &state,
+        state,
         &state.cfg.uploads_dir,
         document_id,
     )

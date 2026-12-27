@@ -100,7 +100,7 @@ impl MeiliClient {
     /// taskUid (l'app n'attend pas la fin des tâches, Meili converge).
     /// Erreur → `Err(String)` avec le statut.
     pub async fn ensure_settings(&self) -> Result<(), String> {
-        let create_path = format!("/indexes");
+        let create_path = "/indexes".to_string();
         let response = self
             .request(reqwest::Method::POST, &create_path)
             .json(&json!({ "uid": self.index, "primaryKey": "id" }))

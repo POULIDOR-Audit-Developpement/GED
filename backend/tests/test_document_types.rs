@@ -619,7 +619,7 @@ async fn delete_type_with_documents_409() {
     )
     .bind(uuid::Uuid::new_v4().to_string())
     .bind(SEED_TYPE_CONTRAT)
-    .bind(&"a".repeat(64))
+    .bind("a".repeat(64))
     .execute(&pool_doc)
     .await
     .expect("insert document direct");

@@ -245,7 +245,7 @@ async fn put_type_years_recomputes_documents() {
         request(
             "PUT",
             &format!("/api/document-types/{type_id}"),
-            Some(&admin),
+            Some(admin),
             Some(json!({
                 "code": code,
                 "libelle": "Bail recalc",
