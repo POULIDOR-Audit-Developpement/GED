@@ -21,6 +21,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::Row;
 use tracing::error;
 
 use crate::auth::{
@@ -117,13 +118,16 @@ fn app_slug(state: &AppState) -> String {
 // Santé (core.py:26-133)
 // ---------------------------------------------------------------------------
 
-async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // Santé véridique (parité routes/core.py) : enregistrée ET canal M2M
     // disponible — un mint refusé (403 SA désactivé, 401) ne doit pas se
-    // dire « connecté » (faux vert Hub strict).
+    // dire « connecté » (faux vert Hub strict) — ET stockage sain
+    // (503 véridique : le healthcheck Docker et le Hub passent l'app en
+    // dégradé, la porte d'entrée du moteur refuse alors la mise à jour).
     let hub_connected =
         state.is_registered.load(Ordering::Relaxed) && !state.m2m.is_m2m_unavailable();
-    Json(json!({
+    let storage = state.storage_probe.get(&state.cfg);
+    let mut body = json!({
         "status": "healthy",
         "app": state.cfg.app_slug,
         "version": state.cfg.app_version(),
@@ -131,7 +135,14 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "timestamp": state.clock.now_utc().to_rfc3339(),
         "uptime_seconds": state.started_at.elapsed().as_secs_f64(),
         "hub_connected": hub_connected,
-    }))
+    });
+    if storage.status != "ok" {
+        body["status"] = "degraded".into();
+        body["storage"] = json!(storage);
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+    }
+    body["storage"] = json!(storage);
+    Json(body).into_response()
 }
 
 async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -178,8 +189,9 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
         .discovered_fetched_at()
         .map(|at| (now - at).num_seconds());
 
+    let storage = state.storage_probe.get(&state.cfg);
     Json(json!({
-        "status": if connected { "healthy" } else { "degraded" },
+        "status": if connected && storage.status == "ok" { "healthy" } else { "degraded" },
         "app": {
             "slug": state.cfg.app_slug,
             "name": state.cfg.app_name,
@@ -204,6 +216,7 @@ async fn health_detailed(State(state): State<Arc<AppState>>) -> Json<Value> {
             "is_shared": state.cfg.is_shared,
             "debug": state.cfg.debug,
         },
+        "storage": storage,
     }))
 }
 
@@ -507,7 +520,7 @@ async fn outbox_cleanup(State(state): State<Arc<AppState>>, _guard: RoleGuard) -
 // Migrations (core.py:240-264)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug)]
 struct MigrationRow {
     version: String,
     filename: String,
@@ -516,6 +529,19 @@ struct MigrationRow {
     /// côté sqlx) est rejeté au décodage ; on lit en naive et on affirme
     /// l'UTC (convention parc).
     applied_at: chrono::NaiveDateTime,
+}
+
+/// FromRow écrit à la main : la feature `macros` de sqlx tire sqlx-macros-core
+/// qui compile les drivers MySQL/SQLite (rsa 0.9 vulnérable via sqlx-mysql).
+/// Le socle n'utilise pas les macros `query!` — Postgres only.
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for MigrationRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            version: row.try_get("version")?,
+            filename: row.try_get("filename")?,
+            applied_at: row.try_get("applied_at")?,
+        })
+    }
 }
 
 async fn migrations(State(state): State<Arc<AppState>>, _guard: RoleGuard) -> Response {

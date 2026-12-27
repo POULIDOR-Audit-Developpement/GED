@@ -963,8 +963,9 @@ pub(crate) fn list_backups(state: &AppState) -> Value {
         if let Ok(mut archive) = zip::ZipArchive::new(std::io::Cursor::new(&bytes)) {
             let file_entries: Vec<String> = archive
                 .file_names()
+                .filter_map(|n| n.ok())
                 .filter(|n| n.starts_with("files/") && !n.ends_with('/'))
-                .map(str::to_string)
+                .map(|n| n.into_owned())
                 .collect();
             includes_files = !file_entries.is_empty();
             total_files = file_entries.len() as i64;

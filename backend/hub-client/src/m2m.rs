@@ -6,8 +6,39 @@
 //! Parité stricte avec `hub_socle/hub_client.py` (partie M2M) :
 //! - `POST /api/auth/token` (form `client_credentials`), cache token marge
 //!   2 min / fallback d'expiration 28 min ;
-//! - 401 → resync (cooldown 30 s, via [`Registry::auto_resync`]) + retry
+//! - 401 → resync (cooldown 30 s, via le resync gardé de `M2M` qui délègue à
+//!   `Registry::auto_resync_detailed`) + retry
 //!   backoff `2^n` (1/2/4 s), max [`MAX_RESYNC_ATTEMPTS`] ;
+//! - coupe-circuit de l'impasse 401 (identifiants en mémoire mais refusées :
+//!   jeton 401, puis ré-inscription refusée, ignorée, impossible ou en échec) :
+//!   cooldown [`M2M_401_BACKOFF_STEPS_S`] (15 s → 1 800 s en plafond, gigue
+//!   ± 20 % via [`Clock::jitter_factor`]), compteur d'échecs remis à zéro au
+//!   premier mint 200 ; un seul `ERROR` par épisode — il dit la cause réelle
+//!   du resync et le délai armé — puis `DEBUG` ([`M2M::dead_end_logged`]).
+//!   Conclusion unique d'un resync en échec, qu'il conclue un jeton refusé
+//!   ([`M2M::get_token`]) ou un appel applicatif refusé (`call_hub_endpoint`,
+//!   `call_discovered_service`) : le coupe-circuit s'arme une seule fois et
+//!   [`M2mError::CooldownUntil`] est rendu dès qu'un cooldown est armé ; sous
+//!   cooldown déjà actif, ni strike ni nouvel `ERROR` ; toute voie de resync
+//!   passe le coupe-circuit (`M2M::auto_resync_attempt`). Sur un 401 d'appel,
+//!   seul un resync TENTÉ et en échec conclut : un resync ignoré (throttle de
+//!   30 s, cooldown déjà armé) ne prouve rien sur les identifiants — rien
+//!   n'est armé, le prochain mint décide ;
+//! - course adoption / récupération en vol : un AUTRE secret arrive en
+//!   mémoire pendant le resync d'un 401 (fichier partagé adopté par la veille
+//!   ou un appel concurrent) — l'échec qui arrive ensuite ne conclut pas
+//!   l'impasse : ni armement, ni `m2m_unavailable`, ni épisode journalisé ;
+//!   l'appel suivant repart des identifiants en mémoire (parité
+//!   `_replaced_during_resync`). Une mémoire purgée (voie 404) n'est pas une
+//!   adoption : l'impasse y est conclue comme les autres ;
+//! - relecture locale du fichier partagé
+//!   ([`M2M::adopt_shared_credentials_if_changed`]) : sans réseau, JAMAIS
+//!   throttlée — à chaque tick de [`M2M::wait_until_ready`], puis par la
+//!   veille [`M2M::watch_shared_credentials`] une fois le canal établi, et
+//!   dans la garde du cooldown de [`M2M::get_token`] ; une réparation poussée
+//!   par le Hub est adoptée en 15 s et lève le coupe-circuit ; la veille
+//!   retente le mint à l'échéance de chaque palier tant que le canal est
+//!   refusé ;
 //! - 403 « Service account désactivé » (app `pending` sur Hub strict, ou SA
 //!   suspendu) → credentials CONSERVÉES, aucune réinscription (le Hub
 //!   répondrait 401 « Token M2M requis pour réinscrire » → perte définitive,
@@ -43,7 +74,7 @@ use serde_json::{json, Value};
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-use crate::registry::{Clock, Registry, SystemClock, TOKEN_CACHE_MARGIN_MINUTES};
+use crate::registry::{Clock, Registry, ResyncOutcome, SystemClock, TOKEN_CACHE_MARGIN_MINUTES};
 
 pub use crate::registry::parse_expires_at;
 
@@ -67,8 +98,18 @@ pub const MAX_RESYNC_ATTEMPTS: u32 = 3;
 pub const M2M_403_COOLDOWN_BASE_S: u64 = 60;
 pub const M2M_403_COOLDOWN_MAX_S: u64 = 300;
 
-/// Cadence de re-sonde M2M ([`M2M::wait_until_ready`], parité
-/// `hub_reconnection_loop`) : pour une app enregistrée, la boucle Python fait
+/// Paliers (s) du coupe-circuit de l'impasse M2M — jeton 401 puis
+/// ré-inscription refusée (401 « Token M2M requis pour réinscrire cette
+/// application ») — parité `_M2M_401_BACKOFF_STEPS_S` : 15, 30, 60, 120,
+/// 300, 600, 1 200 s, puis 1 800 s en plafond, avec gigue ± 20 %
+/// ([`Clock::jitter_factor`]). Sans lui, le chemin « identifiants en mémoire
+/// mais refusées » martelait 2 mints + 1 ré-inscription toutes les 15 s
+/// (incident du 06/12/2026 : 3 804 erreurs 401 sur une seule app).
+pub const M2M_401_BACKOFF_STEPS_S: [u64; 8] = [15, 30, 60, 120, 300, 600, 1200, 1800];
+
+/// Cadence de re-sonde M2M ([`M2M::wait_until_ready`] et la veille
+/// [`M2M::watch_shared_credentials`], parité `hub_reconnection_loop`) : pour
+/// une app enregistrée, la boucle Python fait
 /// `attempt = 0 if hub_client.is_registered` → palier minimal constant
 /// (`_BACKOFF_STEPS[0]` = 15 s), sans montée en palier. Aucun appel réseau
 /// pendant un cooldown : [`M2M::get_token`] répond `CooldownUntil` sans
@@ -88,6 +129,54 @@ pub(crate) fn cooldown_seconds(strikes: u32) -> u64 {
         .min(M2M_403_COOLDOWN_MAX_S)
 }
 
+/// Palier (s) du coupe-circuit 401 pour le `strikes`-ième échec consécutif —
+/// parité `_M2M_401_BACKOFF_STEPS_S[min(strikes - 1, 7)]` (strikes ≥ 1 ;
+/// 0 → palier 1). La gigue est appliquée par l'appelant via
+/// [`Clock::jitter_factor`].
+pub(crate) fn dead_end_cooldown_seconds(strikes: u32) -> u64 {
+    M2M_401_BACKOFF_STEPS_S[strikes.saturating_sub(1).min(7) as usize]
+}
+
+/// Cause de l'échec d'un resync, pour le journal d'épisode — libellés de
+/// parité stricte du socle Python (`_RESYNC_CAUSES`), insérés dans « jeton
+/// M2M refusé (401), <cause> ; nouvelle tentative dans Ns ». N'a de sens que
+/// pour une issue en échec (jamais [`ResyncOutcome::Recovered`]).
+pub(crate) fn resync_cause(outcome: ResyncOutcome) -> String {
+    match outcome {
+        ResyncOutcome::Refused => {
+            "ré-inscription refusée par le Hub : identifiants M2M orphelins".to_string()
+        }
+        ResyncOutcome::Throttled => {
+            "ré-inscription ignorée (dernière tentative il y a moins de 30 s)".to_string()
+        }
+        ResyncOutcome::Unreachable => {
+            "ré-inscription impossible (Hub injoignable ou erreur réseau)".to_string()
+        }
+        ResyncOutcome::Failed => "ré-inscription en échec (statut inattendu du Hub)".to_string(),
+        ResyncOutcome::Recovered => "ré-inscription réussie".to_string(),
+    }
+}
+
+/// Message du journal d'épisode : « jeton M2M refusé (401), <cause> ;
+/// nouvelle tentative dans Ns » — même forme que le socle Python.
+pub(crate) fn dead_end_message(cause: &str, delay_s: u64) -> String {
+    format!(
+        "❌ Resync échoué — jeton M2M refusé (401), {cause} ; \
+         nouvelle tentative dans {delay_s}s"
+    )
+}
+
+/// Erreur rendue par un mint qui conclut une impasse : l'échéance du cooldown
+/// armé ([`M2mError::CooldownUntil`]), ou [`M2mError::ResyncFailed`] quand
+/// aucun cooldown n'est armé — le resync a perdu la course contre une
+/// adoption, l'appel suivant repart des identifiants en mémoire.
+pub(crate) fn to_resync_error(until: Option<DateTime<Utc>>) -> M2mError {
+    match until {
+        Some(until) => M2mError::CooldownUntil { until },
+        None => M2mError::ResyncFailed(REPLACED_DURING_RESYNC.to_string()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Erreurs
 // ---------------------------------------------------------------------------
@@ -96,12 +185,27 @@ pub(crate) fn cooldown_seconds(strikes: u32) -> u64 {
 pub enum M2mError {
     #[error("app non enregistrée : {0}")]
     NotRegistered(String),
-    #[error("cooldown M2M actif jusqu'à {until} (403 SA désactivé)")]
+    /// Cooldown M2M actif (403 SA désactivé, ou impasse 401) : aucun appel
+    /// réseau de jeton ni de ré-inscription jusqu'à `until`. Rendu par tout
+    /// appel qui conclut une impasse — jeton 401 ou appel applicatif 401 dont
+    /// le resync a été refusé, ignoré, impossible ou en échec : le coupe-circuit
+    /// armé est la cause première de l'échec des prochains appels.
+    #[error("cooldown M2M actif jusqu'à {until}")]
     CooldownUntil { until: DateTime<Utc> },
     #[error("token M2M refusé : HTTP {status}")]
     TokenRejected { status: u16 },
+    /// Resync SANS récupération et sans cooldown armé par l'appel — `0` dit
+    /// pourquoi : « identifiants remplacés pendant le resync » (course
+    /// adoption / récupération en vol : l'échec ne concernait plus les
+    /// identifiants en mémoire, l'appel suivant repart des nouveaux), ou
+    /// « resync ignoré après un 401 d'appel » (throttle de 30 s : rien à
+    /// conclure). Dès qu'un cooldown est armé, c'est
+    /// [`M2mError::CooldownUntil`] qui est rendu.
     #[error("resync impossible : {0}")]
     ResyncFailed(String),
+    /// Plus jamais rendu : la branche « max tentatives de resync » conclut
+    /// l'impasse (coupe-circuit armé) et rend [`M2mError::CooldownUntil`].
+    /// Variante conservée pour ne pas retirer un membre public de la caisse.
     #[error("max tentatives de resync atteint ({0})")]
     MaxResyncAttempts(u32),
     #[error("hub injoignable : {0}")]
@@ -121,6 +225,27 @@ pub enum M2mError {
 /// Alias de résultat du module (signatures pinées `Result<T>`).
 pub type Result<T> = std::result::Result<T, M2mError>;
 
+/// Motif d'abandon d'un appel applicatif quand le resync de son 401 a perdu
+/// la course contre une adoption : l'échec ne concernait plus les
+/// identifiants en mémoire, aucun cooldown n'est armé.
+const REPLACED_DURING_RESYNC: &str = "identifiants remplacés pendant le resync";
+
+/// Motif d'abandon d'un appel applicatif quand le resync de son 401 a été
+/// ignoré (throttle de 30 s) et qu'aucun cooldown M2M n'est armé : rien à
+/// conclure, le prochain mint décide.
+const RESYNC_IGNORED_FOR_CALL: &str = "resync ignoré après un 401 d'appel (throttle de 30 s)";
+
+/// Abandon d'un appel applicatif dont le resync n'a pas récupéré les
+/// identifiants.
+enum CallAbandon {
+    /// Un cooldown est armé (conclusion de l'impasse) — ou déjà actif : son
+    /// échéance est rendue à l'appelant ([`M2mError::CooldownUntil`]).
+    Cooldown(DateTime<Utc>),
+    /// Aucun cooldown armé : l'appelant rend [`M2mError::ResyncFailed`] avec
+    /// ce motif (course perdue contre une adoption, resync ignoré).
+    WithoutCooldown(&'static str),
+}
+
 // ---------------------------------------------------------------------------
 // Garantie outbox (implémentée par l'outbox Task 7 ; mock en test)
 // ---------------------------------------------------------------------------
@@ -129,6 +254,10 @@ pub type Result<T> = std::result::Result<T, M2mError>;
 /// worker outbox. `max_retries` : 10 par défaut côté socle.
 #[async_trait]
 pub trait GuaranteeSink: Send + Sync {
+    // Paramètres en parité un à un avec la méthode enqueue du socle Python.
+    // Trait public : regrouper ces arguments en struct serait une rupture
+    // d'API pour tout code qui l'implémente — dérogation locale au garde-fou.
+    #[allow(clippy::too_many_arguments)]
     async fn enqueue(
         &self,
         target_url: String,
@@ -208,7 +337,7 @@ impl Drop for UserTokenGuard {
                 let mut tokens = lock_task_tokens();
                 match self.previous.clone() {
                     Some(previous) => {
-                        tokens.insert(id.clone(), Some(previous));
+                        tokens.insert(*id, Some(previous));
                     }
                     None => {
                         tokens.remove(id);
@@ -233,7 +362,7 @@ impl Drop for UserTokenGuard {
 pub fn user_token_context(token: Option<String>) -> UserTokenGuard {
     match tokio::task::try_id() {
         Some(id) => {
-            let previous = lock_task_tokens().insert(id.clone(), token).flatten();
+            let previous = lock_task_tokens().insert(id, token).flatten();
             UserTokenGuard {
                 scope: TokenScope::Task(id),
                 previous,
@@ -418,11 +547,21 @@ pub struct M2M {
     clock: Arc<dyn Clock>,
     http: reqwest::Client,
     token: Mutex<Option<TokenState>>,
-    /// Cooldown post-403 : None = actif ; sinon date UTC jusqu'à laquelle on
-    /// ne tente NI mint NI register (aucun appel réseau) — parité
-    /// `_m2m_cooldown_until`.
+    /// Cooldown M2M (403 SA désactivé, ou impasse 401) : None = pas de
+    /// cooldown ; sinon date UTC jusqu'à laquelle on ne tente NI mint NI
+    /// resync (aucun appel réseau) — parité `_m2m_cooldown_until`. Un seul
+    /// cooldown pour les deux motifs, deux compteurs (`m2m_403_strikes`,
+    /// `m2m_401_strikes`), tous remis à zéro au premier mint 200.
     cooldown_until: Mutex<Option<DateTime<Utc>>>,
     m2m_403_strikes: AtomicU32,
+    /// Échecs consécutifs de l'impasse 401 (jeton 401 puis ré-inscription
+    /// refusée) — parité `_m2m_401_strikes`. Compteur distinct de
+    /// `m2m_403_strikes` pour un cooldown (`cooldown_until`) partagé ; remis à
+    /// zéro au premier mint 200.
+    m2m_401_strikes: AtomicU32,
+    /// Un seul `ERROR` par épisode d'impasse, puis `DEBUG` — parité
+    /// `_dead_end_logged`. Réarmé (faux) au premier mint 200 et à l'adoption.
+    dead_end_logged: AtomicBool,
     /// Canal M2M indisponible : posé sur mint refusé (403/401), levé au mint
     /// 200 — lu par la santé (`hub_connected` véridique).
     m2m_unavailable: AtomicBool,
@@ -441,6 +580,8 @@ impl M2M {
             token: Mutex::new(None),
             cooldown_until: Mutex::new(None),
             m2m_403_strikes: AtomicU32::new(0),
+            m2m_401_strikes: AtomicU32::new(0),
+            dead_end_logged: AtomicBool::new(false),
             m2m_unavailable: AtomicBool::new(false),
             discovered: Mutex::new(None),
         }
@@ -484,6 +625,14 @@ impl M2M {
         self.m2m_unavailable.load(Ordering::Relaxed)
     }
 
+    /// L'épisode d'impasse courant a déjà été journalisé en `ERROR` (les
+    /// répétitions passent en `DEBUG`) — parité `_dead_end_logged`. Faux
+    /// jusqu'au premier échec, et réarmé au premier mint 200 comme à
+    /// l'adoption du fichier partagé.
+    pub fn dead_end_logged(&self) -> bool {
+        self.dead_end_logged.load(Ordering::SeqCst)
+    }
+
     fn lock_token(&self) -> MutexGuard<'_, Option<TokenState>> {
         self.token
             .lock()
@@ -506,6 +655,206 @@ impl M2M {
         *self.lock_token() = None;
     }
 
+    /// Arme le coupe-circuit de l'impasse 401 : un échec consécutif de plus,
+    /// et le cooldown partagé (401/403) repoussé au palier de ce compte —
+    /// [`dead_end_cooldown_seconds`] × gigue de l'horloge (± 20 % en
+    /// production, neutre sur `MockClock`). Aucun appel réseau (jeton,
+    /// ré-inscription) jusqu'à l'échéance rendue ; la relecture locale du
+    /// fichier partagé, elle, n'est jamais throttlée. Rend l'échéance et le
+    /// délai armé (secondes, gigue comprise), pour le journal de l'appelant
+    /// — parité `_arm_dead_end`.
+    fn arm_dead_end(&self) -> (DateTime<Utc>, u64) {
+        let strikes = self.m2m_401_strikes.fetch_add(1, Ordering::SeqCst) + 1;
+        let cooldown_s = dead_end_cooldown_seconds(strikes);
+        let cooldown_ms = (cooldown_s as f64 * self.clock.jitter_factor() * 1000.0).round() as i64;
+        let until = self.clock.now_utc() + chrono::Duration::milliseconds(cooldown_ms);
+        *self.lock_cooldown() = Some(until);
+        (until, (cooldown_ms as f64 / 1000.0).round() as u64)
+    }
+
+    /// Secret M2M tenu en mémoire (`None` : mémoire vide) — parité
+    /// `_secret_in_memory`.
+    fn secret_in_memory(&self) -> Option<String> {
+        self.registry
+            .credentials()
+            .map(|credentials| credentials.client_secret)
+    }
+
+    /// Vrai si un AUTRE secret est en mémoire depuis `secret_before` — parité
+    /// `_replaced_during_resync`. Course adoption / récupération en vol :
+    /// pendant un mint ou un resync en cours (appel réseau), le tick de la
+    /// veille ou la relecture en cooldown adopte un fichier corrigé. L'échec
+    /// qui arrive ensuite porte sur des identifiants qui ne sont plus ceux
+    /// en mémoire : il ne conclut pas l'impasse — ni armement, ni journal
+    /// d'épisode. L'appel suivant minte avec les nouveaux identifiants (même
+    /// critère que l'adoption : le secret).
+    ///
+    /// Une mémoire VIDÉE n'est pas une adoption : la voie 404 (application
+    /// disparue du Hub) vide la mémoire puis tente de réinscrire ; si cette
+    /// ré-inscription échoue, l'impasse est conclue comme les autres.
+    fn replaced_during_resync(&self, secret_before: Option<&str>) -> bool {
+        let Some(secret_now) = self.secret_in_memory() else {
+            return false;
+        };
+        if Some(secret_now.as_str()) == secret_before {
+            return false;
+        }
+        debug!(
+            "🔁 Identifiants M2M remplacés pendant la récupération — l'échec reçu \
+             ne concerne plus ceux en mémoire : pas d'armement, le prochain appel \
+             mint avec les nouveaux identifiants"
+        );
+        true
+    }
+
+    /// Resync automatique gardé par le coupe-circuit — parité `_auto_resync`
+    /// doté de son garde-fou : [`ResyncOutcome::Throttled`] sans aucun appel
+    /// réseau tant que le cooldown (401/403) est actif ; sinon délègue à
+    /// [`Registry::auto_resync_detailed`] (le throttle de 30 s y est appliqué).
+    /// Couvre aussi les voies de resync des appels (`call_hub_endpoint`,
+    /// `call_discovered_service`) : c'est la seule porte de resync de `M2M`.
+    async fn auto_resync_attempt(&self) -> ResyncOutcome {
+        // Copie de l'échéance : le garde du mutex est libéré avant tout `await`.
+        let cooldown_until = *self.lock_cooldown();
+        if let Some(until) = cooldown_until {
+            if self.clock.now_utc() < until {
+                debug!("⏸️ Resync ignoré (cooldown M2M actif jusqu'à {until})");
+                return ResyncOutcome::Throttled;
+            }
+        }
+        self.registry.auto_resync_detailed().await
+    }
+
+    /// Resync d'un 401 d'appel (JSON, multipart, service découvert), gardé
+    /// par le coupe-circuit. `Ok(())` : récupéré, l'appelant rejoue son appel.
+    /// `Err(abandon)` : l'appel est abandonné, cf. [`CallAbandon`].
+    ///
+    /// Un 401 d'appel ne prouve rien sur les identifiants M2M (jeton
+    /// utilisateur en piggyback, jeton refusé par un pair) : seul un resync
+    /// TENTÉ et en échec conclut l'impasse ([`M2M::conclude_dead_end`]) ; le
+    /// mint reste l'autorité.
+    async fn resync_for_call(&self) -> std::result::Result<(), CallAbandon> {
+        let secret_before = self.secret_in_memory();
+        let outcome = self.auto_resync_attempt().await;
+        if outcome == ResyncOutcome::Recovered {
+            return Ok(());
+        }
+        // Resync ignoré — throttle de 30 s, ou cooldown M2M déjà armé : rien
+        // à conclure, le prochain mint décide. Un resync ignoré n'apprend
+        // rien sur les identifiants ; armer couperait le canal M2M à tort.
+        // La course contre une adoption passe avant (même ordre que le socle).
+        if outcome == ResyncOutcome::Throttled {
+            if self.replaced_during_resync(secret_before.as_deref()) {
+                return Err(CallAbandon::WithoutCooldown(REPLACED_DURING_RESYNC));
+            }
+            debug!(
+                "⏸️ Resync ignoré après un 401 d'appel — rien à conclure, \
+                 le prochain mint décide"
+            );
+            return Err(match self.active_cooldown(self.clock.now_utc()) {
+                Some(until) => CallAbandon::Cooldown(until),
+                None => CallAbandon::WithoutCooldown(RESYNC_IGNORED_FOR_CALL),
+            });
+        }
+        // Resync tenté et en échec : conclusion unique de l'impasse.
+        Err(
+            match self.conclude_dead_end(&resync_cause(outcome), secret_before.as_deref()) {
+                Some(until) => CallAbandon::Cooldown(until),
+                None => CallAbandon::WithoutCooldown(REPLACED_DURING_RESYNC),
+            },
+        )
+    }
+
+    // -- conclusion d'une impasse -------------------------------------------
+
+    /// Échéance du cooldown (401/403) s'il est actif à `now` — parité de la
+    /// garde `_m2m_cooldown_until`.
+    fn active_cooldown(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        // Copie de l'échéance : le garde du mutex est libéré avant tout `await`.
+        let cooldown_until = *self.lock_cooldown();
+        cooldown_until.filter(|until| now < *until)
+    }
+
+    /// Conclut un 401 dont le resync a été tenté et a échoué — jeton refusé
+    /// (le mint fait autorité sur les identifiants) ou appel applicatif
+    /// refusé : arme le coupe-circuit (un strike) et journalise l'épisode, un
+    /// seul `ERROR` informatif par épisode (cause réelle du resync, délai
+    /// armé). Rend l'échéance du cooldown actif, que l'appelant rend à son
+    /// tour ([`M2mError::CooldownUntil`]).
+    ///
+    /// Deux gardes — parité `_conclude_failed_resync` :
+    /// - course adoption / récupération en vol ([`M2M::replaced_during_resync`]) :
+    ///   l'échec ne concerne plus les identifiants en mémoire — rien n'est
+    ///   armé ni journalisé, `None` ;
+    /// - cooldown déjà actif à l'issue du resync (deux appels qui concluent
+    ///   ensemble, ou un 403 qui l'a posé) : ni strike, ni nouvel `ERROR` —
+    ///   l'`ERROR` de l'épisode annonce toujours le délai réellement armé, et
+    ///   le cooldown d'un 403 (jusqu'à 300 s) n'est pas raccourci par un
+    ///   palier 401.
+    ///
+    /// Un resync IGNORÉ après un 401 d'appel n'arrive pas jusqu'ici : la voie
+    /// applicative ne conclut que sur un resync tenté ([`M2M::resync_for_call`]).
+    fn conclude_dead_end(&self, cause: &str, secret_before: Option<&str>) -> Option<DateTime<Utc>> {
+        if self.replaced_during_resync(secret_before) {
+            return None;
+        }
+        let now = self.clock.now_utc();
+        if let Some(until) = self.active_cooldown(now) {
+            debug!(
+                "⏸️ Coupe-circuit M2M déjà armé (jusqu'à {until}) — \
+                 pas de ré-armement, pas de nouvel ERROR"
+            );
+            return Some(until);
+        }
+        let (until, delay_s) = self.arm_dead_end();
+        self.log_dead_end(&dead_end_message(cause, delay_s));
+        self.m2m_unavailable.store(true, Ordering::Relaxed);
+        Some(until)
+    }
+
+    /// Journal de l'impasse M2M — parité `_log_dead_end` : un seul `ERROR` par
+    /// épisode, puis `DEBUG` tant qu'il dure ; réarmé au premier mint 200 et à
+    /// l'adoption du fichier partagé. Un seul appelant, la conclusion unique
+    /// de l'épisode ([`M2M::conclude_dead_end`]) : le 401 intermédiaire de la
+    /// ré-inscription et l'abandon d'un appel restent en `DEBUG`. Le secret ne
+    /// figure jamais ici.
+    fn log_dead_end(&self, message: &str) {
+        if self.dead_end_logged.swap(true, Ordering::SeqCst) {
+            debug!("{message}");
+        } else {
+            error!("{message}");
+        }
+    }
+
+    // -- relecture locale du fichier partagé --------------------------------
+
+    /// Relecture locale du fichier partagé, sans aucun appel réseau et
+    /// JAMAIS throttlée — parité `adopt_shared_credentials_if_changed`. Le
+    /// coupe-circuit espace les appels réseau (jeton, ré-inscription), jamais
+    /// cette relecture : une réparation poussée par le Hub (annexe A) est
+    /// adoptée en un tick, quel que soit le palier.
+    ///
+    /// Adopte le fichier quand la mémoire est vide ou que son secret diffère :
+    /// lève alors le cooldown (401/403), remet à zéro les strikes 401 et 403
+    /// et le journal d'impasse, abandonne le token en cache (minté avec
+    /// l'ancien secret) et rend `true` ; sinon ne touche à rien et rend
+    /// `false`. `is_m2m_unavailable` est laissé tel quel : le mint suivant
+    /// décide.
+    pub async fn adopt_shared_credentials_if_changed(&self) -> bool {
+        if !self.registry.adopt_shared_credentials_if_changed() {
+            return false;
+        }
+        // Levée du coupe-circuit : cooldown, compteurs 401/403 et journal
+        // d'impasse ; le token en cache a été minté avec l'ancien secret.
+        self.invalidate_token_cache();
+        *self.lock_cooldown() = None;
+        self.m2m_401_strikes.store(0, Ordering::SeqCst);
+        self.m2m_403_strikes.store(0, Ordering::SeqCst);
+        self.dead_end_logged.store(false, Ordering::SeqCst);
+        info!("🔁 Fichier partagé adopté — coupe-circuit M2M levé");
+        true
+    }
+
     fn cached_valid_token(&self) -> Option<String> {
         let state = self.lock_token();
         let cached = state.as_ref()?;
@@ -521,9 +870,32 @@ impl M2M {
     // -- mint ---------------------------------------------------------------
 
     /// Obtient un token M2M : cache (marge 2 min) → mint client_credentials.
-    /// Gère le resync 401 (cooldown 30 s, backoff 2^n, max 3) et le 403 SA
+    /// Gère le resync 401 (cooldown 30 s, backoff 2^n, max 3), le 403 SA
     /// désactivé (credentials conservées, AUCUNE réinscription, cooldown long
-    /// borné dès le premier refus).
+    /// borné dès le premier refus) et l'impasse 401 — jeton 401 puis
+    /// ré-inscription refusée, ignorée, impossible ou en échec : coupe-circuit
+    /// [`M2M_401_BACKOFF_STEPS_S`], `Err(CooldownUntil)` dès qu'il est armé.
+    /// En cooldown, le fichier partagé est relu à chaque appel : un secret
+    /// poussé par le Hub y est adopté sans attendre la fin du cooldown.
+    ///
+    /// Règle de variante : tout mint qui conclut une impasse rend
+    /// [`M2mError::CooldownUntil`] avec l'échéance armée — branche « max
+    /// tentatives de resync » comprise. Le coupe-circuit coupe les prochains
+    /// appels réseau, il est la cause première de leur échec ; s'il est
+    /// déjà actif à l'issue du resync (appel concurrent), il n'est pas
+    /// ré-armé. [`M2mError::ResyncFailed`] n'est rendu que si aucun cooldown
+    /// n'est armé : un autre secret est arrivé en mémoire pendant l'appel
+    /// (fichier partagé adopté par la veille ou un appel concurrent). Le 401
+    /// et l'échec du resync portent alors sur les identifiants d'avant —
+    /// rien n'est armé, le canal n'est pas déclaré indisponible, aucun
+    /// épisode n'est journalisé, et l'appel suivant repart des identifiants
+    /// en mémoire.
+    ///
+    /// Le mint fait autorité sur les identifiants : un 401 du mint conclut
+    /// l'impasse même quand le resync est ignoré (throttle de 30 s). Un 401
+    /// d'appel applicatif, lui, ne conclut que sur un resync tenté et en
+    /// échec — cf. [`M2M::call_hub_endpoint`].
+    ///
     /// Parité `get_m2m_token`.
     pub async fn get_token(&self) -> Result<String> {
         self.get_token_attempt(0).await
@@ -540,14 +912,17 @@ impl M2M {
             })?;
         }
 
-        // Cooldown post-403 : aucun appel réseau tant qu'il est actif — l'app
-        // réessaiera au prochain cycle applicatif. Levé au premier mint 200.
+        // Cooldown M2M (403 SA désactivé ou impasse 401) : aucun appel réseau
+        // tant qu'il est actif — l'app réessaiera au prochain cycle
+        // applicatif. Levé au premier mint 200. La relecture locale du
+        // fichier partagé, elle, n'est jamais throttlée : une réparation
+        // poussée par le Hub est adoptée même en plein cooldown.
         let now = self.clock.now_utc();
-        if let Some(until) = *self.lock_cooldown() {
-            if now < until {
-                debug!(
-                    "⏸️ Cooldown M2M actif jusqu'à {until} (403 SA désactivé) — pas de tentative"
-                );
+        // Copie de l'échéance : le garde du mutex est libéré avant tout `await`.
+        let cooldown_until = *self.lock_cooldown();
+        if let Some(until) = cooldown_until {
+            if now < until && !self.adopt_shared_credentials_if_changed().await {
+                debug!("⏸️ Cooldown M2M actif jusqu'à {until} — pas de tentative");
                 return Err(M2mError::CooldownUntil { until });
             }
         }
@@ -601,10 +976,13 @@ impl M2M {
                 access_token: access_token.clone(),
                 expires_at,
             });
-            // Mint réussi → rétablissement : cooldown, strikes et flag « canal
-            // M2M indisponible » remis à zéro.
+            // Mint réussi → rétablissement : cooldown, strikes (401 et 403),
+            // drapeau de journal d'impasse et flag « canal M2M indisponible »
+            // remis à zéro.
             *self.lock_cooldown() = None;
             self.m2m_403_strikes.store(0, Ordering::SeqCst);
+            self.m2m_401_strikes.store(0, Ordering::SeqCst);
+            self.dead_end_logged.store(false, Ordering::SeqCst);
             self.m2m_unavailable.store(false, Ordering::Relaxed);
             info!("✅ Token M2M obtenu (expire: {expires_at})");
             return Ok(access_token);
@@ -612,28 +990,36 @@ impl M2M {
 
         if status == 401 {
             // Secret invalide → resync automatique + retry backoff 2^n.
+            // Secret en mémoire capturé avant le resync (garde de course).
+            let secret_before = Some(stored.client_secret.as_str());
             if retry_count < MAX_RESYNC_ATTEMPTS {
                 warn!(
                     "⚠️ Erreur 401 - Secret invalide (tentative {}/{}); ",
                     retry_count + 1,
                     MAX_RESYNC_ATTEMPTS
                 );
-                if self.registry.auto_resync().await {
+                let outcome = self.auto_resync_attempt().await;
+                if outcome == ResyncOutcome::Recovered {
                     self.invalidate_token_cache();
                     let backoff = 1u64 << retry_count; // 1 s, 2 s, 4 s
                     info!("🔄 Retry après resync (backoff {backoff}s)…");
                     self.clock.sleep(Duration::from_secs(backoff)).await;
                     return Box::pin(self.get_token_attempt(retry_count + 1)).await;
                 }
-                error!("❌ Resync échoué");
-                self.m2m_unavailable.store(true, Ordering::Relaxed);
-                return Err(M2mError::ResyncFailed(
-                    "resync ignoré (cooldown 30 s) ou échec".to_string(),
+                // Coupe-circuit de l'impasse : identifiants en mémoire mais
+                // refusées → cooldown espacé 15 s → 1 800 s au lieu d'un cycle
+                // réseau à chaque appel, un seul ERROR informatif par épisode.
+                let cause = resync_cause(outcome);
+                return Err(to_resync_error(
+                    self.conclude_dead_end(&cause, secret_before),
                 ));
             }
-            error!("❌ Max tentatives atteint ({MAX_RESYNC_ATTEMPTS}), abandon");
-            self.m2m_unavailable.store(true, Ordering::Relaxed);
-            return Err(M2mError::MaxResyncAttempts(retry_count));
+            // Trois récupérations réussies, jeton toujours refusé : plus de
+            // resync à tenter — le coupe-circuit conclut l'impasse.
+            let cause = format!("max tentatives de resync atteint ({MAX_RESYNC_ATTEMPTS})");
+            return Err(to_resync_error(
+                self.conclude_dead_end(&cause, secret_before),
+            ));
         }
 
         if status == 403 {
@@ -673,10 +1059,16 @@ impl M2M {
     /// constante [`M2M_REPROBE_INTERVAL_S`] — parité de `attempt = 0 if
     /// hub_client.is_registered` : pour une app enregistrée, la boucle Python
     /// re-sonde au palier minimal (15 s), sans montée en palier. Les cooldowns
-    /// (403 : 60·2^(n-1) ; resync : 30 s) restent gérés par `get_token`
+    /// (403 : 60·2^(n-1) ; resync : 30 s ; impasse 401 :
+    /// [`M2M_401_BACKOFF_STEPS_S`]) restent gérés par `get_token`
     /// lui-même, qui ne fait aucun appel réseau tant qu'ils sont actifs.
     /// Vivant dans la tâche de register du lifespan (aucune `JoinHandle`
     /// supplémentaire).
+    ///
+    /// Tick local : à chaque tour, le fichier partagé est relu
+    /// ([`M2M::adopt_shared_credentials_if_changed`]) AVANT toute décision
+    /// d'appel réseau — une réparation poussée par le Hub est adoptée en un
+    /// tick (15 s), quel que soit le palier du coupe-circuit.
     ///
     /// Retourne `(token, recovered)` : `recovered` est vrai dès qu'au moins un
     /// mint refusé a précédé le 200 — parité `sync_declared_state()` à la
@@ -696,6 +1088,13 @@ impl M2M {
         // sont jamais `Shutdown` : celui-ci sort du `select!` et retourne.
         let mut recovered = false;
         loop {
+            // Tick local, jamais throtulé (parité de l'appel à
+            // `adopt_shared_credentials_if_changed` après chaque `sleep` de
+            // `hub_reconnection_loop`) : le fichier partagé est relu AVANT de
+            // décider d'un appel réseau — une réparation poussée par le Hub
+            // est adoptée en un tick (15 s), quel que soit le palier du
+            // coupe-circuit.
+            self.adopt_shared_credentials_if_changed().await;
             // Mint sous `select!` : l'arrêt est observé même pendant une
             // requête HTTP en cours.
             let minted = tokio::select! {
@@ -730,12 +1129,83 @@ impl M2M {
         }
     }
 
+    // -- veille locale du fichier partagé -----------------------------------
+
+    /// Veille locale du fichier partagé — parité du tick de
+    /// `hub_reconnection_loop` une fois le canal M2M établi : toutes les
+    /// [`M2M_REPROBE_INTERVAL_S`], le fichier est relu
+    /// ([`M2M::adopt_shared_credentials_if_changed`]) ; une réparation poussée
+    /// par le Hub est adoptée en 15 s, quel que soit le palier du coupe-circuit.
+    /// Canal refusé ([`M2M::is_m2m_unavailable`]), la veille retente en plus
+    /// le mint ([`M2M::get_token`]) : sans aucun réseau pendant le cooldown,
+    /// donc à l'échéance de chaque palier du coupe-circuit — jamais plus
+    /// vite. Le mint 200 qui suit une adoption signale le rétablissement au
+    /// Hub (`last_used_at`). Lancée par le lifespan (`app::register_task`) au
+    /// premier jeton 200 ; rend la main sur shutdown (même `select!` que
+    /// [`M2M::wait_until_ready`]).
+    ///
+    /// La veille n'attend que l'horloge injectée : une horloge de test doit
+    /// suspendre réellement ses `sleep` — sinon la veille tourne à vide (en
+    /// rendant quand même la main au runtime à chaque tour).
+    pub async fn watch_shared_credentials(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        // Arrêt déjà demandé : rien à veiller.
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+        loop {
+            // Rend la main au runtime à chaque tour : la veille n'a aucun
+            // appel réseau pour la suspendre, et une horloge de test au sleep
+            // instantané monopoliserait sinon son thread (runtime mono-thread
+            // gelé, shutdown compris).
+            tokio::task::yield_now().await;
+            self.adopt_shared_credentials_if_changed().await;
+            // Canal M2M refusé (401/403) : retenter le mint, comme la boucle
+            // Python relancée. `get_token` ne fait AUCUN réseau pendant le
+            // cooldown (`CooldownUntil`) : le rappel tombe à l'échéance de
+            // chaque palier du coupe-circuit, jamais plus vite. Un mint 200
+            // met à jour `last_used_at` côté Hub — c'est le critère de
+            // réussite de la réparation.
+            if self.is_m2m_unavailable() {
+                tokio::select! {
+                    result = self.get_token() => {
+                        let _ = result;
+                    }
+                    changed = shutdown.changed() => {
+                        // Sender droppé ou flag posé → arrêt immédiat.
+                        if changed.is_err() || *shutdown.borrow_and_update() {
+                            return;
+                        }
+                    }
+                }
+            }
+            tokio::select! {
+                () = self.clock.sleep(Duration::from_secs(M2M_REPROBE_INTERVAL_S)) => {}
+                changed = shutdown.changed() => {
+                    // Sender droppé ou flag posé → arrêt immédiat.
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        return;
+                    }
+                }
+            }
+            if *shutdown.borrow_and_update() {
+                return;
+            }
+        }
+    }
+
     // -- call_hub_endpoint ---------------------------------------------------
 
     /// Appelle directement un endpoint de l'API Hub avec authentification.
     /// Ordre d'auth : `auth_token` explicite > `user_token_context`
     /// (piggyback utilisateur) > M2M. Retour `None` si erreur bloquante ;
     /// dictionnaire `{"error", "status_code"}` sur statut HTTP ≠ 200 (parité).
+    /// 401 → resync gardé par le coupe-circuit + 1 retry. Un 401 d'appel ne
+    /// prouve rien sur les identifiants M2M (jeton utilisateur en piggyback,
+    /// jeton refusé par un pair) : seul un resync TENTÉ et en échec conclut
+    /// l'épisode d'impasse, comme pour un jeton refusé (coupe-circuit armé,
+    /// un seul `ERROR` informatif) ; un resync ignoré (throttle de 30 s,
+    /// cooldown déjà armé) ne conclut rien. Dans les deux cas l'appel est
+    /// abandonné — `None`, en `DEBUG`.
     /// 5xx/erreur réseau → outbox (si sink branché) pour les écritures
     /// uniquement — les GET ne partent JAMAIS en outbox (replay incomplet :
     /// query params non transportés, incident 09/11/2026).
@@ -844,15 +1314,17 @@ impl M2M {
 
         if status == 401 && allow_401_retry {
             warn!("⚠️ 401 sur {method} {url} (multipart), tentative de resync…");
-            if self.registry.auto_resync().await {
-                self.invalidate_token_cache();
-                return Box::pin(self.call_hub_endpoint_multipart_inner(
-                    endpoint, method, timeout, None, upload, false,
-                ))
-                .await;
+            // Resync sans récupération : l'appel est abandonné — trace DEBUG.
+            // L'épisode n'est conclu que par un resync tenté et en échec.
+            if let Err(_abandon) = self.resync_for_call().await {
+                debug!("❌ Resync échoué, abandon de l'appel Hub (multipart)");
+                return None;
             }
-            error!("❌ Resync échoué, abandon de l'appel Hub (multipart)");
-            return None;
+            self.invalidate_token_cache();
+            return Box::pin(self.call_hub_endpoint_multipart_inner(
+                endpoint, method, timeout, None, upload, false,
+            ))
+            .await;
         }
 
         let text = response.text().await.unwrap_or_default();
@@ -957,17 +1429,19 @@ impl M2M {
 
         if status == 401 && allow_401_retry {
             warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
-            if self.registry.auto_resync().await {
-                self.invalidate_token_cache();
-                // Parité : le retry ne repasse PAS le token explicite — la
-                // résolution repart de zéro (ContextVar puis M2M).
-                return Box::pin(
-                    self.call_hub_endpoint_inner(endpoint, method, timeout, None, body, false),
-                )
-                .await;
+            // Resync sans récupération : l'appel est abandonné — trace DEBUG.
+            // L'épisode n'est conclu que par un resync tenté et en échec.
+            if let Err(_abandon) = self.resync_for_call().await {
+                debug!("❌ Resync échoué, abandon de l'appel Hub");
+                return None;
             }
-            error!("❌ Resync échoué, abandon de l'appel Hub");
-            return None;
+            self.invalidate_token_cache();
+            // Parité : le retry ne repasse PAS le token explicite — la
+            // résolution repart de zéro (ContextVar puis M2M).
+            return Box::pin(
+                self.call_hub_endpoint_inner(endpoint, method, timeout, None, body, false),
+            )
+            .await;
         }
 
         let text = response.text().await.unwrap_or_default();
@@ -1123,9 +1597,18 @@ impl M2M {
 
     /// Appelle un service découvert dynamiquement via M2M. Headers
     /// `Authorization` + `X-Slug: <service_slug>` ; service absent →
-    /// re-découverte forcée ; 401 → resync + 1 retry ; 404 → re-découverte +
-    /// 1 retry ; 5xx/erreur réseau → outbox (si sink) pour les écritures
-    /// uniquement, format `Bytes` exclu (garantie JSON-only).
+    /// re-découverte forcée ; 401 → resync gardé par le coupe-circuit + 1
+    /// retry ; 404 → re-découverte + 1 retry ; 5xx/erreur réseau → outbox
+    /// (si sink) pour les écritures uniquement, format `Bytes` exclu
+    /// (garantie JSON-only).
+    ///
+    /// Resync TENTÉ et en échec après un 401 : l'épisode d'impasse est
+    /// conclu comme pour un jeton refusé (coupe-circuit armé, un seul `ERROR`
+    /// informatif), l'appel est abandonné et rend l'échéance armée —
+    /// [`M2mError::CooldownUntil`]. [`M2mError::ResyncFailed`] quand aucun
+    /// cooldown n'est armé : identifiants remplacés pendant le resync, ou
+    /// resync ignoré (throttle de 30 s) — rien à conclure, le prochain mint
+    /// décide ; cf. [`M2M::call_hub_endpoint`].
     pub async fn call_discovered_service(
         &self,
         service_slug: &str,
@@ -1243,25 +1726,32 @@ impl M2M {
         }
 
         if status == 401 && retry_on_401 {
-            // Token rejeté → resync et retry (une seule fois).
+            // Token rejeté → resync et retry (une seule fois). Resync sans
+            // récupération : l'appel est abandonné — l'échéance du cooldown
+            // armé quand il y en a un, sinon l'erreur d'abandon.
             warn!("⚠️ 401 sur {method} {url}, tentative de resync…");
-            if self.registry.auto_resync().await {
-                self.invalidate_token_cache();
-                info!("🔄 Retry après resync…");
-                return Box::pin(self.call_discovered_inner(
-                    service_slug,
-                    endpoint,
-                    method,
-                    timeout,
-                    response_format,
-                    body,
-                    false,
-                    false,
-                ))
-                .await;
+            if let Err(abandon) = self.resync_for_call().await {
+                debug!("❌ Resync échoué, abandon de l'appel");
+                return Err(match abandon {
+                    CallAbandon::Cooldown(until) => M2mError::CooldownUntil { until },
+                    CallAbandon::WithoutCooldown(reason) => {
+                        M2mError::ResyncFailed(reason.to_string())
+                    }
+                });
             }
-            error!("❌ Resync échoué, abandon de l'appel");
-            return Err(M2mError::ResyncFailed("resync échoué sur 401".to_string()));
+            self.invalidate_token_cache();
+            info!("🔄 Retry après resync…");
+            return Box::pin(self.call_discovered_inner(
+                service_slug,
+                endpoint,
+                method,
+                timeout,
+                response_format,
+                body,
+                false,
+                false,
+            ))
+            .await;
         }
 
         if status == 404 && retry_on_discover {
@@ -1371,7 +1861,7 @@ impl M2M {
             );
             return None;
         };
-        match sink
+        let id = sink
             .enqueue(
                 target_url,
                 method,
@@ -1381,10 +1871,8 @@ impl M2M {
                 Some(auth_context),
                 OUTBOX_DEFAULT_MAX_RETRIES,
             )
-            .await
-        {
-            id => Some(id),
-        }
+            .await;
+        Some(id)
     }
 }
 
@@ -1442,6 +1930,23 @@ mod tests {
             M2M_403_COOLDOWN_MAX_S,
             "pas d'overflow"
         );
+    }
+
+    #[test]
+    fn test_dead_end_cooldown_seconds_growth_and_cap() {
+        // Paliers du coupe-circuit 401 (parité _M2M_401_BACKOFF_STEPS_S) :
+        // 15, 30, 60, 120, 300, 600, 1 200 s, puis 1 800 s en plafond.
+        assert_eq!(
+            M2M_401_BACKOFF_STEPS_S,
+            [15, 30, 60, 120, 300, 600, 1200, 1800]
+        );
+        let growth: Vec<u64> = (1..=10).map(dead_end_cooldown_seconds).collect();
+        assert_eq!(
+            growth,
+            vec![15, 30, 60, 120, 300, 600, 1200, 1800, 1800, 1800]
+        );
+        assert_eq!(dead_end_cooldown_seconds(0), 15, "strikes 0 → palier 1");
+        assert_eq!(dead_end_cooldown_seconds(u32::MAX), 1800, "pas d'overflow");
     }
 
     #[test]

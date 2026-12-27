@@ -23,10 +23,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
+use rand::SeedableRng;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::pkcs8::LineEnding;
 use rsa::traits::PublicKeyParts;
-use rsa::{RsaPrivateKey, RsaPublicKey};
+use rsa::{PrivateKey, PublicKey};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -57,6 +58,10 @@ fn test_config(server: &MockServer) -> BTreeMap<String, String> {
     let uri = server.uri();
     let rest = uri.strip_prefix("http://").expect("uri http://");
     let (host, port) = rest.rsplit_once(':').expect("host:port");
+    // uploads déclaré et SAIN : /app/uploads de l'hôte (parasite, non writable)
+    // ne doit pas dégrader la sonde (cf. storage_probe::candidate_dirs).
+    let uploads = std::env::temp_dir().join("hub-client-tests-uploads");
+    std::fs::create_dir_all(&uploads).expect("créer uploads tmp");
     map(&[
         ("APP_SLUG", "mon-app"),
         ("APP_NAME", "Mon Application"),
@@ -66,6 +71,7 @@ fn test_config(server: &MockServer) -> BTreeMap<String, String> {
         ("HUB_HOST", "10.0.0.1"),
         ("APP_HOST", "10.0.0.42"),
         ("POSTGRES_HOST", "postgres.invalid"),
+        ("UPLOADS_DIR", uploads.display().to_string().leak()),
         ("API_PORT", "9045"),
         ("FRONTEND_PORT", "4250"),
     ])
@@ -73,16 +79,16 @@ fn test_config(server: &MockServer) -> BTreeMap<String, String> {
 
 /// JWKS + config branchés sur le serveur simulé (auth initialize fonctionnel,
 /// cache disque redirigé tmpdir — zéro écriture dans l'arbre source).
-async fn state_with_jwks(server: &MockServer, key: &RsaPrivateKey, kid: &str) -> Arc<AppState> {
-    let public = RsaPublicKey::from(key);
+async fn state_with_jwks(server: &MockServer, key: &PrivateKey, kid: &str) -> Arc<AppState> {
+    let public = PublicKey::from(key);
     let jwks = json!({
         "keys": [{
             "kty": "RSA",
             "use": "sig",
             "alg": "RS256",
             "kid": kid,
-            "n": B64.encode(public.n().to_bytes_be()),
-            "e": B64.encode(public.e().to_bytes_be()),
+            "n": B64.encode(public.n().to_be_bytes()),
+            "e": B64.encode(public.e().to_be_bytes()),
         }]
     });
     Mock::given(method("GET"))
@@ -108,16 +114,16 @@ async fn state_with_jwks(server: &MockServer, key: &RsaPrivateKey, kid: &str) ->
 /// toute route gated répond 503 (AuthError::Unavailable) — la version
 /// initiale dépendait d'un état disque résiduel pour passer (flakiness
 /// corrigée au fix round 1).
-async fn state_with_db(server: &MockServer, pool: PgPool, key: &RsaPrivateKey) -> Arc<AppState> {
-    let public = RsaPublicKey::from(key);
+async fn state_with_db(server: &MockServer, pool: PgPool, key: &PrivateKey) -> Arc<AppState> {
+    let public = PublicKey::from(key);
     let jwks = json!({
         "keys": [{
             "kty": "RSA",
             "use": "sig",
             "alg": "RS256",
             "kid": "kid-test",
-            "n": B64.encode(public.n().to_bytes_be()),
-            "e": B64.encode(public.e().to_bytes_be()),
+            "n": B64.encode(public.n().to_be_bytes()),
+            "e": B64.encode(public.e().to_be_bytes()),
         }]
     });
     Mock::given(method("GET"))
@@ -132,12 +138,12 @@ async fn state_with_db(server: &MockServer, pool: PgPool, key: &RsaPrivateKey) -
     state
 }
 
-fn generate_key() -> RsaPrivateKey {
-    let mut rng = rand::thread_rng();
-    RsaPrivateKey::new(&mut rng, 2048).expect("clé RSA 2048 de test")
+fn generate_key() -> PrivateKey {
+    let mut rng = rand::rngs::ChaCha8Rng::from_seed([42; 32]);
+    PrivateKey::new(&mut rng, 2048).expect("clé RSA 2048 de test")
 }
 
-fn encode_token(key: &RsaPrivateKey, kid: &str, claims: Value) -> String {
+fn encode_token(key: &PrivateKey, kid: &str, claims: Value) -> String {
     let pem = key.to_pkcs1_pem(LineEnding::LF).expect("PEM PKCS#1");
     let encoding =
         jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).expect("encoding key RSA");
@@ -146,7 +152,7 @@ fn encode_token(key: &RsaPrivateKey, kid: &str, claims: Value) -> String {
     jsonwebtoken::encode(&header, &claims, &encoding).expect("encodage JWT")
 }
 
-fn token(key: &RsaPrivateKey, role: &str, token_type: &str) -> String {
+fn token(key: &PrivateKey, role: &str, token_type: &str) -> String {
     let now = chrono::Utc::now().timestamp();
     encode_token(
         key,
@@ -279,7 +285,7 @@ async fn test_health_shape_exact() {
     let (status, body) = serve(router, get_req("/api/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     let obj = body.as_object().expect("health objet JSON");
-    // 7 champs exacts (parité routes/core.py:31-39).
+    // 8 champs exacts (parité routes/core.py — storage en dernier).
     assert_eq!(
         obj.keys().collect::<Vec<_>>(),
         vec![
@@ -289,9 +295,11 @@ async fn test_health_shape_exact() {
             "socle_version",
             "timestamp",
             "uptime_seconds",
-            "hub_connected"
+            "hub_connected",
+            "storage"
         ]
     );
+    assert_eq!(body["storage"]["status"], "ok");
     assert_eq!(body["status"], "healthy");
     assert_eq!(body["app"], "mon-app");
     assert_eq!(
@@ -762,4 +770,33 @@ async fn test_cors_and_catch_panic_layers() {
     // Panic d'un handler → 500 (CatchPanicLayer), pas un crash du serveur.
     let (status, _) = serve(router, get_req("/api/business/boom", None)).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn test_health_503_when_declared_dir_absent() {
+    let server = MockServer::start().await;
+    let mut map = test_config(&server);
+    map.insert(
+        "STORAGE_PROBE_DIRS".to_string(),
+        "/nonexistent/probe-dir".to_string(),
+    );
+    let state = AppState::build(Arc::new(Config::from_map(&map)))
+        .await
+        .expect("state");
+    let router = create_router(state.clone(), Router::new());
+    let (status, body) = serve(router, get_req("/api/health", None)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["storage"]["status"], "absent");
+}
+
+#[tokio::test]
+async fn test_health_detailed_200_with_storage_section() {
+    let server = MockServer::start().await;
+    let state = simple_state(&server).await;
+    let router = create_router(state.clone(), Router::new());
+    let (status, body) = serve(router, get_req("/api/health/detailed", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["storage"]["status"], "ok");
+    assert!(body["storage"]["dirs"].is_array());
 }

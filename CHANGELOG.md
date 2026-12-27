@@ -1,3 +1,17 @@
+## [0.33.0] - 27 décembre 2026
+
+### ⚡ hub-client vendé 0.5.0 (socle 2.54.0) — sonde stockage dans /api/health
+
+- Copie vendue de la crate `hub-client` rafraîchie (0.2.0 → 0.5.0) : la sonde
+  stockage du socle arrive dans l'app — `/api/health` répond **503 degraded**
+  avec la cause (`storage.status/detail/dirs`) si un dossier de données
+  déclaré est illisible / non inscriptible / absent ; `/api/health/detailed`
+  reste 200 avec la section. Healthcheck Docker et Hub passent l'app en
+  dégradé → la porte d'entrée du moteur (`hubctl app fix-perms`) refuse la
+  mise à jour tant que les volumes ne sont pas réalignés.
+- Pins : `APP_SOCLE_TARGET=2.54.0`, `APP_HUB_CLIENT_VERSION=0.5.0`.
+- Code applicatif inchangé (API hub-client 0.5.0 compatible).
+
 ## [0.32.1] - 26 décembre 2026
 
 ### ⚡ UID/GID appuser épinglés à 1000 — fichiers du volume de nouveau lisibles
