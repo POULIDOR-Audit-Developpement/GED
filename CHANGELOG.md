@@ -1,3 +1,23 @@
+## [0.33.5] - 30 décembre 2026
+
+### ⚡ nginx.conf / nginx-ssl.conf : upstream /hub/ dynamique (nom DNS re-résolu)
+
+- Symétrique du fix `/api/` (0.33.4) pour le proxy Hub : `proxy_pass` vers `${HUB_HOST}`
+  résolvait le nom **une seule fois au démarrage** de nginx — un changement de DNS
+  (bascule, migration, DNS dynamique) laissait le SSO et le SSE en **502** jusqu'au
+  restart du frontend.
+- `set $hub_api` + `proxy_pass $hub_api` (resolver Docker, re-résolution toutes les 10 s)
+  avec `rewrite ^/hub/(.*)$ /$1 break` pour conserver le strip du préfixe (`/hub/x` → `/x`)
+  — `break` impératif : un `last` re-matcherait `location /api/` et enverrait l'appel Hub
+  au backend local.
+- **No-op pour un `HUB_HOST` littéral IP** (cas standard : nginx ne résout pas une IP) —
+  comportement inchangé sur les déploiements same-host. Le conteneur frontend n'a pas
+  d'`extra_hosts` : aucun nom résolu au boot ne pouvait venir de `/etc/hosts`, donc pas de
+  régression possible ; la contrainte (« IP ou nom DNS, pas un alias hosts ») est
+  documentée dans `.env.example`.
+- Validé sur banc de test dédié (image + entrypoint réels) : nom DNS, changement d'IP de
+  l'upstream sans restart du frontend, IP littérale, variante HTTPS.
+
 ## [0.33.4] - 30 décembre 2026
 
 ### ⚡ nginx.conf / nginx-ssl.conf : upstream /api dynamique via resolver Docker
