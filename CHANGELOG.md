@@ -1,3 +1,17 @@
+## [0.33.4] - 30 décembre 2026
+
+### ⚡ nginx.conf / nginx-ssl.conf : upstream /api dynamique via resolver Docker
+
+- L'upstream `/api` était résolu **au démarrage** de nginx : après recréation du conteneur
+  backend (nouvelle IP), nginx renvoyait des **502** jusqu'à son propre redémarrage
+  (`nginx -s reload` manuel nécessaire).
+- `resolver 127.0.0.11 valid=10s ipv6=off` + variable d'upstream (`proxy_pass $backend_api`
+  sans URI — l'URI d'origine `/api/…` est passée telle quelle, mapping identique) :
+  re-résolution dynamique toutes les 10 s — les 502 post-recréation se limitent à
+  ≤ 10 s puis auto-guérissent, sans intervention.
+- L'alias `backend` du service compose `api` (liens `links: - api:backend`) est bien servi
+  par le DNS embarqué Docker (127.0.0.11) — vérifié en runtime depuis le conteneur frontend.
+
 ## [0.33.3] - 27 décembre 2026
 
 ### 🧹 Zéro avertissement clippy — dette lint vendue
